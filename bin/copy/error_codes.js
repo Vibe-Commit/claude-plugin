@@ -90,6 +90,7 @@ export const ERROR_CODES = {
     FINALIZE_SEVERAL_RECENT: { summary: "More than one recent session; one must be named." },
     FINALIZE_UNKNOWN_SESSION: { summary: "This repository has no captured session with that id." },
     FINALIZE_TRANSCRIPT_MISSING: { summary: "The transcript for the session could not be found." },
+    FINALIZE_AMBIGUOUS_SESSION: { summary: "More than one Codex transcript has that session id." },
     FINALIZE_STILL_WRITING: { summary: "The session's transcript changed a moment ago." },
     FINALIZE_REFUSED: { summary: "The server declined to close the session on this attempt." },
     DELIVERY_FAILED: { summary: "The session could not be delivered; nothing was closed." },

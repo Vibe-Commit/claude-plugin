@@ -2347,6 +2347,9 @@ export const FINALIZE = {
     cancelled: "Cancelled. Nothing was closed.",
     unknownSession: (id) => `This repository has no captured session ${id}.`,
     transcriptMissing: (id) => `Could not find the transcript for session ${id}.`,
+    ambiguousSession: (id, count) => `${count} Codex transcripts have the session id ${id}.`,
+    // 0.17.8 (P11): never "nothing was sent": the session's recorded firings may already have been replayed before the lookup.
+    ambiguousSessionWhy: "finalize closes one transcript and does not choose between them. Nothing was closed.",
     stillWriting: "That session's transcript changed a moment ago.",
     stillWritingFix: "Wait for the session to finish, or if it is over, run:",
     closed: (id) => `Closed session ${id}: its last turn is recorded, so commits made in it can now be recorded.`,
