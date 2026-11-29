@@ -38,6 +38,7 @@
 import { rerunLine } from "../args.js";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { AmbiguousCodexSession, findCodexRollout } from "../agents/codex_cli.js";
 import { DEFAULT_AGENT_ID, admitsTranscript, transcriptRoots } from "../agents/registry.js";
 import { BACKFILL, COMMANDS, CREDENTIAL, ERRORS, FINALIZE, REJECTED, relativeAge } from "../copy/index.js";
 import { renderVerbHelp } from "../verb_help.js";
@@ -299,6 +300,11 @@ async function finalizeBody(ctx, argv, releases) {
         return EXIT.usage;
     }
     const nowMs = ctx.now().getTime();
+    /** 0.17.8 (P11): several Codex rollouts carry the id. Nothing is picked and nothing is sent. */
+    const ambiguousSession = (sessionId, count) => {
+        writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "FINALIZE_AMBIGUOUS_SESSION", what: FINALIZE.ambiguousSession(sessionId, count), why: [FINALIZE.ambiguousSessionWhy] }, ctx.colour));
+        return EXIT.usage;
+    };
     const stillWriting = (sessionId) => {
         writeLines(ctx.stderr, renderErrorBlock({
             kind: "bad",
@@ -335,7 +341,15 @@ async function finalizeBody(ctx, argv, releases) {
         // gate the hook has comes first, before any transcript is looked for or opened and before any state is written.
         if (!hasAnyConsent(ctx.home))
             return { kind: "none" };
-        const transcriptPath = findTranscript(ctx.home, ctx.env, sessionId);
+        let transcriptPath;
+        try {
+            transcriptPath = findTranscript(ctx.home, ctx.env, sessionId);
+        }
+        catch (err) {
+            if (err instanceof AmbiguousCodexSession)
+                return { kind: "ambiguous", sessionId, count: err.count };
+            throw err;
+        }
         if (transcriptPath === null)
             return { kind: "none" };
         try {
@@ -398,6 +412,8 @@ async function finalizeBody(ctx, argv, releases) {
     const refuseAnyFolder = (prepared) => {
         if (prepared.kind === "still-writing")
             return stillWriting(prepared.sessionId);
+        if (prepared.kind === "ambiguous")
+            return ambiguousSession(prepared.sessionId, prepared.count);
         if (prepared.kind === "busy")
             return busyBlock();
         if (prepared.kind === "replay-stopped")
@@ -578,7 +594,15 @@ async function finalizeBody(ctx, argv, releases) {
             ({ transcriptPath, eof, specs } = anyFolder);
         }
         else {
-            const found = findTranscript(ctx.home, ctx.env, sessionId);
+            let found;
+            try {
+                found = findTranscript(ctx.home, ctx.env, sessionId);
+            }
+            catch (err) {
+                if (err instanceof AmbiguousCodexSession)
+                    return ambiguousSession(sessionId, err.count);
+                throw err;
+            }
             if (found === null) {
                 writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "FINALIZE_TRANSCRIPT_MISSING", what: FINALIZE.transcriptMissing(sessionId), why: [] }, ctx.colour));
                 return EXIT.failure;
@@ -864,8 +888,15 @@ function recentSessions(home, repoKey, nowMs) {
     }
     return [...seen].map(([id, at]) => ({ id, at })).sort((x, y) => y.at - x.at);
 }
-/** `<root>/<project dir>/<session>.jsonl` under any of the agents' transcript roots, confined as a hook's is. */
-function findTranscript(home, env, sessionId) {
+/**
+ * `<root>/<project dir>/<session>.jsonl` under any of the agents' transcript roots, confined as a hook's is.
+ *
+ * 0.17.8: when that finds nothing, a Codex rollout by thread id (`findCodexRollout`: the id is checked before any path is built, and
+ * several rollouts throw `AmbiguousCodexSession` rather than one being picked), admitted by the same registry gate. The loop above is
+ * unchanged, so a Claude Code session resolves exactly as before. Exported for the paired-test harness, which waits on the file this
+ * returns before it runs `finalize` (the still-writing check reads the same file).
+ */
+export function findTranscript(home, env, sessionId) {
     for (const root of transcriptRoots(home, env)) {
         let dirs;
         try {
@@ -880,6 +911,7 @@ function findTranscript(home, env, sessionId) {
                 return candidate;
         }
     }
-    return null;
+    const rollout = findCodexRollout(home, env, sessionId);
+    return rollout !== null && admitsTranscript(home, env, rollout) ? rollout : null;
 }
 //# sourceMappingURL=finalize.js.map

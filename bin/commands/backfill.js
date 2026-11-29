@@ -33,6 +33,7 @@
  */
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
+import { codexThreadIdOf } from "../agents/codex_cli.js";
 import { admitsTranscript, agentIsolatesRecords, DIALECTS } from "../agents/registry.js";
 import { BACKFILL, COMMANDS, CONNECT, REJECTED, SCAN, URLS, shortDate } from "../copy/index.js";
 import { captureStanding, grantsUnreadable, hasAnyConsent, isCaptureAllowed } from "../consent.js";
@@ -76,8 +77,7 @@ function sessionIdOf(agent, path) {
     const stem = basename(path, ".jsonl");
     if (agent === "codex-cli") {
         // `rollout-<timestamp>-<thread id>.jsonl`: the thread id is the trailing UUID (measured: it is the hook's `session_id`).
-        const match = /([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(stem);
-        return match === null ? null : match[1];
+        return codexThreadIdOf(path);
     }
     // Claude Code: `<session id>.jsonl`. Cursor: `<conversation id>/<conversation id>.jsonl`.
     return stem === "" ? null : stem;

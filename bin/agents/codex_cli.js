@@ -13,10 +13,10 @@
  */
 import { readdirSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { CODEX_INDEX_FILE, codexHooksPath, codexIndexDir, codexTranscriptRoot, isInside, isTranscriptFile, } from "../paths.js";
 import { envValue } from "./evidence.js";
-import { readEntries, sessionFile } from "./session_listing.js";
+import { readEntries, sessionFile, subdirectories } from "./session_listing.js";
 import { topLevelTimestampMs } from "./types.js";
 /**
  * `SessionEnd` is the tight one — 3 s registered, 2.2 s client.
@@ -249,6 +249,73 @@ function codexSessionSource(home, env) {
             // Closing a read-only handle that failed to open is not a second finding.
         }
     }
+}
+/**
+ * A Codex thread id: what Codex's hook reports as `session_id`, and the trailing UUID of the rollout's file name,
+ * `rollout-<timestamp>-<thread id>.jsonl` (measured). Anchored: the WHOLE string must be one.
+ */
+export const CODEX_THREAD_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+/** The thread id a rollout's file name ends with, or null. One reading, shared by `backfill` (its offset ledger) and `finalize` (its lookup). */
+export function codexThreadIdOf(path) {
+    const match = /([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(basename(path, ".jsonl"));
+    return match === null ? null : match[1];
+}
+/** More than one rollout under the sessions root carries the thread id `finalize --session` named: it never picks one (P11, 0.17.8). */
+export class AmbiguousCodexSession extends Error {
+    sessionId;
+    count;
+    constructor(sessionId, count) {
+        super(`${count} Codex rollouts carry the thread id ${sessionId}`);
+        this.sessionId = sessionId;
+        this.count = count;
+        this.name = "AmbiguousCodexSession";
+    }
+}
+/**
+ * THE ROLLOUT `finalize --session <thread id>` CLOSES — 0.17.8 (P11's pins, O1 11-29).
+ *
+ * `finalize` looked for `<root>/<folder>/<id>.jsonl` under every agent's root, and a Codex rollout is never there: it is DATE-keyed,
+ * `sessions/YYYY/MM/DD/rollout-<timestamp>-<thread id>.jsonl`, so no Codex session could be closed by id. This finds it, and only it:
+ *
+ *   - ⛔ **THE ID FIRST, before any path is built.** An agent can be prompted to run `finalize`, so the id is untrusted: anything that is
+ *     not one whole Codex thread id (`CODEX_THREAD_ID`) finds nothing — no `..`, no separator, no glob character ever reaches a path.
+ *   - **Under `codexTranscriptRoot` only** (`CODEX_HOME ?? ~/.codex`, plus `sessions`), three levels of REAL directories (a symlinked
+ *     directory is not one: `subdirectories`), REGULAR files only (a symlinked rollout is not one: `Dirent.isFile`), named
+ *     `rollout-…-<id>.jsonl` with `codexThreadIdOf` giving exactly the id, and `isInside` the root on realpaths.
+ *   - ⛔ **More than one: `AmbiguousCodexSession`, never a pick.**
+ *
+ * Directory entries are listed; no rollout is opened here. A store that cannot be listed finds nothing (`finalize` then says the transcript
+ * is missing). The caller still applies the registry's `admitsTranscript` and `finalize`'s still-writing check to the file returned.
+ */
+export function findCodexRollout(home, env, sessionId, 
+/** The directory listing: a test seam, so a cell can show that a refused id lists nothing and that the realpath check refuses. */
+listing = { subdirectories, readEntries }) {
+    if (!CODEX_THREAD_ID.test(sessionId))
+        return null;
+    const root = codexTranscriptRoot(home, env);
+    const suffix = `-${sessionId}.jsonl`;
+    const found = [];
+    try {
+        for (const year of listing.subdirectories(root)) {
+            for (const month of listing.subdirectories(year.path)) {
+                for (const day of listing.subdirectories(month.path)) {
+                    for (const entry of listing.readEntries(day.path) ?? []) {
+                        if (!entry.isFile() || !entry.name.startsWith("rollout-") || !entry.name.endsWith(suffix))
+                            continue;
+                        const path = join(day.path, entry.name);
+                        if (codexThreadIdOf(path) === sessionId && isInside(root, path))
+                            found.push(path);
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        return null;
+    }
+    if (found.length > 1)
+        throw new AmbiguousCodexSession(sessionId, found.length);
+    return found[0] ?? null;
 }
 export const CODEX_CLI = {
     id: "codex-cli",
