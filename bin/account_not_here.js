@@ -2,7 +2,7 @@
  * What the account grants that THIS machine has not named — the pure rule behind `status`'s "on account" row and SessionStart's notice 10.
  *
  * Its own module so the hook path can use the rule without importing `grants_verb.ts`, which is a verb's (it syncs, prints and reaches the
- * network); the hook-path import-graph cell in `test/connect-g-lifecycle.test.ts` keeps hooks off that module.
+ * network); the hook-path import-graph cell in `test/pending-revoke.test.ts` keeps hooks off that module.
  *
  * ⛔ "Not on this machine" is what THIS machine has not named: not in its owners, its repos, or a per-clone consent, and not turned off here
  * or on the account. A repo under an owner the account grants is covered by that owner's row, not listed again. An owner or repo the user

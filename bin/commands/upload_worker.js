@@ -303,6 +303,12 @@ export async function runUploadWorker(opts) {
                                 record("drain", "drain:fatal", step.elapsedMs);
                                 exit = "fatal";
                                 break;
+                            case "scanned":
+                                // Forty records examined, none actionable, more of the pass to go. No request was made, so this is not progress, but the
+                                // worker must not go idle before the pass is done: yield, look at the live queue again, then the next forty.
+                                worked = true;
+                                await sleep(YIELD_MS);
+                                break;
                             case "idle":
                                 break;
                         }

@@ -11,7 +11,7 @@ import { headRef } from "./git.js";
 import { deliverSubagents, readSpan, recordCutter, sendTimeoutMs, wait } from "./hooks/entry.js";
 import { isolationOf, pastCursorOf } from "./session_targets.js";
 import { sessionStatePath } from "./paths.js";
-import { deliver } from "./post.js";
+import { deliver, stickyBudget } from "./post.js";
 import { deleteInferredSpool, inferredFullyResolved } from "./spool.js";
 import { fileState, loadSessionState, pruneDeliveredEndHold } from "./state.js";
 import { readSpoolUnion } from "./spool_union.js";
@@ -93,6 +93,10 @@ export async function closeSession(input) {
     const budget = input.sendBudgetMs ?? SEND_BUDGET_MS;
     const beat = input.heartbeat;
     const holding = () => beat === undefined || beat();
+    // Sticky (`stickyBudget`): once the budget says stop, nothing else in this close goes, so a stop at a delegated file is never followed by the main
+    // stream and its `final` because a later ask answered differently.
+    const budgetOf = input.mayContinue === undefined ? undefined : stickyBudget(input.mayContinue);
+    const mayContinue = () => budgetOf === undefined || budgetOf();
     let startedAt = Date.now();
     if (!holding())
         return { kind: "lock-lost" };
@@ -111,6 +115,7 @@ export async function closeSession(input) {
             ...(input.sizeCap === undefined ? {} : { sizeCap: input.sizeCap }),
             isolation,
             ...(beat === undefined ? {} : { heartbeat: beat }),
+            ...(budgetOf === undefined ? {} : { mayContinue: budgetOf }),
         });
         if (!holding())
             return { kind: "lock-lost" };
@@ -119,6 +124,8 @@ export async function closeSession(input) {
         for (let round = 0; round < SUBAGENT_ROUNDS_MAX; round += 1) {
             if (!holding())
                 return { kind: "lock-lost" };
+            if (round > 0 && !mayContinue())
+                return { kind: "paused" };
             const sent = await deliverSubagents({
                 ctx: hookEnv,
                 input: hookInput,
@@ -134,6 +141,7 @@ export async function closeSession(input) {
                 ...(input.sizeCap === undefined ? {} : { sizeCap: input.sizeCap }),
                 isolation,
                 ...(beat === undefined ? {} : { heartbeat: beat }),
+                ...(budgetOf === undefined ? {} : { mayContinue: budgetOf }),
             });
             if (!holding())
                 return { kind: "lock-lost" };
@@ -151,6 +159,8 @@ export async function closeSession(input) {
     }
     if (!holding())
         return { kind: "lock-lost" };
+    if (!mayContinue())
+        return { kind: "paused" };
     const delivery = await deliver({
         home,
         env,
@@ -182,6 +192,7 @@ export async function closeSession(input) {
         ...(input.seal ? { final: true } : {}),
         byHook: false,
         ...(beat === undefined ? {} : { beforeRequest: beat }),
+        ...(budgetOf === undefined ? {} : { mayContinue: budgetOf }),
     }, eof, (from, to) => readSpan(transcriptPath, from, to, redactionRoots, home, env, isolation), recordCutter(transcriptPath));
     if (delivery.kind === "stopped")
         return { kind: "stopped" };
@@ -191,6 +202,9 @@ export async function closeSession(input) {
     if (!holding() && (delivery.kind === "nothing-to-send" || fileState(loadSessionState(home, spoolKey), "main").sentOffset < eof)) {
         return { kind: "lock-lost" };
     }
+    // The budget stopped the main stream between deltas: the `final` rides the last delta, which did not go.
+    if (delivery.kind === "attempted" && delivery.disposition === "ok" && delivery.more === true && budgetOf !== undefined)
+        return { kind: "paused" };
     if (!input.seal) {
         return delivery.kind === "nothing-to-send" || (delivery.kind === "attempted" && delivery.disposition === "ok")
             ? { kind: "delivered", delivery }
