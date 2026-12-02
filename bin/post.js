@@ -1202,6 +1202,20 @@ function withinBudget(ctx) {
     return { ...ctx, timeoutMs: Math.max(MIN_ATTEMPT_TIMEOUT_MS, Math.min(ctx.timeoutMs, Math.floor(left * NEXT_DELTA_BUDGET_FRACTION))) };
 }
 /**
+ * A caller's byte budget made STICKY (P11, 2026-12-01): once it answers stop, every later ask answers stop, so nothing else in that close or
+ * firing goes: not a later file, not the main stream, not its `final`. The idle drain's caps read the hour file, whose total can drop between
+ * two asks (an hour lock not had within 1 s answers "spent", and the next read may not), and an answer that flipped back would send the main
+ * stream and its `final` while sub-agent bytes were still owed.
+ */
+export function stickyBudget(mayContinue) {
+    let stopped = false;
+    return () => {
+        if (!stopped && !mayContinue())
+            stopped = true;
+        return !stopped;
+    };
+}
+/**
  * Send the undelivered span of one transcript file, in deltas — PR 4a.
  *
  * Without a `cutter` this is the single request it always was: everything from the offset to EOF, at most one attempt.
@@ -1270,7 +1284,7 @@ export async function deliver(ctx, eof, readBody, cutter) {
         const tailSkipped = delivery.recordsTooLarge !== undefined && after >= eof && ctx.final === true;
         if (after >= eof && !tailSkipped)
             return carry(delivery);
-        if (ctx.oneDelta === true || budgetLeftMs(ctx) < MIN_NEXT_DELTA_BUDGET_MS)
+        if (ctx.oneDelta === true || budgetLeftMs(ctx) < MIN_NEXT_DELTA_BUDGET_MS || (ctx.mayContinue !== undefined && !ctx.mayContinue()))
             return carry(delivery, true);
         last = delivery;
         // COMMIT-EDGE: the request just settled may have consumed commit lines (an earlier request carries the ones its span reaches), so the next one reads the

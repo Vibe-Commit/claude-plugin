@@ -45,7 +45,7 @@ import { headRef, onceRepoSlug } from "../git.js";
 import { redactSpan, rulesForTranscript } from "../redact.js";
 import { authCommandFor, connectCommandFor } from "../install.js";
 import { installForWorkerTarget, installOnce, sessionStartPayload } from "./session_start.js";
-import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl } from "../post.js";
+import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, stickyBudget } from "../post.js";
 import { FOLDER_REPOSITORY_FORBIDDEN, markSkipped, replayDecision } from "../policy.js";
 import { dialectIsolates, evidenceSpecFor, findSubagentTranscripts, isolationOf, loadTargetRecord, pastCursorOf, redactionScopeFor, stopTarget, } from "../session_targets.js";
 import { readSpoolUnion } from "../spool_union.js";
@@ -504,6 +504,8 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
         // the roots is a work tree) hands the roots to the worker, which has no window and re-runs `turnEndCwd` before it settles the session. Never when keys resolved.
         ...(keys === null && input.workspaceRoots !== undefined && agentForTranscript(ctx.home, ctx.env, input.transcriptPath) === "cursor" ? { roots: capRoots(input.workspaceRoots) } : {}),
     };
+    // recordFiring, never appendFiring: an over-cap line is retried without its sub-agent map instead of being lost. Pinned by
+    // test/firing.test.ts "the hook records its firing through recordFiring (the retry without the sub-agent map), never appendFiring directly".
     recordFiring(ctx.home, input.sessionId, firing);
     // Appended FIRST, stamped second, lock read third: the worker releases THEN looks at the queue, so one side always sees the other.
     // The stamp names the TRANSCRIPT ROOT's agent, never `ctx.agentId`: a Cursor session also fires this hook as `claude-code` (T0 X3), and a stamp that
@@ -642,6 +644,7 @@ export function targetReason(delivery, sentOffset, eof, stopped) {
  */
 export async function deliverFiring(opts) {
     const { ctx, input, resolution, pace } = opts;
+    const budget = opts.mayContinue === undefined ? undefined : stickyBudget(opts.mayContinue);
     const ordered = leastRecentlySentFirst(ctx.home, input.sessionId, resolution.targets);
     // ⛔ D95 STAYS, exactly as written, for the one case R14 protects: a session whose turns end in ONE granted work tree and
     // which names nothing else granted. Every other session (several targets, a target found only by evidence, a folder target)
@@ -650,6 +653,8 @@ export async function deliverFiring(opts) {
     const deadline = pace.kind === "hook" ? pace.settleStart + pace.sendBudget : Infinity;
     const results = [];
     for (const target of ordered) {
+        if (budget !== undefined && !budget())
+            break;
         const result = await deliverTarget({
             ctx,
             input,
@@ -668,6 +673,7 @@ export async function deliverFiring(opts) {
             ...(opts.asOf === undefined ? {} : { asOf: opts.asOf }),
             ...(opts.keepEndMark === true ? { keepEndMark: true } : {}),
             ...(opts.heartbeat === undefined ? {} : { heartbeat: opts.heartbeat }),
+            ...(budget === undefined ? {} : { mayContinue: budget }),
         });
         results.push(result);
         if (result.reason.kind === "lock-lost")
@@ -815,6 +821,7 @@ async function deliverTarget(opts) {
             ...(heartbeat === undefined ? {} : { beforeRequest: heartbeat }),
             // U5: the worker sends one delta and comes back (fairness and pacing); a hook loops to its budget.
             ...(hookClock === null ? { oneDelta: true } : {}),
+            ...(opts.mayContinue === undefined ? {} : { mayContinue: opts.mayContinue }),
             // U4: a replay is not a hook. It never stamps "now"; it stamps the moment its hook fired (`liveAtMs`, merged by `max`).
             byHook: asOf === undefined && hookClock !== null,
             ...(asOf === undefined ? {} : { liveAtMs: asOf.at }),
@@ -868,6 +875,7 @@ async function deliverTarget(opts) {
             ...(hookClock === null && delivery.kind === "attempted" ? { pauseFirstMs: scaledMs(UNBOUNDED_PACE_FLOOR_MS) } : {}),
             ...(folderCap === undefined ? {} : { sizeCap: folderCap }),
             ...(asOf?.subCap === undefined ? {} : { firingCap: asOf.subCap }),
+            ...(opts.mayContinue === undefined ? {} : { mayContinue: opts.mayContinue }),
             isolation,
         });
     }
@@ -1022,6 +1030,8 @@ export async function deliverSubagents(opts) {
             break;
         if (opts.heartbeat !== undefined && !opts.heartbeat())
             break;
+        if (opts.mayContinue !== undefined && !opts.mayContinue())
+            break;
         const delivery = await deliver({
             home: ctx.home,
             env: ctx.env,
@@ -1044,6 +1054,7 @@ export async function deliverSubagents(opts) {
             ...(opts.liveAtMs === undefined ? {} : { liveAtMs: opts.liveAtMs }),
             ...(opts.heartbeat === undefined ? {} : { beforeRequest: opts.heartbeat }),
             ...(opts.unboundedTimeoutMs === undefined ? {} : { oneDelta: true }),
+            ...(opts.mayContinue === undefined ? {} : { mayContinue: opts.mayContinue }),
         }, file.size, 
         // The SAME reader as the main transcript, so `CR-024d`'s redaction and
         // `/cso` finding 1's confinement both apply. A delegated agent reading a

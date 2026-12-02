@@ -13,9 +13,25 @@
  * ## What bounds it
  *  - **64 MiB per worker life** (`DRAIN_CAP_BYTES`, plan §3.9, a starting value, unmeasured). Without a deadline the drain would otherwise
  *    send every idle session's backlog on the worker's first run and flood the shared-cpu VM. U8 measures the Stop-to-`capture_turns` lag.
+ *  - **256 MiB per hour, across worker lives** (`DRAIN_HOUR_CAP_BYTES`, persisted per identity in `uploader.<id>.drain`). The per-life cap
+ *    alone resets with every hook-spawned worker, so a machine with a large backlog and busy hooks drained without limit. Both caps are
+ *    checked before a step, and within it before each target and each sub-agent file and between deltas (`mayContinue`, sticky: once it says
+ *    stop, nothing else in that step goes). A seal (which loops delta after delta to the end) stops BETWEEN deltas, its ledger at its place: the
+ *    rest, then the final request, go once the cap frees. So a step crosses a cap by at most one delta, never a set of files. Only drain steps
+ *    are budgeted: a live firing, `finalize` and `backfill` pass none. A starting value, raised only on a prd measurement.
  *  - Sessions are served OLDEST first and a session that cannot be acted on moves to the back of the line (`rotate`), so forty unactionable
  *    records at the front cannot starve a live owed session behind them (C18 #7).
  *  - Only sessions idle for 10 minutes (`DRAIN_IDLE_MS`) and with NO unconsumed firing: a session with a firing waiting is a live session.
+ *
+ * ## A pass (one per worker life at least)
+ * The line is LISTED ONCE when a pass begins (`DrainState.pass`, oldest first) and each step examines the next `DRAIN_EXAMINE_MAX` records
+ * of it that this pass has not examined, re-reading each record from disk. A step that finds nothing to do but has records left returns
+ * `scanned` (no request): the worker serves its live firings and comes back. Only a pass that examined EVERY record returns `idle`, so an
+ * ended session behind forty unactionable records (including ones a skip never rotates: a session fired under ten minutes ago, one with a
+ * firing of another identity waiting) is still reached in this worker life. A session the step DELIVERED for stays unexamined, so the next
+ * step serves it again, as before. A session answered `held` or `later` goes to the back of the pass; when only such sessions are left, the
+ * pass ends and the line is listed again, so one failing session cannot hold the rest of the line for the worker's life. The pass lives in
+ * memory: a new worker life starts a new one.
  *
  * ## ⛔ Identity (plan §3.13): "a worker serves only firings of its own identity, in the idle drain as well"
  * The target record names no credential, so the identity is read from the session's firing log: the last firing's `id` must be ours. A
@@ -26,21 +42,207 @@
  * ## ⛔ A drain delivery is not a hook's: it stamps NO liveness (`byHook: false`, no `liveAtMs`). The old hook drain stamped "now" on
  * every idle session it touched, which kept a finished session live for a window it did not earn; that was a defect and is not carried.
  */
-import { existsSync, rmSync, statSync, utimesSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { admitsTranscript, canonicalHookEvent, dialectFor } from "./agents/registry.js";
 import { loadCredential } from "./credential.js";
 import { forgetFirings, readCursor, readFirings } from "./firing.js";
 import { CAPTURE_NOT_APPROVED } from "./post.js";
 import { DRAIN_EXAMINE_MAX, DRAIN_FORGET_MS, deliverFiring, fileSize, findSubagentFiles, wait, writeOffOwed, } from "./hooks/entry.js";
-import { claimSessionWriter } from "./hooks/fire_lock.js";
+import { claimPath, claimSessionWriter } from "./hooks/fire_lock.js";
 import { DRAIN_IDLE_MS } from "./policy.js";
 import { SESSION_END_EVENT } from "./hooks/session_end.js";
-import { sessionFileStem } from "./paths.js";
+import { sessionFileStem, uploaderDrainHourPath } from "./paths.js";
 import { REQUEST_TIMEOUT_MS, SESSION_BEAT_MS, SESSION_LOCK_STALE_MS, closeForSeal, sealGuardAllows, sealOutcome } from "./replay.js";
-import { dialectIsolates, listTargetRecords, resolveTargets, stopKeyOf, LockLostError } from "./session_targets.js";
+import { dialectIsolates, listTargetRecords, loadTargetRecord, resolveTargets, stopKeyOf, LockLostError } from "./session_targets.js";
 import { fileState, loadSessionState, pruneDeliveredEndHold, sealIsCurrent } from "./state.js";
 /** Bytes the drain may send in one worker's life (plan §3.9). */
 export const DRAIN_CAP_BYTES = 64 * 1024 * 1024;
+/** Bytes the drain may send in any one hour, across worker lives, per identity. A starting value: raise it only on a prd measurement. */
+export const DRAIN_HOUR_CAP_BYTES = 256 * 1024 * 1024;
+const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
+/**
+ * THE HOUR FILE (`uploader.<id>.drain`): `{ v: 1, buckets: { <minute number>: <bytes> } }`, the minutes of the last hour. It FAILS CLOSED (P11):
+ *  - a file that does not parse, or a v:1 file of the wrong shape, is a SPENT hour: it is rewritten as the whole cap at the current minute,
+ *    so the drain pauses for an hour and then frees, never for ever;
+ *  - a file of an unknown (newer) version is a SPENT hour and is NEVER rewritten, so an older capture never downgrades a newer one's file;
+ *  - a minute in the FUTURE (a clock that jumped forward and was corrected) counts as the current minute and is rewritten there, so it ages
+ *    out within the hour after the correction; a clock set backward still finds every minute it wrote;
+ *  - every read-modify-write runs under the file's own lock (`claimPath`, the writers' one mechanism; two workers of one identity after a
+ *    stale uploader lock both reach it) and writes a temp file, fsyncs it and renames it over the old one. A lock that cannot be had within
+ *    `HOUR_LOCK_WAIT_MS` is a spent hour for a read; bytes already sent are then written as the whole cap (more than they were: closed).
+ * Only a MISSING file is an empty hour.
+ */
+const HOUR_LOCK_STALE_MS = 5_000;
+const HOUR_LOCK_WAIT_MS = 1_000;
+/** A synchronous pause, for the lock's retry (the callers are synchronous and the writes it waits for take a millisecond). */
+function pauseSync(ms) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+/** Write `data` to `path` so that it survives a crash: a temp file in the same directory, fsynced, renamed over `path`, the directory fsynced. */
+function writeFileDurable(path, data) {
+    const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+        const fd = openSync(tmp, "wx", 0o600);
+        try {
+            writeSync(fd, data);
+            fsyncSync(fd);
+        }
+        finally {
+            closeSync(fd);
+        }
+        chmodSync(tmp, 0o600);
+        renameSync(tmp, path);
+    }
+    catch (error) {
+        try {
+            unlinkSync(tmp);
+        }
+        catch {
+            /* nothing to clean up */
+        }
+        throw error;
+    }
+    try {
+        const dir = openSync(dirname(path), "r");
+        try {
+            fsyncSync(dir);
+        }
+        finally {
+            closeSync(dir);
+        }
+    }
+    catch {
+        // A directory that cannot be fsynced (some filesystems): the rename stands.
+    }
+}
+/** How old a temp file beside the hour file must be before the next write removes it: far longer than a write takes, so never one in flight. */
+const STALE_TMP_MS = 60_000;
+/**
+ * Remove what a crash between `writeFileDurable`'s open and its rename left beside `path` (`<path>.<pid>.<hex>.tmp`), once it is older than
+ * `STALE_TMP_MS`. Called under the file's lock, after a write. Never throws: a temp file that stays costs a few bytes.
+ */
+function sweepStaleTmp(path, nowMs) {
+    try {
+        const dir = dirname(path);
+        const prefix = `${basename(path)}.`;
+        for (const name of readdirSync(dir)) {
+            if (!name.startsWith(prefix) || !name.endsWith(".tmp"))
+                continue;
+            const tmp = join(dir, name);
+            if (nowMs - statSync(tmp).mtimeMs > STALE_TMP_MS)
+                unlinkSync(tmp);
+        }
+    }
+    catch {
+        // The next write tries again.
+    }
+}
+/** The hour file as of `nowMs`: the minutes of the last hour, a future one counted at the current minute; or a spent hour. */
+function readDrainHour(path, nowMs) {
+    let text;
+    try {
+        text = readFileSync(path, "utf8");
+    }
+    catch (error) {
+        return error.code === "ENOENT" ? { kind: "ok", buckets: {}, clamped: false } : { kind: "spent", mine: false };
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    }
+    catch {
+        return { kind: "spent", mine: true };
+    }
+    if (parsed === null || typeof parsed !== "object")
+        return { kind: "spent", mine: true };
+    if (typeof parsed.v === "number" && parsed.v > 1)
+        return { kind: "spent", mine: false };
+    if (parsed.v !== 1 || typeof parsed.buckets !== "object" || parsed.buckets === null || Array.isArray(parsed.buckets))
+        return { kind: "spent", mine: true };
+    const current = Math.floor(nowMs / MINUTE_MS);
+    const oldest = Math.floor((nowMs - HOUR_MS) / MINUTE_MS);
+    const buckets = {};
+    let clamped = false;
+    for (const [key, bytes] of Object.entries(parsed.buckets)) {
+        const minute = Number(key);
+        if (!Number.isSafeInteger(minute) || typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0)
+            return { kind: "spent", mine: true };
+        if (minute > current) {
+            buckets[String(current)] = (buckets[String(current)] ?? 0) + bytes;
+            clamped = true;
+        }
+        else if (minute > oldest && bytes > 0) {
+            buckets[key] = (buckets[key] ?? 0) + bytes;
+        }
+    }
+    return { kind: "ok", buckets, clamped };
+}
+/**
+ * Add `bytes` (0 for a read) to the current minute, under the file's lock, and answer the hour's total (at least the cap when the hour is
+ * spent). Never throws: a write that fails leaves the file as it was.
+ */
+function updateDrainHour(home, identity, bytes, nowMs) {
+    const path = uploaderDrainHourPath(home, identity);
+    const minute = String(Math.floor(nowMs / MINUTE_MS));
+    const write = (buckets) => {
+        try {
+            mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+            writeFileDurable(path, `${JSON.stringify({ v: 1, buckets })}\n`);
+        }
+        catch {
+            // The file stays as it was.
+        }
+    };
+    let claim = null;
+    for (const until = Date.now() + HOUR_LOCK_WAIT_MS; claim === null; pauseSync(5)) {
+        try {
+            mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+            claim = claimPath(`${path}.lock`, HOUR_LOCK_STALE_MS);
+        }
+        catch {
+            claim = null;
+        }
+        if (claim === null && Date.now() >= until)
+            break;
+    }
+    if (claim === null) {
+        // Closed: a read is a spent hour; bytes already sent are written as the whole cap (unless a newer version owns the file).
+        if (bytes > 0 && readDrainHour(path, nowMs).kind !== "spent")
+            write({ [minute]: DRAIN_HOUR_CAP_BYTES });
+        return DRAIN_HOUR_CAP_BYTES;
+    }
+    try {
+        const read = readDrainHour(path, nowMs);
+        if (read.kind === "spent") {
+            if (read.mine)
+                write({ [minute]: DRAIN_HOUR_CAP_BYTES + Math.max(0, bytes) });
+            return DRAIN_HOUR_CAP_BYTES;
+        }
+        const buckets = read.buckets;
+        if (bytes > 0)
+            buckets[minute] = (buckets[minute] ?? 0) + bytes;
+        if (bytes > 0 || read.clamped) {
+            write(buckets);
+            sweepStaleTmp(path, Date.now());
+        }
+        return Object.values(buckets).reduce((a, b) => a + b, 0);
+    }
+    finally {
+        claim.release();
+    }
+}
+/** Bytes the drain sent in the last hour, for this identity (at least the cap when the hour file says the hour is spent). */
+export function drainHourBytes(home, identity, nowMs) {
+    return updateDrainHour(home, identity, 0, nowMs);
+}
+/** Add `bytes` the drain just sent to the current minute (see the hour file above). */
+export function recordDrainBytes(home, identity, bytes, nowMs) {
+    if (bytes > 0)
+        updateDrainHour(home, identity, bytes, nowMs);
+}
 /** Total bytes acknowledged across a session's ledgers: the measure of what a step moved. */
 function sentBytes(cfg, targets, sessionId, subFiles) {
     let total = 0;
@@ -98,10 +300,46 @@ function sealCandidate(cfg, record, transcript, size, live, nowMs) {
 export async function drainIdleStep(cfg, state, nowMs = Date.now) {
     if (state.bytes >= DRAIN_CAP_BYTES)
         return { kind: "idle" };
-    const candidates = listTargetRecords(cfg.home)
-        .sort((a, b) => a.mtimeMs - b.mtimeMs)
-        .slice(0, DRAIN_EXAMINE_MAX);
-    for (const { path, record } of candidates) {
+    if (drainHourBytes(cfg.home, cfg.identity, nowMs()) >= DRAIN_HOUR_CAP_BYTES)
+        return { kind: "idle" };
+    // The line is listed once per pass; each record is re-read below when it is examined.
+    const listed = () => ({
+        order: listTargetRecords(cfg.home)
+            .sort((a, b) => a.mtimeMs - b.mtimeMs)
+            .map(({ path, record }) => ({ path, sessionId: record.sessionId })),
+        examined: new Set(),
+        sentBack: new Set(),
+    });
+    state.pass ??= listed();
+    let pending = state.pass.order.filter((entry) => !state.pass.examined.has(entry.path));
+    // All that is left of the pass is sessions it sent to the back (held, later): the pass ends here and the line is listed again, so a
+    // record examined earlier in it (under ten minutes idle then, a busy writer, no targets yet) or created since is reached in this worker
+    // life. A session that keeps failing is rotated last and paced by the worker's backoff, as before.
+    if (pending.length > 0 && pending.every((entry) => state.pass.sentBack.has(entry.path))) {
+        state.pass = listed();
+        pending = state.pass.order.filter((entry) => !state.pass.examined.has(entry.path));
+    }
+    const pass = state.pass;
+    const batch = pending.slice(0, DRAIN_EXAMINE_MAX);
+    // A session that failed or was held goes to the BACK of the pass, unexamined: retried after the rest (and after the worker's backoff),
+    // as the rotation does across passes. A session that keeps failing keeps the pass open; the worker's backoff paces it, as before.
+    const toBack = (path) => {
+        pass.examined.delete(path);
+        pass.sentBack.add(path);
+        const at = pass.order.findIndex((entry) => entry.path === path);
+        if (at !== -1)
+            pass.order.push(...pass.order.splice(at, 1));
+    };
+    const moved = (bytes) => {
+        state.bytes += bytes;
+        recordDrainBytes(cfg.home, cfg.identity, bytes, nowMs());
+    };
+    for (const { path, sessionId } of batch) {
+        // Examined by this pass, unless this step delivers for it (then the next step serves it again: see the return of `delivered`).
+        pass.examined.add(path);
+        const record = loadTargetRecord(cfg.home, sessionId);
+        if (record === null)
+            continue; // forgotten or replaced since the pass began
         const now = nowMs();
         if (now - record.firedAt < DRAIN_IDLE_MS)
             continue;
@@ -222,12 +460,19 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             const input = { sessionId: record.sessionId, transcriptPath: transcript, cwd: "", eventName: "Stop" };
             const subs = findSubagentFiles(ctx, transcript);
             const before = sentBytes(cfg, resolution.targets, record.sessionId, subs);
+            // Both caps, counting what this step has moved so far (recorded once the step ends): asked before each target and delegated file and between
+            // deltas, in a seal and in an ordinary step alike, and sticky beneath (`stickyBudget`). So a step crosses a cap by at most one delta.
+            const withinCaps = () => {
+                const sent = Math.max(0, sentBytes(cfg, resolution.targets, record.sessionId, subs) - before);
+                return state.bytes + sent < DRAIN_CAP_BYTES && drainHourBytes(cfg.home, cfg.identity, nowMs()) + sent < DRAIN_HOUR_CAP_BYTES;
+            };
             if (sealing !== null) {
                 // `closeSession(seal)` IN PLACE OF `deliverFiring`: the `final` rides the delivery that clears any debt (bytes behind, a repo approved after the session
                 // ended, a `never` or thrown skip), sub-agent streams first, the commits pinned to the end firing's time. The resolver ran first, so a withdrawn grant
                 // made no request. A step is one session; the rest of the line waits for the next step.
                 let unacknowledged = false;
                 let requested = false;
+                let paused = false;
                 for (const target of resolution.targets) {
                     const closed = await closeForSeal({
                         cfg,
@@ -242,7 +487,13 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                         credential: load.credential,
                         allowNeverCaptured: true,
                         heartbeat,
+                        mayContinue: withinCaps,
                     });
+                    if (closed.kind === "paused") {
+                        // A cap is reached between deltas: what went is counted below, the rest and the final wait for the cap to free.
+                        paused = true;
+                        break;
+                    }
                     if (closed.kind === "unacknowledged") {
                         unacknowledged = true;
                         requested = true;
@@ -261,14 +512,19 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                         break;
                     // later, or a read/write failure: to the back of the line, retried on the worker's backoff.
                     rotate();
+                    toBack(path);
                     return { kind: "later", session: record.sessionId, elapsedMs: nowMs() - startedAt, ...(o.kind === "later" && o.retryAfterMs !== undefined ? { retryAfterMs: o.retryAfterMs } : {}) };
                 }
                 const movedBySeal = Math.max(0, sentBytes(cfg, resolution.targets, record.sessionId, subs) - before);
-                state.bytes += movedBySeal;
+                moved(movedBySeal);
                 // A15: always to the back. A server that does not acknowledge leaves the condition true for ever; the worker backs the drain off, so it does not spin.
                 rotate();
-                if (unacknowledged)
+                if (paused)
+                    return movedBySeal > 0 ? { kind: "delivered", bytes: movedBySeal, elapsedMs: nowMs() - startedAt } : { kind: "idle" };
+                if (unacknowledged) {
+                    toBack(path);
                     return { kind: "held", session: record.sessionId, elapsedMs: nowMs() - startedAt };
+                }
                 if (requested)
                     return { kind: "delivered", bytes: movedBySeal, elapsedMs: nowMs() - startedAt };
                 continue;
@@ -286,11 +542,13 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                 // R9: a drain delivery leaves the end mark standing: it proves nothing about whether the session ended, and `status` must keep naming one the seal could not close.
                 keepEndMark: true,
                 heartbeat,
+                // An ordinary step owes the caps too: the main delta, then each sub-agent file, each asks first (LOW-A: it used to send every owed file).
+                mayContinue: withinCaps,
             });
             for (const target of resolution.targets)
                 pruneDeliveredEndHold(cfg.home, { repoKey: target.ledgerKey, sessionId: record.sessionId });
-            const moved = Math.max(0, sentBytes(cfg, resolution.targets, record.sessionId, subs) - before);
-            state.bytes += moved;
+            const delta = Math.max(0, sentBytes(cfg, resolution.targets, record.sessionId, subs) - before);
+            moved(delta);
             const deliveries = results.flatMap((r) => [r.delivery, ...r.subagents.deliveries]);
             if (results.some((r) => r.reason.kind === "fatal") || deliveries.some((d) => d.kind === "attempted" && d.disposition === "fatal")) {
                 return { kind: "fatal", elapsedMs: nowMs() - startedAt };
@@ -298,23 +556,33 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             if (results.some((r) => r.reason.kind === "later") || deliveries.some((d) => d.kind === "attempted" && d.disposition === "later" && d.detail?.code !== CAPTURE_NOT_APPROVED)) {
                 // To the back of the line: a session that keeps failing must not stand in front of the ones behind it.
                 rotate();
+                toBack(path);
                 const waits = deliveries.flatMap((d) => (d.kind === "attempted" && d.disposition === "later" && d.retryAfterMs !== undefined ? [d.retryAfterMs] : []));
                 return { kind: "later", session: record.sessionId, elapsedMs: nowMs() - startedAt, ...(waits.length === 0 ? {} : { retryAfterMs: Math.max(...waits) }) };
             }
-            if (moved > 0)
-                return { kind: "delivered", bytes: moved, elapsedMs: nowMs() - startedAt };
+            if (delta > 0) {
+                // Served again by the next step until it has nothing left (it is then examined like any other record).
+                pass.examined.delete(path);
+                return { kind: "delivered", bytes: delta, elapsedMs: nowMs() - startedAt };
+            }
             // Nothing moved and nothing failed. If a request WAS made, the server held this session (403 capture_not_approved): rotate it to the back
             // and RETURN, so one step is one request (F2a: the old loop went on to the next held session inside the same step, up to
             // DRAIN_EXAMINE_MAX back-to-back requests, re-sent on every worker life). If nothing was sent at all, move on without cost.
             rotate();
-            if (deliveries.some((d) => d.kind === "attempted"))
+            if (deliveries.some((d) => d.kind === "attempted")) {
+                toBack(path);
                 return { kind: "held", session: record.sessionId, elapsedMs: nowMs() - startedAt };
+            }
         }
         finally {
             clearInterval(beat);
             claim.release();
         }
     }
+    if (pending.length > batch.length)
+        return { kind: "scanned" };
+    // Every record of this pass is examined: the next step lists the line again.
+    state.pass = undefined;
     return { kind: "idle" };
 }
 //# sourceMappingURL=drain.js.map

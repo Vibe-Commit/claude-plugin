@@ -289,6 +289,9 @@ export function sealOutcome(closed) {
             return { kind: "sealed" };
         case "lock-lost":
             return { kind: "lost" };
+        // Only the drain sets a byte budget, and it reads `paused` itself, before this: no seal now.
+        case "paused":
+            return null;
         case "refused":
             return { kind: "later", ...(closed.delivery.kind === "attempted" && closed.delivery.retryAfterMs !== undefined ? { retryAfterMs: closed.delivery.retryAfterMs } : {}) };
         case "subagents-held": {
@@ -366,6 +369,7 @@ export async function closeForSeal(args) {
         requestTimeoutMs: cfg.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
         byWorker: true,
         heartbeat: args.heartbeat,
+        ...(args.mayContinue === undefined ? {} : { mayContinue: args.mayContinue }),
     });
 }
 /**

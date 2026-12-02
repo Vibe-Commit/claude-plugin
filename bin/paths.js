@@ -275,6 +275,10 @@ export function uploaderLockPath(home, identity) {
 export function uploaderStatusPath(home, identity) {
     return join(targetsDir(home), `uploader.${identity.slice(0, 32)}.status`);
 }
+/** The idle drain's bytes per minute over the last hour, for ONE identity (`drain.ts`, the hourly cap). Written only by the worker holding that identity's lock. */
+export function uploaderDrainHourPath(home, identity) {
+    return join(targetsDir(home), `uploader.${identity.slice(0, 32)}.drain`);
+}
 /**
  * U3 — `<repo digest>/<session>.live`: the HOOK-only liveness stamp (`firing.ts`). Beside the session's state file, with an extension
  * that is neither `.json` nor `.jsonl`, so no scan of state files (`lastSendForRepo`, `stuckForRepo`) takes it for a session.

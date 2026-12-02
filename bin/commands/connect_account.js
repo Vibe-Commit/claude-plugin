@@ -214,7 +214,7 @@ export function commitG(ctx, g, save = saveCredential) {
  * so another verb's retry leaves it alone while the question is open) and removed once the credential is kept or cleanly revoked
  * (`removePendingRevoke`). `refusal()` says why a row could not be written; `origin()` is the origin the row records.
  *
- * This is the ONLY module that writes a pending-revoke row (`connect-g-lifecycle.test.ts` pins it).
+ * This is the ONLY module that writes a pending-revoke row (`test/pending-revoke.test.ts` pins it).
  */
 export function writeAheadHold(ctx) {
     let refused = null;

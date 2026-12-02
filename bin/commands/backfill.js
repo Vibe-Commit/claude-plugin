@@ -474,6 +474,8 @@ function classify(outcome) {
             return { kind: "uploaded" };
         case "never-captured":
             return { kind: "failed", reason: BACKFILL.refusedByServer };
+        case "paused":
+        // Never here: backfill sets no byte budget (`CloseSessionInput.mayContinue`). Read as busy: a later run uploads what is left.
         case "lock-lost":
             // C25: another writer took the session while this run held it; nothing more was written. The session is "busy", as when the
             // lock could not be had at all, and a later run uploads what is left.
