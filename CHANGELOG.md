@@ -97,7 +97,9 @@ All notable changes to this plugin will be documented here.
   installed, given a hit's or an entry's `read.conversation` (never a label, a cite with turns or
   `npx vibecommit`), with a fallback to `read_conversation` page by page on an older capture client.
   Hits and entries carrying `in_this_pr` are described as having no label, prompts or `read`, and
-  the tools explain code "from the sessions behind it". The hooks-installed check that
+  the tools explain code "from the sessions behind it". The file-lane paragraph says git ignores the
+  `.vibecommit/conversations/` folder (never `git add -f` it), and that your capture leaves out what a
+  command naming that folder returns except in the cases the capture client's README lists. The hooks-installed check that
   asked a retired tool is gone; the successor bullet now says the assertion lets `explain_code` follow
   the new sha back. The SKILL.md frontmatter, README, `plugin.json` and `marketplace.json` name the new
   tools. Canonical here; `vibecommit-mcp`'s `rules_body.ts` and `claude_code.ts` mirror it (D117 §2),
