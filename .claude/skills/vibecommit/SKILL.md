@@ -88,13 +88,12 @@ Read tools:
   `repo`, `path`, `side` and the shas `git log -L` printed for the range as
   `commits`; the tool's description gives the exact command. Each entry names
   its commit, the conversation and turns that made it, the prompts asked
-  there, a `cite` and a `read`; an entry pointing to `get_pull_request_record`
-  (`in_this_pr`) has a `cite` and no prompts or `read`.
+  there, a `cite` and a `read`; an entry carrying `in_this_pr` has a `cite`
+  and no prompts or `read`.
 - `find_conversations` — list the conversations in one repository (`repo`) by
   activity (`since`, `until`) or by one of `commit`, `pull_request` or `file`.
   Each hit carries a `label`, a `cite` and a `read`; a pull request hit
-  pointing to `get_pull_request_record` (`in_this_pr`) has a `cite` and no
-  `label` or `read`.
+  carrying `in_this_pr` has a `cite` and no `label` or `read`.
 - `read_conversation` — read one conversation by a `cite` or its id. Without
   `turns` it returns an outline of every turn; with `turns` (one turn or a
   range of at most 50) it returns those turns. A hit's or an entry's `read`
