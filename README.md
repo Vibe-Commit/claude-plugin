@@ -16,9 +16,10 @@ That's it. Claude Code now:
 - Fires Claude Code hooks on `Stop`, `PreCompact`, and `SessionEnd` that invoke
   the bundled capture client directly — capture that does not depend on the
   agent calling a tool
-- Connects the VibeCommit MCP server, so your agent can search, blame and diff
-  your captured history (`search_history`, `blame_commit`, `commit_coverage`,
-  `get_conversation`, `diff_conversation`)
+- Connects the VibeCommit MCP server, so your agent can explain code from the
+  sessions that wrote it and find, read and diff your captured history
+  (`explain_code`, `find_conversations`, `read_conversation`,
+  `commit_coverage`, `diff_conversation`)
 
 ## Connect this machine (once)
 
@@ -88,9 +89,9 @@ cooperative flow relies on:
   commit); the server deduplicates, links continuations, and returns a
   `provenance_url`. Re-capturing the same conversation is a free no-op.
 
-The server also exposes read tools to search, read, and diff your captured
-history (`search_history`, `blame_commit`, `commit_coverage`,
-`get_conversation`, `diff_conversation`).
+The server also exposes read tools to explain code and to find, read and diff
+your captured history (`explain_code`, `find_conversations`,
+`read_conversation`, `commit_coverage`, `diff_conversation`).
 
 First call triggers OAuth in your browser (GitHub login). After that, every
 `commit_conversation` call is silent.
