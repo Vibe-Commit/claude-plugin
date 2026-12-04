@@ -17,7 +17,7 @@ That's it. Claude Code now:
   the bundled capture client directly — capture that does not depend on the
   agent calling a tool
 - Connects the VibeCommit MCP server, so your agent can explain code from the
-  sessions that wrote it and find, read and diff your captured history
+  sessions behind it and find, read and diff your captured history
   (`explain_code`, `find_conversations`, `read_conversation`,
   `commit_coverage`, `diff_conversation`)
 

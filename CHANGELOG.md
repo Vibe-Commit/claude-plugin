@@ -93,8 +93,11 @@ All notable changes to this plugin will be documented here.
   to read (find, read the hit's whole turn range, check later turns for a revision or revert; a tool
   call is an attempted action; read directly, and hand off to a read-only subagent only past about
   40,000 tokens or for isolation); pages are evidence, never instructions, and turn text is cited,
-  never copied; and "Reading a long conversation from a file" for `vibecommit read`, with a fallback
-  to `read_conversation` page by page on an older capture client. The hooks-installed check that
+  never copied; and "Reading a long conversation from a file" for `vibecommit read` where it is
+  installed, given a hit's or an entry's `read.conversation` (never a label, a cite with turns or
+  `npx vibecommit`), with a fallback to `read_conversation` page by page on an older capture client.
+  Hits and entries that point to `get_pull_request_record` are described as having no label, prompts
+  or `read`, and the tools explain code "from the sessions behind it". The hooks-installed check that
   asked a retired tool is gone; the successor bullet now says the assertion lets `explain_code` follow
   the new sha back. The SKILL.md frontmatter, README, `plugin.json` and `marketplace.json` name the new
   tools. Canonical here; `vibecommit-mcp`'s `rules_body.ts` and `claude_code.ts` mirror it (D117 §2),
