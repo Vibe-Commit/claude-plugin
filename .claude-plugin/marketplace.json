@@ -9,7 +9,7 @@
     {
       "name": "vibecommit",
       "source": "./",
-      "description": "Installs Claude Code hooks (Stop, PreCompact, SessionEnd) for deterministic capture, and MCP server config for searching, blaming, and diffing your history. The rules files are delivered by the server's setup tool, not by this plugin install.",
+      "description": "Installs Claude Code hooks (Stop, PreCompact, SessionEnd) for deterministic capture, and MCP server config for explaining code and finding, reading and diffing your history. The rules files are delivered by the server's setup tool, not by this plugin install.",
       "version": "1.0.0",
       "author": {
         "name": "VibeCommit"
