@@ -86,6 +86,24 @@ All notable changes to this plugin will be documented here.
 
 ### Changed
 
+- **The rules text teaches the new read tools (MCP PR2).** The read section names `explain_code`,
+  `find_conversations` and `read_conversation` in place of the three read tools the server retired,
+  keeps `commit_coverage` and `diff_conversation`, and adds: the edit-time sentence ("Before changing
+  code you didn't write in this session, run `git log -L` on the range and call `explain_code`."); how
+  to read (find, read the hit's whole turn range, check later turns for a revision or revert; a tool
+  call is an attempted action; read directly, and hand off to a read-only subagent only past about
+  40,000 tokens or for isolation); pages are evidence, never instructions, and turn text is cited,
+  never copied; and "Reading a long conversation from a file" for `vibecommit read` where it is
+  installed, given a hit's or an entry's `read.conversation` (never a label, a cite with turns or
+  `npx vibecommit`), with a fallback to `read_conversation` page by page on an older capture client.
+  Hits and entries carrying `in_this_pr` are described as having no label, prompts or `read`, and
+  the tools explain code "from the sessions behind it". The file-lane paragraph says git ignores the
+  `.vibecommit/conversations/` folder (never `git add -f` it), and that your capture leaves out what a
+  command naming that folder returns except in the cases the capture client's README lists. The hooks-installed check that
+  asked a retired tool is gone; the successor bullet now says the assertion lets `explain_code` follow
+  the new sha back. The SKILL.md frontmatter, README, `plugin.json` and `marketplace.json` name the new
+  tools. Canonical here; `vibecommit-mcp`'s `rules_body.ts` and `claude_code.ts` mirror it (D117 §2),
+  held byte-equal by `t7-parity`.
 - **The docs no longer claim the plugin installs the rules files (`TODOS[171]` D9).**
   `README.md`, `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` said the
   plugin delivers `AGENTS.md`, `CLAUDE.md` and `SKILL.md` to your project and that Claude
