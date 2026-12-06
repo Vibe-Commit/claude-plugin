@@ -89,7 +89,9 @@ Read tools:
   there, a `cite` and a `read`; an entry carrying `in_this_pr` has a `cite`
   and no prompts or `read`.
 - `find_conversations` — list the conversations in one repository (`repo`) by
-  activity (`since`, `until`) or by one of `commit`, `pull_request` or `file`.
+  activity (`since`, `until`), by one of `commit`, `pull_request` or `file`,
+  or by `query` (an exact snippet or all of some words from what people typed;
+  best match first, with a `match` naming the turn).
   Each hit carries a `label`, a `cite` and a `read`; a pull request hit
   carrying `in_this_pr` has a `cite` and no `label` or `read`.
 - `read_conversation` — read one conversation by a `cite` or its id. Without
