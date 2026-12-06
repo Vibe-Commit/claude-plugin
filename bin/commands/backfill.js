@@ -27,13 +27,16 @@
  * backfill y/N, one session at a time just before its upload, a Claude Code session has ONE value read from its
  * transcript: the `cwd` of the first record that carries one (`firstRecordedCwd`). It uploads only if that path is
  * absolute, exists, is a git work tree, and is the same clone (common dir) the folder was matched to. This is an exception
- * to D60 §D6 (the client may display transcripts but not analyze them), and it is the ONLY one: the scan, the picker and
- * the offer open no transcript, and nothing else is read from this one. Codex needs no check (its index already holds the
- * real `cwd`). Cursor records no folder at all (measured, STATIC), so its sessions are never uploaded and are counted instead.
+ * to D60 §D6 (the client may display transcripts but not analyze them), exception 1: the scan, the picker and the offer open
+ * no transcript, and nothing else is read from this one. Codex needs no folder check (its index already holds the real `cwd`);
+ * its exception 2 (P11, 2026-12-04, `paths.ts`) reads a rollout's FIRST LINE, after the same yes and checks, only to tell a
+ * session of its own from a sub-agent that travels under its parent's (`codexAdmission`). Cursor records no folder at all (measured, STATIC), so its sessions are never uploaded and are counted instead.
  */
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
+import { classifyCodexRollout, codexThreadRows } from "../agents/codex_children.js";
 import { codexThreadIdOf } from "../agents/codex_cli.js";
+import { loadCodexThreadNotes, saveCodexThreadNotes } from "../codex_children_state.js";
 import { admitsTranscript, agentIsolatesRecords, DIALECTS } from "../agents/registry.js";
 import { BACKFILL, COMMANDS, CONNECT, REJECTED, SCAN, URLS, shortDate } from "../copy/index.js";
 import { captureStanding, grantsUnreadable, hasAnyConsent, isCaptureAllowed } from "../consent.js";
@@ -43,8 +46,9 @@ import { EXIT } from "../exit.js";
 import { firstReflogSeconds, onceStrictRepoSlug } from "../git.js";
 import { FOLDER_REPOSITORY_FORBIDDEN } from "../policy.js";
 import { CAPTURE_NOT_APPROVED, ingestUrl } from "../post.js";
+import { isCodexFoldId } from "../paths.js";
 import { resolveProjectKeys } from "../project.js";
-import { TOP_LEVEL_CWD_ONLY, findSubagentTranscriptsChecked, groupKey, loadTargetRecord, scanTranscriptKeys, stopKeyOf, stopTarget } from "../session_targets.js";
+import { TOP_LEVEL_CWD_ONLY, codexFoldSkipOf, findSubagentTranscriptsChecked, forgetCodexFoldSkips, groupKey, loadTargetRecord, scanTranscriptKeys, stopKeyOf, stopTarget } from "../session_targets.js";
 import { SESSION_LIVE_WINDOW_MS } from "../spool.js";
 import { fileState, loadSessionState, sealIsCurrent } from "../state.js";
 import { glyph, paint, renderErrorBlock, tildePath, truncateMiddle, truncatePath, wrap, WRAP_COLUMNS } from "../term.js";
@@ -113,6 +117,7 @@ export function planBackfill(ctx, scanFn = scanMachine) {
     };
     const repos = [];
     const noReflog = new Map();
+    const notes = loadCodexThreadNotes(ctx.home);
     let total = 0;
     let cursorSessions = 0;
     let overSize = 0;
@@ -137,6 +142,8 @@ export function planBackfill(ctx, scanFn = scanMachine) {
                 : fileState(loadSessionState(ctx.home, { repoKey: member.clone, sessionId }), "main").sentOffset;
             if (sent >= found.size)
                 continue;
+            if (member.agent === "codex-cli" && sessionId !== null && codexChildSettled(ctx.home, notes, sessionId, found.size))
+                continue;
             if (member.agent === "cursor") {
                 cursorSessions += 1;
                 continue;
@@ -159,7 +166,7 @@ export function planBackfill(ctx, scanFn = scanMachine) {
         repos.push({ slug: repo.slug, candidates });
         total += candidates.length;
     }
-    const parent = planParentSessions(ctx, scanned);
+    const parent = planParentSessions(ctx, scanned, notes);
     total += parent.length;
     return {
         repos,
@@ -177,7 +184,7 @@ export function planBackfill(ctx, scanFn = scanMachine) {
  * record says it is settled with every target's ledger at its end is done; one that touched nothing chosen is re-checked each run
  * (cheap, and a later grant may change the answer), which the offer says plainly.
  */
-function planParentSessions(ctx, scanned) {
+function planParentSessions(ctx, scanned, notes) {
     const nowMs = (ctx.now ?? (() => new Date()))().getTime();
     if (!hasAnyConsent(ctx.home))
         return [];
@@ -195,6 +202,8 @@ function planParentSessions(ctx, scanned) {
             const sessionId = sessionIdOf(member.agent, member.session.path);
             if (sessionId === null)
                 continue;
+            if (member.agent === "codex-cli" && codexChildSettled(ctx.home, notes, sessionId, found.size))
+                continue;
             if (parentDone(ctx.home, ctx.env, sessionId, member.session.path, found.size, nowMs - found.mtimeMs >= SESSION_LIVE_WINDOW_MS))
                 continue;
             out.push({
@@ -209,6 +218,18 @@ function planParentSessions(ctx, scanned) {
         }
     }
     return out.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.path < b.path ? -1 : 1));
+}
+/**
+ * A Codex thread a previous run found to be a sub-agent, with nothing left for a run to do (`codex_children_state.ts`): sent with its
+ * parent to its current size, judged unable to fold, or naming no parent. Opens no transcript: notes and ledgers only.
+ */
+function codexChildSettled(home, notes, threadId, size) {
+    const note = notes.get(threadId);
+    if (note === undefined)
+        return false;
+    if (note.parent === null || note.skip !== undefined)
+        return true;
+    return sentAcrossTargets(home, note.parent, `agent-${threadId}`) >= size;
 }
 /**
  * Has this target's ledger sent EVERY stream of the session to its end (C29 ii)? The main stream to `mainEof` and each delegated file to
@@ -244,7 +265,8 @@ function parentDone(home, env, sessionId, transcriptPath, size, quiet) {
     // it says nothing about a delegated file that appeared, or a file that GREW, since. Each stream's cursor remembers the size it
     // scanned (`size`), so a stream whose file is a different size now has unread bytes, and a stream with no cursor at all was never read.
     // A directory that cannot be LISTED is not an empty one (C17 #2): the delegated streams are unknown, so the session is not done.
-    const listing = findSubagentTranscriptsChecked(home, env, transcriptPath);
+    // `plan`: before the yes, so no Codex child's first line is read here; a child is offered on its own row and judged after the yes.
+    const listing = findSubagentTranscriptsChecked(home, env, transcriptPath, "plan");
     if (listing.listFailed)
         return false;
     const subs = listing.found;
@@ -509,6 +531,118 @@ function classify(outcome) {
         }
     }
 }
+/** The most of a stream any of the session's target ledgers has sent. */
+function sentAcrossTargets(home, sessionId, fileKey) {
+    let most = 0;
+    for (const target of loadTargetRecord(home, sessionId)?.targets ?? []) {
+        most = Math.max(most, fileState(loadSessionState(home, { repoKey: target.ledgerKey, sessionId }), fileKey).sentOffset);
+    }
+    return most;
+}
+const CODEX_SKIP_REASON = {
+    header: BACKFILL.codexHeaderUnreadable,
+    "no-parent": BACKFILL.codexNoParent,
+    "parent-unmatched": BACKFILL.codexParentUnmatched,
+};
+/**
+ * ⛔ D60 §D6 EXCEPTION 2 (P11, 2026-12-04; `paths.ts`): is this Codex rollout a session of its own, or a sub-agent that travels under its
+ * parent's session? Its first line says, and it is read only here: after the yes, the consent check and the admission rules before
+ * this call. A rollout that is not a root is never uploaded under its own id: a child goes with its parent (the parent's close sends
+ * it first, `findSubagentTranscriptsChecked`), and one that cannot be told or matched is skipped with its reason.
+ */
+function codexAdmission(run, path, closeParent) {
+    const what = classifyCodexRollout(path, run.codexIndex());
+    if (what.kind === "root")
+        return null;
+    if (what.kind === "skip") {
+        // A sub-agent naming no parent never will: noted, so it is not offered again. The other skips are re-checked on the next run.
+        const own = codexThreadIdOf(path);
+        if (what.why === "no-parent" && own !== null && isCodexFoldId(own))
+            run.learned.set(own, { parent: null });
+        return { kind: "skipped", reason: CODEX_SKIP_REASON[what.why] };
+    }
+    const fileKey = `agent-${what.childId}`;
+    run.learned.set(what.childId, { parent: what.parentId });
+    const parentId = what.parentId;
+    run.children.push({
+        parentId,
+        childId: what.childId,
+        fileKey,
+        sentBefore: sentAcrossTargets(run.ctx.home, parentId, fileKey),
+        closeParent: (parentPath) => closeParent(parentPath, parentId),
+    });
+    return { kind: "deferred" };
+}
+/**
+ * A Codex sub-agent's outcome, once every session of the run has gone: sent with its parent this run, already sent before it, or
+ * skipped: its parent was not uploaded; it ran in a different folder from its parent (`findCodexChildren` looks only in the parent's
+ * folder: a stated residual); or the discovery judged it unable to fold (`codexChildMayFold`: its parent's session was declared over
+ * before it started, or went a day without a delivery and was never declared over). `parentClose` is the close `closeCodexParents`
+ * ran for it, if any. A child the discovery never judged is never noted: the next run judges it again.
+ */
+function codexChildResult(run, child, parentClose) {
+    const home = run.ctx.home;
+    const sent = sentAcrossTargets(home, child.parentId, child.fileKey);
+    if (sent > child.sentBefore)
+        return { kind: "uploaded" };
+    if (sent > 0)
+        return { kind: "skipped", reason: BACKFILL.codexAlreadySent };
+    if (sentAcrossTargets(home, child.parentId, "main") === 0)
+        return { kind: "skipped", reason: BACKFILL.codexParentNotUploaded };
+    if (codexFolderDiffers(run, child)) {
+        run.learned.set(child.childId, { parent: child.parentId, skip: "folder" });
+        return { kind: "skipped", reason: CODEX_CHILD_SKIP_REASON.folder };
+    }
+    const verdict = codexFoldSkipOf(child.parentId, child.fileKey);
+    if (verdict === undefined) {
+        // The discovery did not skip it and it did not go: its parent's close failed, or the discovery never listed it. Not noted: the
+        // next run tries again.
+        if (parentClose?.kind === "failed" || parentClose?.kind === "held")
+            return parentClose;
+        return { kind: "skipped", reason: BACKFILL.codexParentUnmatched };
+    }
+    run.learned.set(child.childId, { parent: child.parentId, skip: verdict });
+    return { kind: "skipped", reason: CODEX_CHILD_SKIP_REASON[verdict] };
+}
+/** The child's index row names a different folder from its parent's. */
+function codexFolderDiffers(run, child) {
+    const index = run.codexIndex();
+    const own = index?.get(child.childId);
+    const parent = index?.get(child.parentId);
+    return own !== undefined && parent !== undefined && own.cwd !== parent.cwd;
+}
+/**
+ * The parents this run never took through discovery, judged now, once each: a child offered alone (its parent already sent to its end,
+ * so not in the offer) is otherwise never discovered, and would be judged on nothing. The parent's discovery runs (its line-1 reads were
+ * made by `codexAdmission` already); only a parent with one of these children LISTED (it can fold) is closed, to send it. A parent whose
+ * children cannot fold is not closed: a close would send a seal for nothing.
+ */
+async function closeCodexParents(run) {
+    const { home, env } = run.ctx;
+    const closed = new Map();
+    const judged = new Set();
+    for (const child of run.children) {
+        if (run.closed.has(child.parentId) || judged.has(child.parentId))
+            continue;
+        if (sentAcrossTargets(home, child.parentId, child.fileKey) > child.sentBefore || codexFolderDiffers(run, child))
+            continue;
+        const parent = run.codexIndex()?.get(child.parentId);
+        if (parent === undefined)
+            continue;
+        judged.add(child.parentId);
+        const listing = findSubagentTranscriptsChecked(home, env, parent.rollout);
+        const owed = new Set(run.children.filter((c) => c.parentId === child.parentId).map((c) => c.fileKey));
+        if (listing.listFailed || !listing.found.some((stream) => owed.has(stream.fileKey)))
+            continue;
+        closed.set(child.parentId, await child.closeParent(parent.rollout));
+    }
+    return closed;
+}
+const CODEX_CHILD_SKIP_REASON = {
+    late: BACKFILL.codexParentSealed,
+    idle: BACKFILL.codexSessionIdle,
+    folder: BACKFILL.codexOtherFolder,
+};
 /**
  * U5b — what a session's recorded firings are replayed with (`finalize.takeSessionLock`), under the lock `resolveSessionTargets` takes, BEFORE
  * the close reads the spool union: after U6 the hook promotes nothing and writes no state file, so a replay is the only thing that does.
@@ -541,6 +675,12 @@ async function uploadOne(run, candidate) {
     // since then must stop the rest of this repo, not just the ones not yet offered.
     if (!isCaptureAllowed(ctx.home, keys, () => candidate.slug))
         return { kind: "skipped", reason: BACKFILL.turnedOff };
+    // Exception 2: a Codex sub-agent travels under its parent's session, never its own.
+    if (candidate.agent === "codex-cli") {
+        const codex = codexAdmission(run, candidate.path, (path, sessionId) => uploadOne(run, { ...candidate, path, sessionId }));
+        if (codex !== null)
+            return codex;
+    }
     // Exception 1. A Claude Code session says where it started inside its own transcript; Codex's index already did.
     if (candidate.agent === "claude-code") {
         const recorded = run.readCwd(candidate.path);
@@ -561,6 +701,7 @@ async function uploadOne(run, candidate) {
     // ledger is written. It returns none when the strict slug failed (git timed out: the old fallback answered `local:<hash>`, a WRONG
     // repository identity that a later hook would then adopt along with its ledger) or when the root was deferred (a fresh ledger at
     // `keys.worktree` is the double send that deferral exists to prevent). The next run, with git answering, uploads it properly.
+    run.closed.add(candidate.sessionId);
     const releases = [];
     try {
         // `turnEndCwd` is the folder the OFFER verified this session belongs to (the agent's own index, or the first `cwd` the transcript
@@ -632,6 +773,13 @@ async function uploadParent(run, candidate) {
     // ⛔ NOTHING IS READ without some consent on the machine (`vibecommit off` everywhere since the offer leaves nothing to find).
     if (!hasAnyConsent(ctx.home))
         return { kind: "skipped", reason: BACKFILL.turnedOff };
+    // Exception 2, as in `uploadOne`.
+    if (candidate.agent === "codex-cli") {
+        const codex = codexAdmission(run, candidate.path, (path, sessionId) => uploadParent(run, { ...candidate, path, sessionId }));
+        if (codex !== null)
+            return codex;
+    }
+    run.closed.add(candidate.sessionId);
     const releases = [];
     try {
         const resolved = await resolveSessionTargets({ home: ctx.home, env: ctx.env, nowMs: ctx.now().getTime(), turnEndCwd: null }, candidate.sessionId, candidate.path, null, releases, { replay: replayConfigOf(run) });
@@ -871,6 +1019,8 @@ flags = {}) {
     }
 }
 async function upload(ctx, plan, connection, deps, signal) {
+    // The Codex children's skip reasons are this run's own discoveries, never an earlier run's in the same process.
+    forgetCodexFoldSkips();
     const run = {
         ctx,
         url: connection.url,
@@ -878,9 +1028,29 @@ async function upload(ctx, plan, connection, deps, signal) {
         close: deps.closeSession ?? closeSession,
         readCwd: deps.readCwd ?? firstRecordedCwd,
         running: runningSessionIds(ctx.env),
+        codexIndex: (() => {
+            let index;
+            return () => (index === undefined ? (index = codexThreadRows(ctx.home, ctx.env)) : index);
+        })(),
+        children: [],
+        closed: new Set(),
+        learned: new Map(),
     };
+    try {
+        return await uploadGroups(ctx, plan, run, deps, signal);
+    }
+    finally {
+        saveCodexThreadNotes(ctx.home, run.learned);
+    }
+}
+async function uploadGroups(ctx, plan, run, deps, signal) {
     const parent = plan.parent ?? [];
-    const names = [...plan.repos.map((repo) => repo.slug), ...(parent.length > 0 ? [BACKFILL.parentLabel] : [])];
+    const offersCodex = [...plan.repos.flatMap((repo) => repo.candidates), ...parent].some((candidate) => candidate.agent === "codex-cli");
+    const names = [
+        ...plan.repos.map((repo) => repo.slug),
+        ...(parent.length > 0 ? [BACKFILL.parentLabel] : []),
+        ...(offersCodex ? [BACKFILL.codexSubagentsLabel] : []),
+    ];
     const column = ROW_INDENT + Math.min(SLUG_MAX, Math.max(...names.map((name) => name.length))) + COLUMN_GAP;
     const nameLine = (name, text) => `${" ".repeat(ROW_INDENT)}${truncateMiddle(name, column - ROW_INDENT - COLUMN_GAP).padEnd(column - ROW_INDENT)}${text}`;
     /** A repo's sessions, then the parent-folder group. */
@@ -912,6 +1082,8 @@ async function upload(ctx, plan, connection, deps, signal) {
                     : "clone" in candidate
                         ? await uploadOne(run, candidate)
                         : await uploadParent(run, candidate);
+                if (result.kind === "deferred")
+                    continue;
                 if (result.kind === "uploaded")
                     tally.uploaded += 1;
                 else if (result.kind === "skipped")
@@ -952,6 +1124,27 @@ async function upload(ctx, plan, connection, deps, signal) {
         ctx.stdout.write(slowShown && ctx.colour ? `\r${line}\n` : `${slowShown ? "\n" : ""}${line}\n`);
         if (tally.stopped)
             return stopRun(ctx, plan, uploaded, tally, deps.fromConnect === true);
+    }
+    // The Codex sub-agents, judged now that every parent session has had its turn: one line, under its own label.
+    if (run.children.length > 0) {
+        const tally = newTally();
+        const parentCloses = await closeCodexParents(run);
+        for (const child of run.children) {
+            const result = codexChildResult(run, child, parentCloses.get(child.parentId));
+            if (result.kind === "uploaded")
+                tally.uploaded += 1;
+            else if (result.kind === "skipped")
+                bump(tally.skipped, result.reason);
+            else if (result.kind === "failed")
+                bump(tally.failed, result.reason);
+            else if (result.kind === "held")
+                tally.held += 1;
+        }
+        uploaded += tally.uploaded;
+        skipped += sumOf(tally.skipped);
+        held += tally.held;
+        failed += sumOf(tally.failed);
+        writeLines(ctx.stdout, [paint(ctx.colour, "text", nameLine(BACKFILL.codexSubagentsLabel, tallyLine(tally)))]);
     }
     const clean = held === 0 && failed === 0;
     const summary = BACKFILL.summary(uploaded, plan.total, skipped, held, failed);

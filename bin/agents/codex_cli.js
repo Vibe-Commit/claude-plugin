@@ -4,8 +4,9 @@
  * ⚠ **DATA, described here; the readers land in later tasks of this wave.** What
  * this entry does today is put Codex's transcript root into the confinement
  * union and give `connect` a truthful answer about having no locator. The
- * scrubber it names is `CR-185`'s, and the delegated-transcript mechanism it
- * declares has no reader at all yet (see `DelegatedTranscripts`).
+ * scrubber it names is `CR-185`'s. Its delegated-transcript mechanism is
+ * `parent-link` (2026-12-04): sub-agent threads are found by their first line's
+ * parent id (`codex_children.ts`; see `DelegatedTranscripts`).
  *
  * ⛔ **Every number and mechanism below is CARRIED FROM THE TASK BRIEF, not
  * measured by this task.** They are recorded as the brief stated them so a later
@@ -177,6 +178,37 @@ function countUnindexed(root, rolloutPaths) {
  * so there is one normalisation and not two.
  */
 function codexSessionSource(home, env) {
+    const read = readCodexIndex(home, env);
+    if (read.kind === "unreadable")
+        return read;
+    const root = codexTranscriptRoot(home, env);
+    if (read.kind === "absent")
+        return { kind: "rows", rows: [], unindexed: read.countUnindexed ? countUnindexed(root, []) : 0 };
+    const rows = [];
+    for (const { cwd, origin, rollout, createdSec } of read.rows) {
+        if (!isInside(root, rollout) || !isTranscriptFile(root, rollout))
+            continue;
+        const session = sessionFile(rollout);
+        if (session === null)
+            continue;
+        rows.push({
+            cwd,
+            origin,
+            // `created_at` is whole SECONDS (measured), the rest of this client's
+            // times are milliseconds.
+            session: createdSec === null ? session : { ...session, startedMs: createdSec * 1000 },
+        });
+    }
+    // Every path an index row names counts as INDEXED, admitted or not: an archived thread's rollout
+    // is not "missing from the index", it is simply not capturable (`D11 · A`).
+    return { kind: "rows", rows, unindexed: countUnindexed(root, read.rows.map((row) => row.rollout)) };
+}
+/**
+ * Codex's thread index, read the one approved way (`D11 · A`): exactly `state_5.sqlite`, `readOnly`, the four columns after a
+ * `PRAGMA table_info` check, a 1000 ms busy timeout. Rows without a string `cwd` and `rollout_path` are dropped. Shared by `scan`
+ * (`codexSessionSource`) and the sub-agent finder (`codex_children.ts`), so there is one reader of the index and one surface.
+ */
+export function readCodexIndex(home, env) {
     const dir = codexIndexDir(home, env);
     const file = join(dir, CODEX_INDEX_FILE);
     let present;
@@ -186,7 +218,7 @@ function codexSessionSource(home, env) {
     catch (err) {
         const code = err.code;
         return code === "ENOENT" || code === "ENOTDIR"
-            ? { kind: "rows", rows: [], unindexed: 0 }
+            ? { kind: "absent", countUnindexed: false }
             : { kind: "unreadable", reason: "unreadable" };
     }
     if (!present.includes(CODEX_INDEX_FILE)) {
@@ -195,7 +227,7 @@ function codexSessionSource(home, env) {
         // never recorded a thread — and its rollouts, if any, are all unindexed.
         return present.some((name) => /^state_\d+\.sqlite$/.test(name))
             ? { kind: "unreadable", reason: "unrecognised index" }
-            : { kind: "rows", rows: [], unindexed: countUnindexed(codexTranscriptRoot(home, env), []) };
+            : { kind: "absent", countUnindexed: true };
     }
     let sqlite;
     try {
@@ -213,30 +245,14 @@ function codexSessionSource(home, env) {
         db.exec(`PRAGMA busy_timeout = ${CODEX_BUSY_TIMEOUT_MS}`);
         if (!hasIndexColumns(db))
             return { kind: "unreadable", reason: "unrecognised index" };
-        const root = codexTranscriptRoot(home, env);
         const rows = [];
-        const named = [];
         for (const row of db.prepare(CODEX_INDEX_SQL).all()) {
             const { cwd, git_origin_url: origin, rollout_path: rollout, created_at: created } = row;
             if (typeof cwd !== "string" || typeof rollout !== "string")
                 continue;
-            // Every path an index row names counts as INDEXED, admitted or not: an archived thread's rollout
-            // is not "missing from the index", it is simply not capturable (`D11 · A`).
-            named.push(rollout);
-            if (!isInside(root, rollout) || !isTranscriptFile(root, rollout))
-                continue;
-            const session = sessionFile(rollout);
-            if (session === null)
-                continue;
-            rows.push({
-                cwd,
-                origin: typeof origin === "string" ? origin : null,
-                // `created_at` is whole SECONDS (measured), the rest of this client's
-                // times are milliseconds.
-                session: typeof created === "number" ? { ...session, startedMs: created * 1000 } : session,
-            });
+            rows.push({ cwd, origin: typeof origin === "string" ? origin : null, rollout, createdSec: typeof created === "number" ? created : null });
         }
-        return { kind: "rows", rows, unindexed: countUnindexed(root, named) };
+        return { kind: "rows", rows };
     }
     catch (err) {
         return { kind: "unreadable", reason: readFailure(err) };
@@ -374,10 +390,10 @@ export const CODEX_CLI = {
             clientBudgetMs: CODEX_SESSION_START_CLIENT_MS,
         },
     },
-    // The delegated path ARRIVES on stdin as `agent_transcript_path` — there is no
-    // directory to glob. Nothing parses it yet; the discriminator is here so the
-    // Claude glob cannot run against a layout that has no `subagents/`.
-    delegatedTranscripts: "announce",
+    // A sub-agent is a thread of its own, with its own date-keyed rollout, and fires none of our hooks (stamp probe: 5 Stop firings
+    // for 5 root sessions). Its first line names its parent, so the root's streams find it through the index (`codex_children.ts`) and
+    // send it as `agent-<childId>` under the root's session id (Alexander, 2026-12-04: "Fold under parent, now").
+    delegatedTranscripts: "parent-link",
     redaction: "codex-cli",
     // A Codex rollout names a folder on few record types (measured on 369 rollouts, 18,798 records): `session_meta` and `turn_context` carry
     // `payload.cwd`, and a finished command item (`event_msg` / `item_completed` / `CommandExecution`) carries `item.cwd` as a `file://` URL. The folder

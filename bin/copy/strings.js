@@ -35,7 +35,9 @@ export const HELP = {
         auth: "Sign in again, or replace this machine's credential.",
         status: "Show what is captured and when it last uploaded.",
         scan: "List repositories coding agents ran in. Uploads nothing.",
-        why: "Show the conversation behind the commit that changed a line.",
+        why: "Show the conversations behind the commits that changed a line.",
+        // DRAFT copy (PR-a, the file lane): the plan names the verb, not its help line.
+        read: "Write a recorded conversation to a file you can search.",
         report: "Show this repository's capture coverage.",
         off: "Stop capturing a repository: this one, or one you name.",
         finalize: "Close a finished session so its last commits can be recorded.",
@@ -63,8 +65,11 @@ export const HELP = {
         status: "Show whether capture is on for this repo, or for this machine outside a repo, and when it last succeeded.",
         // 4.15 (T15): the approved help line, verbatim. The same sentence as `HELP.short.off`.
         off: "Stop capturing a repository: this one, or one you name.",
-        // VERBATIM-APPROVED (D61 §PS6). Any reword needs a new claims-register row.
-        why: "Show the conversation turns recorded against the commit that last changed this line.",
+        // Was VERBATIM-APPROVED (D61 §PS6): "…the commit that last changed this line". Replaced at 0.18.0 (O1, 2026-12-05) because T10 moved
+        // `why` onto explain_code, which answers for every commit `git log -L` lists. Any reword needs a new claims-register row.
+        why: "Show the recorded conversations behind the commits that changed a line or a range of lines.",
+        // DRAFT copy (PR-a, the file lane; plan section 2.6).
+        read: "Write a recorded conversation to a file in this workspace, so an agent can search it and read one turn at a time. The folder is never committed.",
         // FB4 (review finding 7, plan 4.3): the approved text. The coverage is the whole repository, so no window is named (4.16).
         report: "Show this repository's capture coverage.",
         // `TODOS[146]`. Typed by a person or a script AFTER a one-shot run, so it is in the list.
@@ -157,14 +162,29 @@ export const HELP = {
                 ["2", "Bad arguments, including owner/ (use the picker)."], // DRAFT copy (CLI UX PR-B, T15): the row wording.
             ],
         },
+        // DRAFT copy (PR-a, plan section 2.6 and D8).
+        read: {
+            usage: "vibecommit read <conversation> [--turns a-b] [--view compact|prompts]",
+            options: [
+                ["--turns", "Only these turns, as a number or a range, like 12-15. Default: every turn."],
+                ["--view", "compact (default): each prompt, its tool calls and the final answer. prompts: the prompts only."],
+            ],
+            exits: [
+                ["0", "The file was written."],
+                ["1", "Failed, or stopped at the read limit. An earlier file is kept."],
+                ["2", "Bad arguments."],
+                ["3", "Not signed in."],
+            ],
+        },
         why: {
-            usage: "vibecommit why <file>:<line> [--json]",
+            usage: "vibecommit why <file>:<line>[-<end>] [--json]",
             options: [["--json", "Print one JSON document instead of text."]],
             exits: [
                 ["0", "Answered."],
                 ["1", "Failed."],
                 ["2", "Bad arguments."],
                 ["3", "Not connected."],
+                ["4", "No conversation recorded for those lines."],
             ],
         },
         report: {
@@ -194,7 +214,7 @@ export const HELP = {
             exits: [
                 ["0", "Closed (the server confirmed the last turn is recorded), or nothing closed (Enter at the list)."],
                 ["1", "Failed or cancelled (Ctrl+C, ten misses at the list): not a git repository, a transcript that cannot be read, a credential that is no longer accepted, or a delivery that failed."],
-                ["2", "Bad arguments, or several sessions with no terminal. Also an unknown or still-running session, or several recent sessions for --latest."],
+                ["2", "Bad arguments, or several sessions with no terminal. Also an unknown or still-running session, several recent sessions for --latest, or a Codex session id that more than one transcript has."],
                 ["3", "Not connected: this repo is not captured, or this machine has no credential."],
                 ["5", "Delivered, but the server did not confirm it. Treat it as not closed."],
             ],
@@ -1313,6 +1333,21 @@ export const BACKFILL = {
     repositoryForbidden: "another organization owns this repository",
     noRepoIdentity: "no repository identity",
     unrecognisedFileName: "the file name isn't a session id",
+    /**
+     * Codex sub-agents (2026-12-04): each travels under its parent session, so the run reports them on one line of their own, after every
+     * parent session has gone.
+     */
+    codexSubagentsLabel: "Codex sub-agents",
+    codexHeaderUnreadable: "its first record couldn't be read",
+    codexNoParent: "a sub-agent with no parent session recorded",
+    codexParentUnmatched: "its parent session couldn't be matched",
+    codexParentSealed: "its parent session was uploaded before it",
+    /** P11, 2026-12-04: the idle skip's own tally line. */
+    codexSessionIdle: "session idle > 24 h, never finalized",
+    /** The stated residual: a child is looked for only in its parent's folder. */
+    codexOtherFolder: "it ran in a different folder from its parent session",
+    codexParentNotUploaded: "its parent session wasn't uploaded",
+    codexAlreadySent: "already sent with its parent session",
     /** The summary. The glyph is `ok` only when nothing was held, stopped or failed. */
     summary: (uploaded, total, skipped, held, failed) => {
         const noun = total === 1 ? "session" : "sessions";
@@ -1677,304 +1712,75 @@ export const OFF = {
         : "Capture is already stopped for this repository while the file can't be read.",
 };
 /**
- * `vibecommit why` — `CR-086`, W9.
+ * `vibecommit why <file>:<line>[-<end>]` (T10, 0.18.0): the recorded conversations behind the commits that made a range of lines,
+ * read from mcp's `explain_code`.
  *
- * The screen is drawn in style guide §10.4 (layout), §10.5 (sub-agent
- * attribution) and §10.6-A/B (the two absences this verb owns), and the copy is
- * NORMATIVELY §R3's decision table in `docs/designs/claims-audit-why.md`. §10.4
- * is explicit that §R3 governs and that it must not be paraphrased here, so the
- * per-grade sentences live in `grades.ts` behind the one header renderer and
- * this object holds only what §R3 tables SEPARATELY from the grade.
+ * The page's own words (each entry's `found_via` and pull-request label, the coverage lines `squash_hop`, `recording_since`,
+ * `pull_requests`, `uncommitted`, the excluded-sessions reason and fix, the notes, and the record's notice) are written by the server and
+ * rendered as sent, made terminal-safe. The design gave those words to the server (explain_code output, "found_via in plain words"), so
+ * an agent and a terminal read the same sentence. What this object holds is the client's own frame around them.
  *
- * ## ⚠ THE HOLE THIS SURFACE SHIPS WITH, HELD OPEN AND NAMED — `CR-129`
- *
- * §R3's sub-agent attribution table has three rows and **two of them read data
- * nothing produces**. Measured at `vibecommit-schema` `2c77400`,
- * `vibecommit-mcp` `eeda878` and here at `4dcf47d`, every tracked blob read as
- * utf8 (never `grep` — `src/redact.ts` carries literal NUL bytes and `grep -I`
- * skips it silently):
- *
- *   - `capture_turns.subagent_count` — **0 hits in all three repos** at those
- *     SHAs. `TODOS[74]` assumed the column; nothing had added it.
- *     ⚠ **UPDATED BY `CR-129d` (W10): THE COLUMN NOW EXISTS AND STILL HAS NO
- *     PRODUCER.** `CR-129a` added it at `vibecommit-schema` `f3022c5` —
- *     `integer`, nullable, no default. Nothing writes it (mcp's
- *     `insertCaptureTurns` is a seven-key literal) and nothing emits it
- *     (`blame_commit` selects `position, turn_hash`), so the marker still
- *     cannot render from real data. The measurement above is kept because it
- *     is dated and was true; **this note is the correction, not a rewrite.**
- *     ⚠ A six-column tally stood here and is gone — it was an exact
- *     transcription of the original `create table` that three later
- *     migrations emptied, including one renaming `workspace_id` to `org_id`.
- *     D101: write the predicate, never the count.
- *   - `commit_file_attribution` EXISTS (`CR-070`,
- *     `20260814000000_cr070_commit_graph.sql:278`) and **has no writer**:
- *     `CR-072` shipped the edge only and said so
- *     (`vibecommit-mcp/src/conversation/edge_derivation.ts:56-64`). That table
- *     is where `agent_id` lives.
- *
- * So `agent_id` is a column on a table nothing writes, and `subagent_count` is
- * not a column at all. `TODOS[74]` says of that minimum: *"E1 cannot ship
- * without it… silence about a delegated edit is an overclaim about who wrote
- * the code."* Both halves are true, and the resolution is neither to omit the
- * requirement nor to fake it: **the absence renders, in the absence grammar,
- * naming what it is and what would change it.**
- *
- * ⚠ `agent_id` NULL is SEMANTIC — the schema comment says *"NULL = the main
- * thread. The empty string is refused because '' would render as an unnamed
- * sub-agent — a plausible wrong answer rather than an error."* **`null` and
- * ABSENT are therefore different facts**: `null` means we know it was the main
- * thread; absent means we know nothing. An unmarked turn rendered from an
- * absent field is the overclaim, so `why.ts` requires the field to be PRESENT
- * before it renders a turn unmarked, and marks every turn otherwise.
- *
- * ## What is deliberately NOT here
- *
- * No grade word. §13.3: *"Grade words appear in `--json` only. Prose never
- * prints a bare grade"* — the two-tier structural summary plus the per-edge
- * evidence sentence render instead, and the evidence sentence is `grades.ts`'s.
- *
- * No `⛓` / `◇` glyphs. §10.5 draws them for the WEB surface; `DESIGN.md` §13.2's
- * `GLYPH` table has exactly three entries (`ok` / `warn` / `bad`) and neither is
- * in it. The CLI's binding requirement is §R3's prose evidence line, which
- * renders. Inventing a fourth glyph is a report to the orchestrator, not an edit
- * to `term.ts`.
- *
- * No colour on the attribution marker or on the grade (D65 §DR3, §DR4).
- * `agent_id` is an ACTOR IDENTITY, the same class as a branch name, and a
- * green/yellow/red grade ramp asserts a ranking §R3 forbids.
+ * ⛔ No causal verb about the code: an entry says which conversation MADE a commit that changed these lines, never that it explains,
+ * caused or is the reason for them.
  */
 export const WHY = {
-    // --- §R3: the turn-list framing. IDENTICAL AT ALL THREE GRADES. ---
-    /**
-     * ⚠ THIS is where D61 §PS6's file scope lives, and the reason it moved here.
-     * `commit_file_attribution` has no line ranges, so every sentence that
-     * INTRODUCES TURNS is file-scoped — and §PS6 requires the file scope to render
-     * on the same screen as the line number, which it does: the identity line
-     * above carries the line, this sentence carries the file.
-     *
-     * ⚠ §R3 bans a causal vocabulary on this sentence at all grades — *produced,
-     * caused, wrote this line, because, the reason, responsible for, explains, led
-     * to*. "Touched" is the approved verb and it is the weakest true one.
-     */
-    turnsIntro: (file) => `Turns that touched ${file} in this commit:`,
-    /**
-     * §R3's `match_kind` table, the `probable` row — `CR-138d` / `CR-109d`.
-     *
-     * ⚠ **THE ONLY DIFFERENCE BETWEEN THE TWO VARIANTS, AND IT MUST STAY VISIBLE.**
-     * §R3: `exact` renders the squash copy *unqualified* — the pair came from a
-     * recorded successor row — while `probable` renders it **plus a stated
-     * basis**. Rendering them identically is the folding D67 forbids: *"the
-     * disclosure would become the thing that hides the distinction."*
-     *
-     * ⚠ D105 makes this permanent rather than cosmetic: `match_kind` is in
-     * `commit_sha_successors`' primary key and `reject_history_mutation` raises
-     * on every UPDATE including `service_role`, **so a wrong row cannot be
-     * corrected.** A guess labelled as a guess is the only honest rendering.
-     *
-     * ⚠ `witnessed` is §R3's own word and the choice is deliberate. The obvious
-     * phrasing would have reached for the `observed` family, which is BLOCKED on
-     * this surface because it names a mechanism that exists in no repo (D113 §1)
-     * — a blocked claim arriving through a synonym nobody was checking. This
-     * comment names the trap without spelling the phrase, so a source-text scan
-     * does not fire on the note explaining the avoidance.
-     */
-    squashProbableBasis: "These two commits were matched by patch id rather than by a recorded successor row, so the pairing is read off the commits themselves and is not something capture witnessed.",
-    /**
-     * `TODOS[174]`, `D217` (`code` main `46d85c8`) — the THIRD `match_kind`, once mcp starts writing
-     * rewrite-link rows from an agent's own tool call rather than only from git's hook. Same shape as
-     * `squashProbableBasis` above: states what the pairing rests on and that capture did not witness it
-     * directly, claiming no more than that.
-     */
-    squashAssertedBasis: "This pairing was reported by an agent's tool call rather than recorded by git's own hook, so it is the agent's assertion and not something capture witnessed directly.",
-    /**
-     * ⚠ WHY THE TWO SHAS ON THE SQUASH SCREEN ARE DIFFERENT LENGTHS.
-     *
-     * Two builders — this one and `CR-101`'s on the web surface — read the
-     * asymmetry as a bug, and **the ruling was to explain it rather than remove
-     * it** (D120 §1 as revised). Web keeps parity by carrying the full value in
-     * the DOM; a terminal line has nowhere to put it, so the line says why.
-     *
-     * ⚠ **THE SENTENCE DOES NOT TELL THE READER TO RUN `git show` ON IT**, and
-     * that restraint is measured rather than cautious: cloned over the git
-     * transport after a squash-merge with branch delete, the original object is
-     * ABSENT and `git show` fails on the full sha as surely as on a short one.
-     * What the full value keeps is that it stays a complete identifier somebody
-     * else can look up. Promising a local command that fails in exactly the case
-     * this state exists for would be the plausible-wrong-answer class in copy.
-     */
-    squashShaLengths: "The recorded commit is written out in full because a squashed commit is often missing from a working copy, and a shortened id cannot be looked up once the commit is gone.",
-    /** §10.4's turn row: `turn 12  [Edit]  session.ts`. */
-    turnLabel: "turn",
-    /** §10.4: excerpts are `muted` and `>`-prefixed — verbatim, never a summary. */
-    excerptPrefix: ">",
-    // --- §R3: the sub-agent attribution table (§10.5). ---
-    /** Row 1 — `agent_id IS NOT NULL`. An identity, rendered plain (D65 §DR3). */
-    subAgentMarker: (agentId) => `· sub-agent ${agentId}`,
-    /**
-     * Row 2 — `capture_turns.subagent_count > 0`.
-     *
-     * ⚠ **NO PRODUCER EXISTS FOR THIS AND THE COLUMN IS NOT IN ANY SCHEMA.** It is
-     * implemented against a validated OPTIONAL payload field so that the day the
-     * column exists the row renders, and it is exercised in the suite against a
-     * synthetic payload — but nothing on the wire can populate it today, and this
-     * comment is the only honest place to say so. It is NOT rendered from a zero
-     * and NOT rendered from an absent field.
-     */
-    subAgentCountMarker: (count) => count === 1 ? "· includes 1 sub-agent record" : `· includes ${count} sub-agent records`,
-    /**
-     * The marker for a turn whose actor we cannot name — `CR-129`'s hole, on the
-     * turn itself rather than only in a footnote. §10.5: *"the turn header and the
-     * file-attribution table ALWAYS name the actor… hiding an actor"* is the thing
-     * that makes a claim. When we cannot name one, we say that, per turn.
-     */
-    actorUnrecordedMarker: "· actor not recorded",
-    /**
-     * The `CR-129` note, in the absence grammar — absence, cause, remedy.
-     *
-     * ⚠ NOT an `ABSENCE` state and it may not become one. Those five are
-     * whole-screen empty states that all exit 4; this is a caveat on a screen that
-     * HAS content, and `test/copy-absence.test.ts` asserts the set is exactly
-     * five. Same ruling the `ABSENCE` docblock already makes for the
-     * shallow-clone refusal: not every absence sentence is an absence STATE.
-     */
-    attributionWhat: "Sub-agent attribution is not recorded for these turns.",
-    /**
-     * ⚠ "on this screen", not "below" — caught by rendering it. The note sits
-     * AFTER the turn list, so a positional word was pointing the wrong way. A
-     * sentence that describes its own layout breaks silently when the layout
-     * moves; one that names the screen does not.
-     */
-    attributionWhy: "The per-turn attribution this marker reads has no writer yet, so no turn on this screen can be shown as main-thread work or as delegated work.",
-    /**
-     * ⚠ THE SECOND SENTENCE IS THE LOAD-BEARING ONE. Without it, an unmarked turn
-     * reads as a finding that the main thread wrote it — which is the inversion
-     * the register permanently BLOCKS, arriving through silence instead of through
-     * a sentence.
-     */
-    attributionNotAFinding: "An unmarked turn here is a missing record, not a finding about who wrote the code.",
-    attributionFix: "Nothing to fix on this machine. The marker renders once attribution is recorded.",
-    // --- §R3: the truncation notice, and the L2 no-silent-drops line. ---
-    /**
-     * §R3, verbatim. ⚠ **The selection rule is ORDINAL AND STATED** — *"in turn
-     * order"*, never *"most relevant"*, which is a ranking, which is server-side
-     * analysis and reverses D48–D51.
-     *
-     * ⚠ **Every number here comes from the PAYLOAD.** D60 §D1a: *"the client may
-     * render; it may not analyze."* Windowing an already-ordered list for display
-     * is rendering; DERIVING the numbers is not, so `why.ts` never counts the
-     * array it was handed.
-     */
-    /** R7: the notice when no turn has a stored number. A COUNT only: positions are not the numbers the rows print. */
-    truncationCount: (shown, total) => `Showing ${shown} of ${total} turns.`,
-    truncation: (from, to, total) => `Showing turns ${from}-${to} of ${total} that touched this file in this commit, in turn order.`,
-    /** §R3's L2: files in the commit whose `turn_hash` is NULL are COUNTED, never dropped. */
-    filesWithoutTurn: (count) => `${count} more files in this commit have no linked turn.`,
-    /** The one-file form. `1 more files` is the tell that a count was never read. */
-    /**
-     * Commit-edge T4 (design DD2, the SAME sentence as the commit page): the commit was made in the turn after #n, which is not stored yet. `#n` is the last
-     * turn shown, 1-based. "or ends" is Alexander's last-turn-seal D8 = A: a session that ends now stores its last turn. No command hint, by design.
-     */
-    turnPending: (n) => `Made in the turn after #${n}. That turn isn't recorded yet; it appears when the session continues or ends.`,
-    /** The same, when the turns shown carry no stored number (a capture uploaded before numbers were stored): no number is invented. */
-    turnPendingUnnumbered: "Made in the turn after the last one shown. That turn isn't recorded yet; it appears when the session continues or ends.",
-    fileWithoutTurn: "1 more file in this commit has no linked turn.",
-    // --- Usage. §13.7: a bad argument is exit 2, never exit 1. ---
+    /** The record's notice, from the page, prints first; this is the line that names what follows. */
+    heading: (target) => `Recorded conversations behind the commits that changed ${target}:`,
+    /** An entry's conversation when it has no title. */
+    untitled: "Untitled conversation",
+    turns: (window) => (window.includes("-") ? `turns ${window}` : `turn ${window}`),
+    committedIn: (turn) => `committed in turn ${turn}`,
+    committingTurnPending: "the committing turn isn't recorded yet",
+    pullRequest: (number) => `PR #${number}`,
+    turnLabel: (turn) => `turn ${turn}`,
+    askPending: "not recorded yet",
+    askErased: "erased",
+    askUnavailable: "couldn't be read",
+    laterChangedBy: (shas) => `Changed again later by ${shas}.`,
+    citeLabel: "cite",
+    coverageHeading: "Coverage:",
+    noCapture: (shas) => `No conversation is recorded for ${shas}.`,
+    noCaptureMore: (shas, more) => `No conversation is recorded for ${shas}, and ${more} more.`,
+    unresolved: (sha, asked) => `Not resolved: ${sha} (asked as ${asked}).`,
+    excluded: (count, reason) => `Left out ${count} of your own ${count === 1 ? "conversation" : "conversations"}: ${reason}.`,
+    turnsPending: (n) => (n === 1 ? "1 turn isn't recorded yet." : `${n} turns aren't recorded yet.`),
+    turnsErased: (n) => (n === 1 ? "1 turn was erased." : `${n} turns were erased.`),
+    turnsUnavailable: (n) => (n === 1 ? "1 turn couldn't be read." : `${n} turns couldn't be read.`),
+    unprocessed: (n) => (n === 1 ? "1 older commit was not looked at." : `${n} older commits were not looked at.`),
+    commitsCapped: (asked, total) => `Only the newest ${asked} of ${total} commits were asked about.`,
+    moreHistory: "There is more history than one answer holds. Narrow the range to see the rest.",
+    /** The page's read marker, printed last. */
+    readMarker: (id) => `read ${id}`,
+    /** Exit 4: the commits were asked about and no conversation is recorded for any of them. */
+    noHistory: "No recorded conversation made the commits behind these lines.",
+    /** Exit 4: every line named is an uncommitted edit, so there is no commit to ask about. Nothing was looked up. */
+    uncommittedWhat: "Those lines are not committed yet, so no conversation is recorded against them.",
+    uncommittedFix: "Commit them, then run this again.",
     usageWhat: "This command needs a file and a line number.",
-    usageWhy: 
-    // 0.17.4 (P7 FINAL): scoped to the lookup; the verb-start revoke retry may have read pending-revoke.json and sent a revoke.
-    "`why` answers for one line, so it cannot run without one. Nothing was looked up.",
+    usageWhy: "`why` answers for one line or a range of lines, as <file>:<line> or <file>:<start>-<end>, so it cannot run without one. Nothing was looked up.",
     usageFix: "Name the file and the line:",
-    /**
-     * `--json` — the REFUSAL COPY THAT STOOD HERE IS GONE, and its removal is the
-     * deliverable rather than a tidy-up (`CR-149`, D122 §2).
-     *
-     * It read *"`why` cannot produce JSON yet"*, and its docblock argued the
-     * refusal was *"the honest minimum rather than a gap"*. That was honest as a
-     * STOPGAP and false as a claim about design intent: **§13.3 REQUIRES `--json`
-     * on the read verbs**, so the flag was an UNBUILT FEATURE wearing the shape of
-     * a designed position — which is the harder defect to see, because a refusal
-     * reads as a decision. `src/json.ts` is the document; `status`, `why` and
-     * `report` all emit one.
-     *
-     * Nothing replaces these three constants. A verb that CAN answer the flag has
-     * no refusal to word.
-     */
-    /**
-     * The shallow-clone REFUSAL (D67's posture, D98's hazard class).
-     *
-     * ⚠ A REFUSAL IS NOT AN ABSENCE. `git blame` on a shallow clone attributes to
-     * the graft boundary and returns a plausible WRONG commit — a call that fails
-     * announces itself; a call that returns a plausible answer is absorbed by the
-     * caller. Shallow clones live in CI containers, which is exactly where nobody
-     * is watching. The `ABSENCE` docblock already rules on this for `report`: it
-     * is not a sixth state and one may not be written there.
-     */
-    shallowWhat: "This is a shallow clone, so `git blame` cannot be trusted here.",
+    shallowWhat: "This is a shallow clone, so the history of these lines cannot be trusted here.",
     shallowWhy: "A shallow clone stops at its graft boundary and attributes every older line to the oldest commit it holds. That answer looks ordinary and is wrong, so it is refused rather than shown.",
     shallowFix: "Fetch the full history, then run this again:",
     shallowFixCommand: "git fetch --unshallow",
-    /** `git blame` itself failed — no such file, no such line, or git said no. */
-    blameWhat: "`git blame` could not attribute that line.",
-    blameWhy: "git did not return a commit for it. The path may not be tracked in this repository, or the file may have fewer lines than the one named.",
-    blameFix: "Check the path and the line, then run this again:",
-    // --- The read lane. Every arm renders; none exits 0 silent (D61 round 3 §D8). ---
-    /**
-     * ⚠ A READ-LANE FAILURE MUST PRINT AND EXIT NON-ZERO. The whole reason the
-     * exit contract was split is that the hook rule — exit 0, stdout empty — would
-     * have made this verb fail SILENTLY on a 5xx. `src/exit.ts` says so at the top.
-     *
-     * ⚠ And never a bare HTTP status (§13.6). The status is what we know; it is
-     * not what the user can act on.
-     */
+    historyWhat: "git could not read the history of those lines.",
+    historyWhy: "The path may not be tracked in this repository, or the file may have fewer lines than the range names.",
+    historyFix: "Check the path and the lines, then run this again:",
     unreachableWhat: "VibeCommit could not reach the record service.",
     unreachableWhy: "The request did not complete, so no answer was read. The service may be down, or this machine may have no route to it.",
     serverErrorWhat: "The record service could not answer that.",
-    serverErrorWhy: 
-    // 0.17.5 (P7 FINAL): scoped to the record; the verb-start retry and the read lane's token refresh can change files first.
-    "The request reached the service and it returned a failure instead of a record. No record was read.",
+    serverErrorWhy: "The request reached the service and it returned a failure instead of a record. No record was read.",
     malformedWhat: "The record service returned an answer this version cannot read.",
     malformedWhy: "The response was not in the form this version expects, so none of it was rendered rather than part of it being guessed at.",
     readFix: "Try again, and report it if it continues:",
-    /**
-     * ⛔ VERSION SKEW — DISTINCT FROM `malformed`, AND THE DISTINCTION IS THE
-     * WHOLE POINT (`U1`, 2026-08-30).
-     *
-     * `parseBlameCommitPayload` is a STRICT ALLOWLIST on `state`: a value it does
-     * not know returns null, and null rendered as "malformed". So the day the
-     * server added a state, every client older than that day told the user its
-     * ANSWER WAS BROKEN — when the answer was fine and the CLIENT was old.
-     * `edge_unreadable` is the first such addition and it would have been the
-     * first casualty.
-     *
-     * ⚠ THE ROOT CAUSE, NOT THE SYMPTOM. Without this, every future state the
-     * server adds needs a lockstep client release FOREVER, and the coupling is
-     * invisible until a user hits it — worse here than in most protocols, because
-     * the vendored bundle in `claude-plugin/bin/` lags this source (10 commits at
-     * the time of writing) so "old client" is the NORMAL case, not the edge one.
-     *
-     * ## Why this is not a sixth ABSENCE state
-     *
-     * It is not an absence. Nothing is missing from the record — the server
-     * answered, and this build cannot render what it said. Same reason the
-     * shallow-clone refusal is not one: a REFUSAL and a SKEW are both about this
-     * client's limits, and `ABSENCE` is about the record's contents.
-     *
-     * ⚠ It still follows CR-112's grammar (absence · cause · remedy), because
-     * that grammar is what makes a dead end actionable, and here — unlike most of
-     * `ABSENCE` — the remedy is real: upgrading genuinely fixes it.
-     *
-     * ⚠ THE COPY MAY NOT NAME THE STATE IT COULD NOT READ. The whole premise is
-     * that this build does not know what that value means; printing it would
-     * invite the reader to interpret a token this client cannot interpret either.
-     */
+    rateLimitedWhat: "The record service asked to wait before the next lookup.",
+    rateLimitedWhy: (seconds) => `Too many lookups in the last minute. It asked for ${seconds} seconds.`,
+    rateLimitedWhyUnknown: "Too many lookups in the last minute.",
+    rateLimitedFix: "Wait, then run this again:",
     skewWhat: "The record service sent an answer this version is too old to show.",
-    skewWhy: "The service described this commit in a way this build does not recognise. The record itself is fine — this copy of the client cannot render it, so it showed nothing rather than guessing at part of it.",
-    /** The PLUGIN channel's remedy (`COMMANDS.pluginInstall`). */
+    skewWhy: "The service described these lines in a way this build does not recognise. The record itself is fine — this copy of the client cannot render it, so it showed nothing rather than guessing at part of it.",
     skewFix: "Reinstall the VibeCommit plugin to pick up the current client, then run this again:",
-    /** The npm channel's remedy (`COMMANDS.npmUpdate`): an npm install has no plugin to reinstall. */
     skewFixNpm: "Update VibeCommit to pick up the current client, then run this again:",
-    /** The bearer is dead after one refresh and one retry. Exit 3, not 1. */
     signedOutWhat: "This machine is not signed in to VibeCommit.",
     signedOutWhy: "Reading a record needs a signed-in user, and no usable sign-in was found on this machine.",
     signedOutFix: "Sign in, then run the command again:",
@@ -1985,6 +1791,95 @@ export const WHY = {
  * (`orgHeadings`) builds the name that is passed here: it removes control characters and, when two headings of one answer read the same, adds the first 8
  * characters of the organization id in parentheses (APPROVED variant).
  */
+/**
+ * `vibecommit read` (PR-a, the file lane; plan section 2.6, D8, D17). DRAFT copy throughout: the plan names what the file and the summary hold, not
+ * their words. The file's own lines are copy too: an agent reads them.
+ */
+export const READ = {
+    /** Line 1 of the file and of the summary: the read marker, never wrapped or cut (a split marker fails its MAC and the text is stored unstubbed). */
+    markerLine: (marker) => `read marker ${marker}`,
+    title: "# A recorded conversation",
+    /** The label is recorded text: written as a JSON string, never as a heading. */
+    labelLine: (label) => `Label: ${label}`,
+    factsLine: (repo, agent, capturedBy) => `Repository: ${repo} · agent: ${agent} · captured by: ${capturedBy}`,
+    versionLine: (captureId, capturedAt) => `Version: capture ${captureId}, captured ${capturedAt}. Turn numbers are this version's.`,
+    laterVersionLine: (captureId, capturedAt) => `Later pages read capture ${captureId}, captured ${capturedAt}: turns were added while this was read.`,
+    viewLine: (view, served, total, closed) => `View: ${view} · turns in this file: ${served} of ${total} · ${closed ? "the session is closed" : "the session is still open"}`,
+    renderedLine: (at, lineCount) => `Written ${at} · ${lineCount} lines`,
+    indexLabel: "## Index",
+    indexLine: (from, to, where, at, prompt, status) => `- ${from === to ? `turn ${from}` : `turns ${from}-${to}`} · ${where} · ${at}${status === "served" ? "" : ` · ${status}`}${prompt === "" ? "" : ` · prompt: ${prompt}`}`,
+    linesRange: (first, last) => `lines ${first}-${last}`,
+    inPart: (name, first, last) => `${name} lines ${first}-${last}`,
+    partName: (from, to) => `turns-${String(from).padStart(4, "0")}-${String(to).padStart(4, "0")}.md`,
+    partHeading: (from, to) => `# Turns ${from}-${to}`,
+    indexName: "index.md",
+    turnHeading: (turn, at, marker) => `## Turn ${turn} · ${at} · ${marker}`,
+    /** `files`: the written files, already joined (or `nothingWritten`). */
+    turnFacts: (files, commit) => `Wrote: ${files} · commit: ${commit === "" ? "none" : commit}`,
+    nothingWritten: "nothing",
+    andMore: (n) => ` and ${n} more`,
+    notServed: (status, reason) => `This turn is ${status}${reason === null ? "" : `, reason: ${reason}`}. It has no text here.`,
+    promptLabel: "Prompt:",
+    toolsLabel: "Tool calls:",
+    answerLabel: "Answer:",
+    toolLine: (name, target, outcome, error) => `- ${name}${target === "" ? "" : ` ${target}`}${outcome === "" ? "" : ` → ${outcome}`}${error === null ? "" : ` · error: ${error}`}`,
+    foldLine: (text) => `Folded: ${text}`,
+    elidedLine: (text, fix) => `Left out: ${text}${fix === "" ? "" : ` · to read it: ${fix}`}`,
+    /** The folder's own `.gitignore`: everything in it, itself included, is never committed. */
+    gitignore: "*\n",
+    folder: ".vibecommit",
+    subfolder: "conversations",
+    // The summary.
+    wroteLine: (path) => `Wrote ${path}`,
+    sizeLine: (lines, tokens, parts) => `${lines} lines, about ${tokens} tokens${parts === 0 ? "" : `, in ${parts} files plus the index`}.`,
+    moreIndex: (n) => `…and ${n} more index lines in the file.`,
+    /** The exact command that prints the header and the index; a turn is then read by the line range the index gives. */
+    nextLine: (command) => `Next, read the index, then one turn by its line range: ${command}`,
+    /** The command that prints the file's first `lines` lines (the header and the index); `path` is already one shell word. */
+    headCommand: (lines, path) => `head -n ${lines} ${path}`,
+    waiting: (seconds) => `Waiting ${seconds} s for the read limit, then asking again.`,
+    resuming: (pages) => `Continuing a read that stopped early: ${pages} pages of turns already read.`,
+    savedStale: "The conversation changed below where the read stopped, so it starts over.",
+    savedOnStop: "Stopped. The pages read so far are kept: run the same command to continue.",
+    // Failures.
+    usageWhat: "`read` needs a conversation.",
+    usageWhy: "Give the conversation value a find_conversations result names.",
+    usageFix: "For example:",
+    usageCommand: "vibecommit read <conversation>",
+    invalidWhat: "An argument is not in a shape `read` accepts.",
+    invalidWhy: "The read service did not accept the arguments.",
+    oneValueWhy: "`read` takes one conversation value, the one a find_conversations result names, and nothing else.",
+    badTurnsWhy: "--turns takes a turn number or a range, like 12 or 12-15.",
+    badViewWhy: "--view takes compact or prompts.",
+    notFoundWhat: "No conversation you can read has that value.",
+    notFoundWhy: "It may be mistyped, erased, or in an organization you are not a member of.",
+    notFoundFix: "Find it again, then use the conversation value the result names:",
+    findCommand: "find_conversations (an MCP tool your agent can call)",
+    rateLimitedWhat: "The read service is limiting reads, so `read` saved its place and stopped.",
+    rateLimitedWhy: (seconds) => `It asked for a ${seconds} s wait, past what one run waits (90 s in all). The pages read so far are kept.`,
+    resumeFix: (seconds) => `In about ${seconds} s, run the same command; it continues where it stopped:`,
+    inRowWhy: (times) => `It asked for a wait ${times} times in a row. The pages read so far are kept.`,
+    noNumberWhy: "It asked for a wait without saying how long. The pages read so far are kept.",
+    resumeLaterFix: "In a minute or so, run the same command; it continues where it stopped:",
+    timeLimitWhat: "`read` reached its time limit, so it saved its place and stopped.",
+    timeLimitWhy: "One run stops after 100 s, inside an agent's 120 s command timeout. The pages read so far are kept.",
+    resumeNowFix: "Run the same command; it continues where it stopped:",
+    rerunFix: "Run this again later:",
+    rerunCommand: (conversation) => `vibecommit read ${conversation}`,
+    changedWhat: "The conversation changed while it was being read, twice.",
+    changedWhy: "Its turns were renumbered while the pages were read, so the file would have mixed two versions. Nothing was written.",
+    noWorkspaceWhat: "`read` was run in your home folder, outside a repository.",
+    noWorkspaceWhy: "It writes into the folder it is run in, and the home folder's .vibecommit is capture's own.",
+    noWorkspaceFix: "Run it from your project's folder:",
+    folderLinkWhat: "The conversation folder is a link, or not a folder.",
+    folderLinkWhy: (path) => `${path} is a link or a file. read writes only into a real folder in this workspace.`,
+    folderLinkFix: "Remove it, then run this again:",
+    notIgnoredWhat: "git would not ignore the conversation file.",
+    notIgnoredWhy: (path) => `${path} would not be ignored by git, so it could be committed. Nothing was written.`,
+    notIgnoredFix: "Make git ignore .vibecommit/ (or stop tracking the file), then run this again:",
+    writeFailedWhat: "The conversation file could not be written.",
+    writeFailedWhy: (dir) => `Writing in ${dir} failed. Any earlier file there is unchanged.`,
+};
 export const ORG_ANSWER = {
     heading: (name) => `${name}:`,
 };

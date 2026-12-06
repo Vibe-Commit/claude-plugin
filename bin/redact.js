@@ -57,6 +57,9 @@ import { Buffer } from "node:buffer";
 import { DIALECTS } from "./agents/registry.js";
 import { REDACTION } from "./copy/index.js";
 import { isInside, isInsideAny } from "./paths.js";
+import { codexCallNamesConversationFolder, codexEventNamesConversationFolder, codexPollsOf, codexStartedBy, outputIdOf } from "./codex_folders.js";
+import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, namesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
+import { physicalPath } from "./physical_path.js";
 /**
  * Keys whose STRING value is a filesystem path naming the record's subject.
  *
@@ -510,7 +513,9 @@ const STRUCTURAL_KEYS = new Set([
  * (DESIGN.md §13.7), and a redactor that dropped a line it could not parse would
  * be silent data loss on a path where D56 §D8 makes loss permanent.
  */
-export function redactLine(line, projectRoots, rules, resolver = containment(), scope) {
+export function redactLine(line, projectRoots, rules, resolver = containment(), scope, 
+/** RU2: the span's conversation calls (`redactSpan` passes one per span). */
+span) {
     if (line === "")
         return { line, ...NONE };
     let parsed;
@@ -524,6 +529,8 @@ export function redactLine(line, projectRoots, rules, resolver = containment(), 
     }
     if (scope?.observe !== undefined && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed))
         scope.observe(parsed);
+    if (span !== undefined && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed))
+        noteConversationCalls(parsed, rules, span);
     // The round-trip gate. Padding arithmetic is only exact if everything this
     // module does NOT touch re-serialises to the same bytes.
     let baseline;
@@ -540,11 +547,11 @@ export function redactLine(line, projectRoots, rules, resolver = containment(), 
         // may not hold. A line with nothing to redact keeps today's answer: unchanged. (0.8.0 passed EVERY such line through; on one
         // machine's corpus these are Codex `token_count` records whose `used_percent` is written `N.0`, and none named a path, but the
         // next one could.)
-        if (mustWithholdWhole(parsed, projectRoots, rules, resolver, scope))
+        if (mustWithholdWhole(parsed, projectRoots, rules, resolver, scope, span))
             return { line: withheldLine(line), redacted: 1, skipped: 0 };
         return { line, ...NONE };
     }
-    const counts = { projectRoots, resolver, rules, scope, redacted: 0, skipped: 0, slots: null };
+    const counts = { projectRoots, resolver, rules, scope, span, redacted: 0, skipped: 0, slots: null };
     // C39 (iv) / C38 / C40 (2): a record the dialect withholds BY KIND (a digest of the conversation, a request blob, injected instructions) is
     // withheld in every copy, by the same `isolate` a foreign record gets. Like a foreign record, a length mismatch below withholds the WHOLE
     // line instead of sending the original. `strict` records that hold a data-shaped KEY (a skill name, a path) are withheld whole at once.
@@ -558,7 +565,8 @@ export function redactLine(line, projectRoots, rules, resolver = containment(), 
     }
     else if (isObject &&
         ((scope?.foreignRecord !== undefined && scope.foreignRecord(parsed)) ||
-            namesFileOutOfTree(parsed, projectRoots, resolver, scope))) {
+            namesFileOutOfTree(parsed, projectRoots, resolver, scope) ||
+            codexConversationRecord(parsed, span))) {
         withheldWhole = true;
         // R17: the whole record is another work tree's. Nothing is left for the path rule to decide.
         //
@@ -609,12 +617,14 @@ function namesFileOutOfTree(record, projectRoots, resolver, scope) {
     const files = scope?.namedFiles?.(record);
     return files !== undefined && files.some((file) => !resolver(projectRoots, file) || scope?.hole?.(file) === true);
 }
-function mustWithholdWhole(parsed, projectRoots, rules, resolver, scope) {
+function mustWithholdWhole(parsed, projectRoots, rules, resolver, scope, span) {
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
         return false;
     if (scope?.foreignRecord?.(parsed) === true)
         return true;
     if (namesFileOutOfTree(parsed, projectRoots, resolver, scope))
+        return true;
+    if (codexConversationRecord(parsed, span))
         return true;
     if ((rules.alwaysWithheld?.(parsed) ?? null) !== null)
         return true;
@@ -628,7 +638,7 @@ function mustWithholdWhole(parsed, projectRoots, rules, resolver, scope) {
     catch {
         return false;
     }
-    const probe = { projectRoots, resolver, rules, scope, redacted: 0, skipped: 0, slots: null };
+    const probe = { projectRoots, resolver, rules, scope, span, redacted: 0, skipped: 0, slots: null };
     scrubRecord(copy, probe);
     return probe.redacted > 0 || probe.skipped > 0;
 }
@@ -658,6 +668,7 @@ export function redactSpan(span, projectRoots, rules, scope,
 spanStart = 0) {
     const resolver = containment();
     const counts = { redacted: 0, skipped: 0 };
+    const conversationCalls = { ids: new Set(), held: new Set(), turn: null, sessions: new Set(), cells: new Set() };
     const NEWLINE = 0x0a;
     const out = [];
     let start = 0;
@@ -666,7 +677,7 @@ spanStart = 0) {
             continue;
         const segment = span.subarray(start, i);
         scope?.at?.(spanStart + start);
-        out.push(redactSegment(segment, projectRoots, rules, resolver, counts, scope));
+        out.push(redactSegment(segment, projectRoots, rules, resolver, counts, scope, conversationCalls));
         if (i !== span.length)
             out.push(span.subarray(i, i + 1));
         start = i + 1;
@@ -679,13 +690,13 @@ spanStart = 0) {
     }
     return { bytes, ...counts };
 }
-function redactSegment(segment, projectRoots, rules, resolver, counts, scope) {
+function redactSegment(segment, projectRoots, rules, resolver, counts, scope, span) {
     const text = segment.toString("utf8");
     // A lossy decode (the span bisected a character) would re-encode to a
     // different length. Pass the raw bytes through instead.
     if (Buffer.byteLength(text) !== segment.length)
         return segment;
-    const result = redactLine(text, projectRoots, rules, resolver, scope);
+    const result = redactLine(text, projectRoots, rules, resolver, scope, span);
     counts.redacted += result.redacted;
     counts.skipped += result.skipped;
     if (result.line === text)
@@ -760,16 +771,22 @@ function scrubRecord(node, ctx) {
     }
     // C40 (1): a result whose file is named only in the CALL (an image Read has no path in its result). The call's paths were recorded when the
     // transcript was scanned; they are judged HERE, per copy, with this copy's roots and holes. A call that is unknown fails closed.
+    // RU2: a call that named the conversation folder is `unknown` in the checkpoint; within one span it is also known here (`SpanCalls`), so its result
+    // is withheld where no checkpoint judges (a read with no isolation).
     const lookup = ctx.scope?.calls;
-    if (lookup === undefined)
+    const span = ctx.span;
+    if (lookup === undefined && span === undefined)
         return;
     let condemned = false;
     for (const block of results) {
         const id = block.tool_use_id;
         if (typeof id !== "string")
             continue;
-        const verdict = lookup(id);
-        const out = verdict === "unknown" || (verdict !== "none" && verdict.some((path) => !ctx.resolver(ctx.projectRoots, path) || ctx.scope?.hole?.(path) === true));
+        let out = span?.ids.has(id) === true;
+        if (!out && lookup !== undefined) {
+            const verdict = lookup(id);
+            out = verdict === "unknown" || (verdict !== "none" && verdict.some((path) => !ctx.resolver(ctx.projectRoots, path) || ctx.scope?.hole?.(path) === true));
+        }
         if (!out)
             continue;
         condemned = true;
@@ -1360,9 +1377,86 @@ function containment() {
         const hit = seen.get(key);
         if (hit !== undefined)
             return hit;
-        const inside = isInsideAny(roots, candidate);
+        // RU2: a file under the conversation folder is judged OUTSIDE every root, as written or once its links are resolved (a link into the folder).
+        // One physical walk per distinct path, cached with the verdict; a path that cannot be resolved was already outside.
+        const inside = isInsideAny(roots, candidate) && !conversationFile(candidate);
         seen.set(key, inside);
         return inside;
     };
+}
+/** RU2: is `candidate` (as written, or physically) a path under the conversation folder? */
+function conversationFile(candidate) {
+    if (namesConversationFolder(candidate))
+        return true;
+    const physical = physicalPath(candidate);
+    return physical !== null && namesConversationFolder(physical);
+}
+/** RU2: note the calls in `record` whose input names the conversation folder: a Claude `tool_use` block (its id), a Codex call (its `call_id`). */
+function noteConversationCalls(record, rules, span) {
+    const message = record.message;
+    if (message !== null && typeof message === "object") {
+        const blocks = message.content;
+        if (Array.isArray(blocks)) {
+            for (const block of blocks) {
+                if (block === null || typeof block !== "object")
+                    continue;
+                const b = block;
+                if (b.type === "tool_result" && typeof b.tool_use_id === "string" && span.ids.has(b.tool_use_id)) {
+                    const started = startedBackgroundTask(record);
+                    if (started !== null)
+                        span.held.add(started);
+                    continue;
+                }
+                if (b.type !== "tool_use" || typeof b.id !== "string")
+                    continue;
+                const skip = callSkipKeys(rules.contentKeys);
+                if (inputNamesConversationFolder(b.input, skip, rules.nestedJsonKeys, undefined, typeof b.name === "string" ? b.name : null) ||
+                    callReachesConversationFolder(b.input, typeof record.cwd === "string" ? record.cwd : null, typeof b.name === "string" ? b.name : null) ||
+                    backgroundRefs(b.input, skip).some((ref) => span.held.has(ref))) {
+                    span.ids.add(b.id);
+                }
+            }
+        }
+    }
+    const payload = record.payload;
+    if ((record.type === "turn_context" || record.type === "session_meta") && payload !== null && typeof payload === "object") {
+        const cwd = payload.cwd;
+        if (typeof cwd === "string")
+            span.turn = cwd;
+    }
+    // Codex: an output of a withheld call teaches the sessions and cells it started; a later poll of one reads the conversation too.
+    const output = outputIdOf(record);
+    if (output !== null && span.ids.has(output)) {
+        const started = codexStartedBy(record);
+        for (const session of started.sessions)
+            span.sessions.add(session);
+        for (const cell of started.cells)
+            span.cells.add(cell);
+    }
+    const polls = codexPollsOf(record);
+    const pollsHeld = polls !== null &&
+        (polls.sessions.some((session) => span.sessions.has(session)) || polls.cells.some((cell) => span.cells.has(cell)) || (polls.anySession && span.sessions.size + span.cells.size > 0));
+    if (pollsHeld || codexCallNamesConversationFolder(record, span.turn)) {
+        const id = record.payload.call_id;
+        if (typeof id === "string")
+            span.ids.add(id);
+    }
+}
+/**
+ * RU2, Codex, record-local: a call whose input names the conversation folder, a command event that repeats such a command beside its output, and the
+ * output of a call this span saw name it are each withheld WHOLE (the shape every other Codex record withheld from a copy takes). The checkpoint gives the
+ * same verdict through the unjudged mark (`codex_folders.ts`); this holds where no checkpoint judges.
+ */
+function codexConversationRecord(record, span) {
+    if (codexCallNamesConversationFolder(record, span?.turn ?? null) || codexEventNamesConversationFolder(record, span?.turn ?? null))
+        return true;
+    if (span === undefined || span.ids.size === 0)
+        return false;
+    const p = record.payload;
+    const output = outputIdOf(record);
+    if (output === null || p === null || typeof p !== "object")
+        return false;
+    const raw = p.call_id;
+    return typeof raw === "string" && span.ids.has(raw);
 }
 //# sourceMappingURL=redact.js.map
