@@ -125,12 +125,30 @@ function quote(value) {
  * without both anchors would claim them.
  */
 const HOOK_COMMAND = /^"((?:[^"\\$`]|\\["\\$`])*)" hook --agent=([a-z][a-z0-9-]*)$/;
-/** `hookCommand`, inverted. `null` for anything it could not have produced. */
-function parseHookCommand(command) {
-    const match = HOOK_COMMAND.exec(command);
-    if (match === null)
-        return null;
-    return { binPath: match[1].replace(/\\(["\\$`])/g, "$1"), agentId: match[2] };
+/**
+ * The command Claude Code's `PreToolUse` stamp entries run (`hooks/stamp.ts`): the hidden `stamp` verb, which `index.ts` dispatches
+ * before the `hook` branch. No `--agent=` flag, because the stamp is registered for Claude Code alone.
+ */
+export function stampCommand(binPath) {
+    return `${quote(binPath)} stamp`;
+}
+/** `stampCommand`'s output, recognised, anchored at both ends for the same reason as `HOOK_COMMAND`. */
+const STAMP_COMMAND = /^"((?:[^"\\$`]|\\["\\$`])*)" stamp$/;
+/**
+ * `hookCommand` or `stampCommand`, inverted. `null` for anything neither could have produced. `verb` is everything after the binary
+ * (`hook --agent=<id>` or `stamp`), so two commands run the same thing exactly when their verbs are equal.
+ */
+function parseOurCommand(command) {
+    const hook = HOOK_COMMAND.exec(command);
+    if (hook !== null)
+        return { binPath: unquote(hook[1]), verb: `hook --agent=${hook[2]}` };
+    const stamp = STAMP_COMMAND.exec(command);
+    if (stamp !== null)
+        return { binPath: unquote(stamp[1]), verb: "stamp" };
+    return null;
+}
+function unquote(quoted) {
+    return quoted.replace(/\\(["\\$`])/g, "$1");
 }
 /**
  * ⛔ **THE WHOLE MERGE, AS A PURE FUNCTION ON TEXT.**
@@ -196,7 +214,6 @@ binaryExists = () => true) {
     };
     const added = [];
     const updated = [];
-    let foreign = 0;
     for (const registration of registrations) {
         const current = hooks[registration.event];
         if (current !== undefined && !Array.isArray(current)) {
@@ -230,8 +247,14 @@ binaryExists = () => true) {
             entries.push(ours);
             added.push(registration.event);
         }
-        foreign += entries.filter((entry) => !mine(entry)).length;
         hooks[registration.event] = entries;
+    }
+    // Counted per EVENT, against every registration of that event: the four stamp entries share `PreToolUse`, and counting per
+    // registration would report each one's three siblings as foreign.
+    let foreign = 0;
+    for (const event of new Set(registrations.map((registration) => registration.event))) {
+        const own = registrations.filter((registration) => registration.event === event);
+        foreign += hooks[event].filter((entry) => !own.some((registration) => isOurs(entry, shape, registration, binaryExists))).length;
     }
     doc.hooks = hooks;
     return { kind: "merged", text: `${JSON.stringify(doc, null, 2)}\n`, added, updated, foreign };
@@ -244,11 +267,16 @@ binaryExists = () => true) {
  * strips it), an entry is ours only when ALL of these hold:
  *
  *   1. **Its keys are ours and nobody else's.** `{ hooks: [one hook] }` for the
- *      `claude` shape, `{ command, timeout }` for `cursor`, and the one inner
- *      hook carries only `type`/`command`/`timeout`. A `matcher`, a second
- *      inner hook or any other key means someone EDITED it, and refreshing it
- *      would silently delete their edit.
+ *      `claude` shape (plus `matcher` for a stamp registration), `{ command, timeout }`
+ *      for `cursor`, and the one inner hook carries only `type`/`command`/`timeout`.
+ *      A `matcher` we did not write, a second inner hook or any other key means
+ *      someone EDITED it, and refreshing it would silently delete their edit.
  *   2. **Its command is ours** — see `commandIsOurs`.
+ *
+ * ⛔ **THE MATCHER IS COMPARED FIRST, ON THE MARKER PATH TOO.** The four stamp
+ * registrations share one `PreToolUse` array and one command, and differ only in
+ * their matcher. Without it each would claim the other three as its own copies,
+ * and the converge loop in `mergeHookDocument` would delete three of them.
  *
  * ⚠ **THE FAILURE DIRECTION IS DELIBERATE.** A false "not ours" costs one
  * duplicate entry, which the worker's no-op replay of a duplicate firing (U6) already turns into a
@@ -258,6 +286,8 @@ binaryExists = () => true) {
 function isOurs(entry, shape, registration, binaryExists) {
     if (!isRecord(entry))
         return false;
+    if (entry.matcher !== registration.matcher)
+        return false;
     if (entry[MARKER_KEY] === AGENT_HOOK_MARKER)
         return true;
     if (shape === "cursor") {
@@ -265,7 +295,8 @@ function isOurs(entry, shape, registration, binaryExists) {
             typeof entry.command === "string" &&
             commandIsOurs(entry.command, registration.command, binaryExists));
     }
-    if (!hasOnlyKeys(entry, ["hooks"]) || !Array.isArray(entry.hooks) || entry.hooks.length !== 1) {
+    const keys = registration.matcher === undefined ? ["hooks"] : ["matcher", "hooks"];
+    if (!hasOnlyKeys(entry, keys) || !Array.isArray(entry.hooks) || entry.hooks.length !== 1) {
         return false;
     }
     const inner = entry.hooks[0];
@@ -317,14 +348,14 @@ export function registrationStale(raw, shape, registration, binaryExists = exist
     if (!isRecord(doc) || !isRecord(doc.hooks))
         return false;
     const entries = doc.hooks[registration.event];
-    const mine = parseHookCommand(registration.command);
+    const mine = parseOurCommand(registration.command);
     if (!Array.isArray(entries) || mine === null)
         return false;
     return entries.some((entry) => {
         if (!isOurs(entry, shape, registration, binaryExists))
             return false;
         const command = commandOf(entry, shape);
-        const theirs = command === null ? null : parseHookCommand(command);
+        const theirs = command === null ? null : parseOurCommand(command);
         return theirs !== null && theirs.binPath !== mine.binPath && !binaryExists(theirs.binPath);
     });
 }
@@ -345,16 +376,17 @@ function commandOf(entry, shape) {
  * Two arms, and only two:
  *
  *   - **Identical** to the command we are about to write. The ordinary re-run.
- *   - **`hookCommand`'s exact shape with only the binary's DIRECTORY changed.**
- *     This is the reinstall — an nvm switch or a new npm prefix moves
- *     `<prefix>/bin/vibecommit`, the command text moves with it, and an
- *     identical-only rule would append a second entry beside one that now
+ *   - **`hookCommand`'s or `stampCommand`'s exact shape with only the binary's
+ *     DIRECTORY changed.** This is the reinstall — an nvm switch or a new npm
+ *     prefix moves `<prefix>/bin/vibecommit`, the command text moves with it, and
+ *     an identical-only rule would append a second entry beside one that now
  *     points at a binary that may not exist (so fails on every event). Both
- *     sides must parse as the whole `"<path>" hook --agent=<id>` grammar, name
- *     the SAME agent (Cursor reads Claude Code's config, so the `--agent=` tail
- *     is what tells the two apart), and end in the SAME binary name. What a
- *     foreign tool would need to be claimed is our exact argv AND a binary with
- *     our name — which is our binary.
+ *     sides must parse as the whole `"<path>" hook --agent=<id>` (or
+ *     `"<path>" stamp`) grammar, run the SAME verb — for `hook`, the same agent
+ *     (Cursor reads Claude Code's config, so the `--agent=` tail is what tells
+ *     the two apart) — and end in the SAME binary name. What a foreign tool
+ *     would need to be claimed is our exact argv AND a binary with our name —
+ *     which is our binary.
  *
  * ⚠ Invoking the same install by a different NAME (`…/bin/vibecommit` vs
  * `…/dist/index.js`) is not matched and leaves one duplicate. That is the safe
@@ -376,11 +408,11 @@ function commandOf(entry, shape) {
 function commandIsOurs(candidate, ours, binaryExists) {
     if (candidate === ours)
         return true;
-    const theirs = parseHookCommand(candidate);
-    const mine = parseHookCommand(ours);
+    const theirs = parseOurCommand(candidate);
+    const mine = parseOurCommand(ours);
     if (theirs === null || mine === null)
         return false;
-    return (theirs.agentId === mine.agentId &&
+    return (theirs.verb === mine.verb &&
         basename(theirs.binPath) === basename(mine.binPath) &&
         !binaryExists(theirs.binPath));
 }
@@ -402,11 +434,12 @@ function entryFor(shape, registration) {
             timeout: registration.timeoutSec,
         };
     }
-    // ⛔ NESTED, and `matcher` is deliberately omitted rather than set to `"*"` —
-    // these three events carry no tool name to match on, and the plugin's own
-    // `hooks.json` omits it too.
+    // ⛔ NESTED, and for the lifecycle events `matcher` is deliberately omitted rather
+    // than set to `"*"` — they carry no tool name to match on, and the plugin's own
+    // `hooks.json` omits it too. A stamp registration carries its exact tool name.
     return {
         [MARKER_KEY]: AGENT_HOOK_MARKER,
+        ...(registration.matcher === undefined ? {} : { matcher: registration.matcher }),
         hooks: [
             { type: "command", command: registration.command, timeout: registration.timeoutSec },
         ],

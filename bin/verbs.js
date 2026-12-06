@@ -6,14 +6,14 @@
  * a verb here moves `test/help.golden.txt` on purpose. The hidden verbs (`hook`, `post-commit`, `post-rewrite`) are NOT here
  * for exactly that reason.
  */
-export const VERBS = ["auth", "connect", "scan", "backfill", "status", "off", "why", "report", "finalize"];
+export const VERBS = ["auth", "connect", "scan", "backfill", "status", "off", "why", "read", "report", "finalize"];
 /**
  * The groups the top-level help lists the verbs under (plan 4.3). Each verb is in exactly one group
  * (`test/help-grouped.test.ts`), so a new verb cannot drop out of help. The labels are shown uppercase.
  */
 export const VERB_GROUPS = {
     "SET UP": ["connect", "backfill", "auth"],
-    CHECK: ["status", "scan", "why", "report"],
+    CHECK: ["status", "scan", "why", "read", "report"],
     CHANGE: ["off", "finalize"],
 };
 export function isVerb(value) {

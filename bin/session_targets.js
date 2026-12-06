@@ -25,9 +25,12 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { findCodexChildren } from "./agents/codex_children.js";
+import { codexThreadIdOf } from "./agents/codex_cli.js";
 import { agentForTranscript, DIALECTS, dialectFor, transcriptRoots } from "./agents/registry.js";
 import { CALL_LOG_BUDGET_BYTES, DIR_OVERHEAD_BYTES, boundedId, bytesOf, storedBytes } from "./bounded_id.js";
 import { nearestExistingPhysical, pathTooLong, physicalPath } from "./physical_path.js";
+import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
 import { ALL_UNKNOWN, CodexTracker, DROPPED_CALL, IdMap, UNJUDGED_FILE, boundedIdEntries, carriesNames, poisonRepeated, folderFromValue, lookupIn, placesIn, ownFoldersOf, recordFolders } from "./codex_folders.js";
 import { writeFileAtomic } from "./atomic_write.js";
 import { captureStanding, normalizeSlug } from "./consent.js";
@@ -36,6 +39,7 @@ import { strictRepoSlug } from "./git.js";
 import { isInside, isInsideAny, repoKeyDigest, sessionFileStem, sessionsRoot, sessionStatePath, sessionTargetsPath, subagentFileKey, subagentsDir, targetsDir, } from "./paths.js";
 import { confinementRoots, resolveProjectKeys } from "./project.js";
 import { rulesFor, rulesForTranscript } from "./redact.js";
+import { resolveCaps } from "./policy.js";
 import { fileState, loadSessionState } from "./state.js";
 import { MIN_SPAWN_TIMEOUT_MS, spawnTimeoutMs } from "./spawn_budget.js";
 /** Bytes read per `read(2)`. */
@@ -406,6 +410,7 @@ function noteCodex(record, calls, note) {
     // C75 (9): an id map collapsed an entry (its byte budget): evidence was lost, like a call that names more places than are kept.
     return step.open?.overflow === true || step.collapsed === true;
 }
+const NO_CONTENT_KEYS = new Set();
 /**
  * C40 (1): the calls of one Claude record. A `tool_use` block whose input holds a path key is OPENED with the paths it names; a `tool_result` block
  * CLOSES the call with its `tool_use_id`. A call that names no file is not recorded (its result is the stated residual).
@@ -444,13 +449,28 @@ note) {
             const overBudget = bytesOf([...paths]) > CALL_LOG_BUDGET_BYTES;
             if (overBudget)
                 paths.clear();
-            const incomplete = truncated || tooLong || overBudget;
+            // RU2 (`conversation_files.ts`): a call whose input names the conversation folder (a Read or Grep path, a glob, a shell command) reads a recorded
+            // conversation: INCOMPLETE too, so its result is withheld in every copy, whichever span it lands in.
+            const skip = callSkipKeys(spec.contentKeys ?? NO_CONTENT_KEYS);
+            const conversation = inputNamesConversationFolder(b.input, skip, spec.nestedJsonKeys, undefined, typeof b.name === "string" ? b.name : null) ||
+                callReachesConversationFolder(b.input, typeof record.cwd === "string" ? record.cwd : null, typeof b.name === "string" ? b.name : null);
+            const refs = backgroundRefs(b.input, skip);
+            const incomplete = truncated || tooLong || overBudget || conversation;
             // C44 (4): a call nested past the depth keeps whatever paths it showed, marked INCOMPLETE: its result is unknown, and the log is not overflowed for it.
-            if (paths.size > 0 || incomplete || all)
-                calls.opens.push({ id: boundedId(b.id), at: calls.at, paths: [...paths], ...(incomplete ? { incomplete: true } : {}) });
+            if (paths.size > 0 || incomplete || all || refs.length > 0) {
+                calls.opens.push({
+                    id: boundedId(b.id),
+                    at: calls.at,
+                    paths: [...paths],
+                    ...(incomplete ? { incomplete: true } : {}),
+                    ...(conversation ? { conversation: true } : {}),
+                    ...(refs.length > 0 ? { refs } : {}),
+                });
+            }
         }
         else if (b.type === "tool_result" && typeof b.tool_use_id === "string") {
-            calls.closes.push({ id: boundedId(b.tool_use_id), at: calls.at });
+            const background = startedBackgroundTask(record);
+            calls.closes.push({ id: boundedId(b.tool_use_id), at: calls.at, ...(background === null ? {} : { background }) });
         }
     }
     return false;
@@ -498,6 +518,8 @@ export function boundedChanges(changes) {
     }
     return changes.slice(from).map((change) => ({ at: change.at, dir: change.dir }));
 }
+/** RU2: the most background-task ids one stream's checkpoint holds. */
+export const MAX_HELD = 256;
 export function emptyTargetRecord(sessionId) {
     return {
         v: 1,
@@ -671,22 +693,113 @@ export class LockLostError extends Error {
     }
 }
 /**
- * Every `agent-*.jsonl` under this session's `subagents/`, oldest first, each confined to the transcript roots.
+ * Can this Codex child still fold into the parent turn that started it? Children that cannot are SKIPPED, never sent (Alexander,
+ * 2026-12-04): the server folds a child stream only on the delivery that seals the turn naming it, so a child whose turn sealed
+ * before its first byte arrived would be stored and never shown.
+ *
+ * Keyed on the one sealed point this client's ledgers hold: the server's acknowledgement that the session was declared over
+ * (`finalized`, from `X-Session-Final`), which seals every turn. A Stop firing is not a turn boundary on the server (peer messages
+ * absorb into an open turn), so firings are not used, and `lastReceipt` carries no offset. For each target the child may fold when ANY
+ * of these holds: its stream has already started there; nothing of the main stream has been sent there; or the session was not
+ * declared over there before the child started (its index row's whole second, or unknown), unless it is idle (below). Any target is
+ * enough.
+ *
+ * IDLE (P11, 2026-12-04): a never-started child is also skipped when its session was never declared over AND the main stream's last
+ * delivery to that target is older than the backlog's own write-off age (`resolveCaps(env).ageMs`, 24 h). After an upgrade, every
+ * crashed session nobody finalized would otherwise send all its old children at once: the 11-27 load pattern.
+ *
+ * ⚠ The error runs toward SENDING: in a session not yet declared over and active within the day, a child whose turn a later prompt
+ * already sealed is sent and not shown. What it stops is the bulk of the cost: after an upgrade, the old children of every session
+ * already sealed or long idle.
+ */
+function codexChildMayFold(home, env, sessionId, child) {
+    const views = (loadTargetRecord(home, sessionId)?.targets ?? []).map((target) => {
+        const ledger = loadSessionState(home, { repoKey: target.ledgerKey, sessionId });
+        const own = fileState(ledger, child.fileKey);
+        const main = fileState(ledger, "main");
+        return {
+            ownStarted: own.sentOffset > 0 || own.backlog.length > 0,
+            mainSent: main.sentOffset,
+            mainLastSentAt: main.lastSentAt,
+            finalizedAt: ledger.finalized?.at ?? null,
+        };
+    });
+    const verdict = codexChildFoldVerdict(views, child.createdSec, Date.now(), resolveCaps(env).ageMs);
+    const key = `${sessionId}\0${child.fileKey}`;
+    foldSkips.delete(key);
+    if (verdict !== "fold") {
+        if (foldSkips.size >= FOLD_SKIPS_MAX)
+            foldSkips.clear();
+        foldSkips.set(key, verdict);
+    }
+    return verdict === "fold";
+}
+/**
+ * Why discovery last left a Codex child out, by session and stream: backfill names a skipped child's reason after its parent's close,
+ * when the ledgers have moved on (a seal makes an idle session's child read as late). Process-local and bounded; a run that reads it
+ * clears it first (`forgetCodexFoldSkips`), and a child that folds is dropped from it.
+ */
+const foldSkips = new Map();
+const FOLD_SKIPS_MAX = 4_096;
+/** Why discovery last skipped this child since `forgetCodexFoldSkips`, if it did. */
+export function codexFoldSkipOf(sessionId, fileKey) {
+    return foldSkips.get(`${sessionId}\0${fileKey}`);
+}
+export function forgetCodexFoldSkips() {
+    foldSkips.clear();
+}
+/**
+ * `codexChildMayFold`'s rule over what it read: the session's target ledgers (`views`; none means nothing was ever sent), the child's
+ * index `created_at` (whole seconds), the clock, and the idle age. A child skipped on every target is `idle` when any target's only
+ * bar was idleness, else `late`.
+ */
+export function codexChildFoldVerdict(views, createdSec, nowMs, idleMs) {
+    if (views.length === 0)
+        return "fold";
+    let idle = false;
+    for (const view of views) {
+        if (view.ownStarted || view.mainSent === 0)
+            return "fold";
+        if (view.finalizedAt === null) {
+            if (nowMs - view.mainLastSentAt <= idleMs)
+                return "fold";
+            idle = true;
+        }
+        else if (createdSec === null || (createdSec + 1) * 1000 > view.finalizedAt)
+            return "fold";
+    }
+    return idle ? "idle" : "late";
+}
+/**
+ * Every `agent-*.jsonl` under this session's `subagents/`, oldest first, each confined to the transcript roots. For Codex
+ * (`parent-link`), the root's sub-agent threads instead (`findCodexChildren`), keyed `agent-<childId>`.
  *
  * ⛔ **THE ONE COPY of sub-agent discovery** (A-T3 deletes `hooks/entry.ts`'s and imports this): `agent-*.jsonl`, never
  * `agent-*` (the `.meta.json` sidecar would double every upload); every entry gated by `isInsideAny` so a symlink cannot walk
  * out; the glob runs only for a dialect that declares `discover`.
  */
-export function findSubagentTranscripts(home, env, transcriptPath) {
-    return findSubagentTranscriptsChecked(home, env, transcriptPath).found;
+export function findSubagentTranscripts(home, env, transcriptPath, purpose = "deliver") {
+    return findSubagentTranscriptsChecked(home, env, transcriptPath, purpose).found;
 }
 /**
  * `findSubagentTranscripts` that also says whether the directory could not be LISTED (C17 #2): ENOENT is "no delegated streams",
  * but EACCES or EIO is "unknown", and the resolver must not read unknown as empty (a folder could be authorized over a stream it
  * never saw).
  */
-export function findSubagentTranscriptsChecked(home, env, transcriptPath) {
-    if (dialectFor(agentForTranscript(home, env, transcriptPath)).delegatedTranscripts !== "discover")
+export function findSubagentTranscriptsChecked(home, env, transcriptPath, purpose = "deliver") {
+    const dialect = dialectFor(agentForTranscript(home, env, transcriptPath));
+    const mechanism = dialect.delegatedTranscripts;
+    // Codex: the root's sub-agent threads, by their first line's parent link (`agents/codex_children.ts`), as `agent-<childId>`, minus
+    // those that can no longer fold (`codexChildMayFold`).
+    if (mechanism === "parent-link") {
+        if (purpose === "evidence" || purpose === "plan")
+            return { found: [], listFailed: false };
+        const listing = findCodexChildren(home, env, transcriptPath, purpose === "firing-cap" ? "candidates" : "children");
+        const sessionId = codexThreadIdOf(transcriptPath);
+        const found = purpose === "firing-cap" ? listing.found : sessionId === null ? [] : listing.found.filter((child) => codexChildMayFold(home, env, sessionId, child));
+        return { found: found.map(({ path, fileKey, size, mtimeMs }) => ({ path, fileKey, size, mtimeMs })), listFailed: listing.listFailed };
+    }
+    if (mechanism !== "discover")
         return { found: [], listFailed: false };
     const dir = subagentsDir(transcriptPath);
     if (dir === null)
@@ -741,6 +854,7 @@ export function evidenceSpecFor(home, env, transcriptPath) {
         cwdKeys: matches.length === 1 ? matches[0].cwdKeys : DIALECTS.flatMap((dialect) => dialect.cwdKeys),
         pathKeys: rules.pathKeys,
         nestedJsonKeys: rules.nestedJsonKeys,
+        contentKeys: rules.contentKeys,
         // C40 (1): Claude's results can name no file (an image Read), so its calls are tracked; the other dialects are not scanned for evidence.
         ...(matches.length === 1 && matches[0].redaction === "claude-code" ? { trackCalls: true } : {}),
         // Part (b): Codex records name their folder on few types; the scan keeps the turn-folder timeline and every call.
@@ -1114,14 +1228,28 @@ export function pastCursorOf(isolation, cursors, options = {}) {
             const events = { at: offset, opens: [], closes: [], state: { overflow: false } };
             // C44 (7b): EVERY tool call, with empty paths for one that names no file, so a mid-stream observer can answer `none` for it.
             noteCalls(record, spec, events, true);
-            for (const open of events.opens)
-                if (!f.calls.has(open.id))
-                    f.calls.set(open.id, { at: open.at, paths: open.paths, ...(open.incomplete === true ? { incomplete: true } : {}) });
+            // RU2: a call that refers to a background task a conversation read started (held in this span or in the persisted log) reads the conversation too.
+            const persisted = isolation.calls?.[fileKey];
+            const isHeld = (ref) => f.held.has(ref) || persisted?.held?.includes(ref) === true;
+            for (const open of events.opens) {
+                if (f.calls.has(open.id))
+                    continue;
+                const conversation = open.conversation === true || (open.refs ?? []).some(isHeld);
+                f.calls.set(open.id, { at: open.at, paths: open.paths, ...(open.incomplete === true || conversation ? { incomplete: true } : {}), ...(conversation ? { conversation: true } : {}) });
+            }
+            for (const close of events.closes) {
+                if (close.background === undefined)
+                    continue;
+                const own = f.calls.get(close.id);
+                const conversation = own !== undefined ? own.conversation === true : persisted?.entries.some((entry) => entry.id === close.id && entry.conversation === true) === true;
+                if (conversation)
+                    f.held.add(close.background);
+            }
         }
     };
     /** C65 (1): remember the facts as they stand at `at`, where the read about to be observed begins. */
     const snapshotAt = (f, at) => {
-        f.snap = { at, ...(f.tracker === undefined ? {} : { tracker: f.tracker.clone() }), calls: new Map(f.calls), unreliable: f.unreliable };
+        f.snap = { at, ...(f.tracker === undefined ? {} : { tracker: f.tracker.clone() }), calls: new Map(f.calls), unreliable: f.unreliable, held: new Set(f.held) };
     };
     const failClosed = (f, fileKey, from) => {
         f.unreliable = true;
@@ -1164,7 +1292,7 @@ export function pastCursorOf(isolation, cursors, options = {}) {
                         openCalls: openCallsAt(isolation.calls?.[fileKey], start),
                     }, (id) => persistedCodexInfo(fileKey, id, start), CALL_BOUNDS, (id) => seenCallId(isolation.calls === undefined || isolation.calls === null ? undefined : isolation.calls[fileKey], id, start))
                     : undefined;
-                f = { start, spec, coveredTo: start, calls: new Map(), unreliable: false, ...(tracker === undefined ? {} : { tracker }) };
+                f = { start, spec, coveredTo: start, calls: new Map(), unreliable: false, held: new Set(), ...(tracker === undefined ? {} : { tracker }) };
                 facts.set(fileKey, f);
             }
             // C65 (1): the observer's position for this read. A read that begins below `start` is judged by the persisted state up to `start`, so the observer begins there.
@@ -1177,6 +1305,7 @@ export function pastCursorOf(isolation, cursors, options = {}) {
                     f.tracker = snap.tracker.clone();
                 f.calls = new Map(snap.calls);
                 f.unreliable = snap.unreliable;
+                f.held = new Set(snap.held);
                 f.coveredTo = p;
                 return true;
             }
@@ -1660,7 +1789,10 @@ function shedCallsExact(log, free, includePathless, measure, keepNewest) {
         named.all = true;
     }
     const ids = droppedFrom > 0 ? droppedIds.slice(droppedFrom) : droppedIds;
-    return { log: { entries, horizon, overflowed, ...(ids.length > 0 ? { droppedIds: ids } : {}), ...named.fields(), ...(departed.size > 0 ? { prunedIds: [...departed] } : {}) }, freed };
+    return {
+        log: { entries, horizon, overflowed, ...(ids.length > 0 ? { droppedIds: ids } : {}), ...named.fields(), ...(departed.size > 0 ? { prunedIds: [...departed] } : {}), ...(log.held === undefined ? {} : { held: log.held }) },
+        freed,
+    };
 }
 /** The log with its oldest path-bearing entries evicted until `free` bytes of path TEXT are freed (the table's own budget). */
 export function shedCalls(log, free, includePathless = false, measure = "full", keepNewest = 0) {
@@ -1681,6 +1813,10 @@ const STREAM_ENVELOPE_BYTES = 512;
 const MIN_SHED_CHUNK = 64 * 1024;
 // C77 (4): the session budget counts UPPER bounds of the persisted JSON: the escaped length of each string, plus a fixed cost per entry that covers its field names and the longest offsets.
 const CALL_FIXED_BYTES = 160;
+/** `"conversation":true,` */
+const CONVERSATION_FIELD_BYTES = 20;
+/** `"refs":[],` or `"held":[],` */
+const REFS_FIELD_BYTES = 10;
 const MAP_FIXED_BYTES = 160;
 const DIR_FIXED_BYTES = 64;
 const POINT_FIXED_BYTES = 64;
@@ -1696,7 +1832,9 @@ const listBytes = (items) => {
 };
 /** What a call entry takes in the record (an upper bound). */
 export function callEntryBytes(entry) {
-    return CALL_FIXED_BYTES + jsonBytes(entry.id) + (entry.tool === undefined ? 0 : jsonBytes(entry.tool)) + listBytes(entry.paths) + listBytes(entry.files);
+    // RU2's fields: `"conversation":true,` and `"refs":[…],` (their names and punctuation, then each id).
+    const ru2 = (entry.conversation === true ? CONVERSATION_FIELD_BYTES : 0) + (entry.refs === undefined ? 0 : REFS_FIELD_BYTES + listBytes(entry.refs));
+    return CALL_FIXED_BYTES + jsonBytes(entry.id) + (entry.tool === undefined ? 0 : jsonBytes(entry.tool)) + listBytes(entry.paths) + listBytes(entry.files) + ru2;
 }
 /** What an id-map entry takes in the record (an upper bound). */
 function mapEntryBytes(key, entry) {
@@ -1712,6 +1850,8 @@ function streamBytes(log, folders) {
     for (const entry of log?.entries ?? [])
         total += callEntryBytes(entry);
     total += listBytes(log?.droppedIds) + listBytes(log?.droppedNamed) + listBytes(log?.prunedIds);
+    if (log?.held !== undefined)
+        total += REFS_FIELD_BYTES + listBytes(log.held);
     for (const [key, entry] of folders?.sessions ?? [])
         total += mapEntryBytes(key, entry);
     for (const [key, entry] of folders?.cells ?? [])
@@ -1997,6 +2137,9 @@ export function applyCallEvents(log, events, unread) {
     const entries = [...log.entries];
     const index = new Map(entries.map((entry, at) => [entry.id, at]));
     const droppedSeen = new Set([...(log.droppedIds ?? []), ...(log.droppedNamed ?? []), ...(log.prunedIds ?? [])]);
+    // RU2: background tasks a conversation read started; a call that refers to one reads the conversation too.
+    const held = new Set(log.held ?? []);
+    const refersToHeld = (refs) => refs !== undefined && refs.some((ref) => held.has(ref));
     for (const open of events.opens) {
         const prior = index.get(open.id);
         if (prior !== undefined) {
@@ -2015,12 +2158,15 @@ export function applyCallEvents(log, events, unread) {
             ...(open.tool === undefined ? {} : { tool: open.tool }),
             ...(open.files === undefined ? {} : { files: open.files }),
             ...(open.named === true ? { named: true } : {}),
+            ...(open.conversation === true || refersToHeld(open.refs) ? { conversation: true, incomplete: true } : {}),
+            ...(open.refs === undefined ? {} : { refs: open.refs }),
         };
         // An id the checkpoint dropped earlier is known too.
         const kept1 = open.tool !== undefined && droppedSeen.has(open.id) ? poisonRepeated(entry) : entry;
         // C75 (8): an entry whose own stored places pass the budget is never stored: it is UNKNOWN (Codex: UNJUDGED_FILE; Claude: INCOMPLETE). (`placeCall` and `noteCalls` already refuse it; this is the table's own guard.)
         entries.push(pathBytes(kept1) > CALL_LOG_BUDGET_BYTES ? (kept1.tool !== undefined ? { ...poisonRepeated({ ...kept1, files: [] }), paths: [] } : { ...kept1, paths: [], incomplete: true }) : kept1);
     }
+    let heldGrew = false;
     for (const close of events.closes) {
         const at = index.get(close.id);
         if (at === undefined)
@@ -2028,7 +2174,17 @@ export function applyCallEvents(log, events, unread) {
         const entry = entries[at];
         if (entry.closedAt === null)
             entries[at] = { ...entry, closedAt: close.at };
+        if (entry.conversation === true && close.background !== undefined && !held.has(close.background)) {
+            held.add(close.background);
+            heldGrew = true;
+        }
     }
+    // RU2: a call in this same read that refers to a task held just now (a Bash run in the background, then TaskOutput) is a conversation read too.
+    if (heldGrew)
+        for (let i = 0; i < entries.length; i += 1)
+            if (entries[i].conversation !== true && refersToHeld(entries[i].refs))
+                entries[i] = { ...entries[i], conversation: true, incomplete: true };
+    const heldList = [...held].slice(-MAX_HELD);
     let overflowed = log.overflowed || unread || events.overflow;
     let horizon = log.horizon;
     let kept = entries;
@@ -2090,6 +2246,7 @@ export function applyCallEvents(log, events, unread) {
         ...(droppedIds.length > 0 ? { droppedIds } : {}),
         ...named.fields(),
         ...(departed.size > 0 ? { prunedIds: [...departed] } : {}),
+        ...(heldList.length > 0 ? { held: heldList } : {}),
     };
 }
 /**
@@ -2122,6 +2279,7 @@ export function pruneCalls(log, lowWater) {
             ...(log.droppedIds === undefined ? {} : { droppedIds: log.droppedIds }),
             ...named.fields(),
             ...(pruned.size > 0 ? { prunedIds: [...pruned] } : {}),
+            ...(log.held === undefined ? {} : { held: log.held }),
         };
 }
 /**
@@ -2169,7 +2327,7 @@ export function resolveTargets(ctx) {
     // Cursor only: Codex isolates its records (part (b), `codex_folders.ts`) and is read for evidence like Claude Code. The gate is HERE,
     // where hook, drain, finalize and backfill all pass.
     const evidenced = dialectIsolates(ctx.home, ctx.env, ctx.transcriptPath);
-    const listing = evidenced ? findSubagentTranscriptsChecked(ctx.home, ctx.env, ctx.transcriptPath) : { found: [], listFailed: false };
+    const listing = evidenced ? findSubagentTranscriptsChecked(ctx.home, ctx.env, ctx.transcriptPath, "evidence") : { found: [], listFailed: false };
     const streams = !evidenced
         ? []
         : [{ fileKey: "main", path: ctx.transcriptPath }, ...listing.found.map((f) => ({ fileKey: f.fileKey, path: f.path }))];

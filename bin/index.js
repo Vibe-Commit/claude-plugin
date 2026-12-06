@@ -12,7 +12,7 @@
  *   - the exit-code contract is split hook vs interactive (CR-022 → `src/exit.ts`)
  *   - the hook contract is enforced by the entry, not by each verb
  */
-import { realpathSync } from "node:fs";
+import { realpathSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { EXIT } from "./exit.js";
@@ -99,7 +99,17 @@ function invokedAsBinary() {
 if (invokedAsBinary()) {
     installPipeGuards();
     const argv = process.argv.slice(2);
-    if (argv[0] === "post-commit") {
+    if (argv[0] === "stamp") {
+        // The fourth hidden verb: Claude Code's `PreToolUse` caller-session stamp (`hooks/stamp.ts`). Not in `VERBS`, for the same reason
+        // as `post-commit`. FIRST, because it runs before every stamped tool call and must stay as cheap as a hook can be: it loads only
+        // `hooks/stamp.js`. Any failure, the import's included, exits 0 with nothing written, so the call runs unstamped.
+        //
+        // `writeSync(1, …)`, as `hooks/entry.ts` does, because stdout to a pipe is asynchronous and `process.exit` does not flush it.
+        void import("./hooks/stamp.js")
+            .then(({ runStamp }) => runStamp({ env: process.env, readStdin, write: (text) => void writeSync(1, text), exit: (code) => process.exit(code) }))
+            .catch(() => process.exit(EXIT.ok));
+    }
+    else if (argv[0] === "post-commit") {
         // ⛔ A HIDDEN VERB, dispatched here rather than through `main`, and NOT in `VERBS` — `renderHelp` iterates that list, so
         // adding it would move `test/help.golden.txt` for a verb no human ever types. `hook` is dispatched the same way.
         //

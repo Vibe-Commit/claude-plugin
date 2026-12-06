@@ -1,0 +1,139 @@
+/**
+ * The caller-session stamp: a Claude Code `PreToolUse` hook that adds `caller_session` to VibeCommit's two search tools, so the
+ * server can leave the calling session out of its own search results (explain_code design D12, the hook rule at its line 207).
+ *
+ * What it does, and the rulings it carries (P11, 2026-12-03):
+ *   - It acts on EXACTLY four tool names, compared as whole strings, never by pattern or suffix: `explain_code` and
+ *     `find_conversations` under the npm install's server name (`mcp__vibecommit__…`) and the plugin's
+ *     (`mcp__plugin_vibecommit_vibecommit__…`). Another vendor's `find_conversations` never receives the session id, and neither does
+ *     any other VibeCommit tool.
+ *   - Its output is `updatedInput` ONLY: the tool's own input plus `caller_session`, set to the hook's `session_id`. It never emits a
+ *     `permissionDecision`, so the user's permission rules decide whether the call runs, exactly as without the hook.
+ *   - Claude Code only. Cursor loads Claude Code's hook config and rewrites a matcher `mcp__<server>__<tool>` to `MCP:<tool>`, which
+ *     drops the server (cursor-agent 2026.08.11 bundle), and it applies a Claude-style `updatedInput`. So a payload or environment
+ *     carrying a Cursor marker is never stamped, and neither is a Codex payload (`turn_id`): Codex callers are identified by
+ *     `_meta.sessionId` on the server, and Cursor callers get the no-id rule.
+ *   - Any failure lets the call run unstamped: malformed or oversized stdin, a missing or odd session id, an exception, or no stdin
+ *     inside the budget. In every case it writes nothing and exits 0. It never exits 2, which would block the user's tool call.
+ *
+ * Measured (stamp probe, 2026-12-03, Claude Code 2.1.332): the hook's `session_id` equals the capture stream key and the
+ * transcript file name, a sub-agent's hook carries the PARENT's `session_id`, and a resumed session keeps it.
+ *
+ * ⛔ This module is loaded on the hook's fast path (`index.ts` dispatches `stamp` before anything else), so it imports nothing heavy.
+ */
+/** The four tool names this hook acts on, as Claude Code names them. Exact strings. */
+export const STAMPED_TOOL_NAMES = [
+    "mcp__vibecommit__explain_code",
+    "mcp__vibecommit__find_conversations",
+    "mcp__plugin_vibecommit_vibecommit__explain_code",
+    "mcp__plugin_vibecommit_vibecommit__find_conversations",
+];
+const STAMPED = new Set(STAMPED_TOOL_NAMES);
+/** The argument the server reads. Declared in those two tools' input schemas ("set by the VibeCommit capture hook; leave it out"). */
+export const CALLER_SESSION_ARG = "caller_session";
+/** The Claude Code event the stamp is registered on. */
+export const STAMP_EVENT = "PreToolUse";
+/**
+ * The two clocks, in the same relation as the lifecycle hooks' (`EventBudget`): the hook gives up and exits 0 at
+ * `STAMP_CLIENT_BUDGET_MS`, well before Claude Code would kill it at the registered timeout. Measured cost: a hook like this one
+ * takes about 5 ms after a ~40 ms Node start.
+ */
+export const STAMP_REGISTERED_TIMEOUT_MS = 5_000;
+export const STAMP_CLIENT_BUDGET_MS = 2_000;
+/**
+ * These two tools take a handful of short strings; anything larger is not their input, and is passed through unstamped.
+ *
+ * ⚠ The OUTPUT is held to the same bound, and the bound is a pipe's: the stamp is written with one `writeSync` to a stdout that
+ * Node has made non-blocking, and macOS's default pipe holds 16 KiB. A bigger write could come back partial, and a partial JSON
+ * object reaches Claude Code as a malformed answer instead of no answer. At or under one pipe's capacity, the single write lands
+ * whole in the empty pipe.
+ */
+export const STAMP_MAX_STDIN_BYTES = 16 * 1024;
+export const STAMP_MAX_OUTPUT_BYTES = 16 * 1024;
+/** A Claude Code session id: a UUID, which is also the transcript's file name and capture's stream key. Anything else is not stamped. */
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Payload keys only another client's hook sends: Cursor (`cursor_version`, `conversation_id`) and Codex (`turn_id`). */
+const FOREIGN_PAYLOAD_KEYS = ["cursor_version", "conversation_id", "turn_id"];
+/** Environment a Cursor agent sets in its hooks and shells (measured: `CURSOR_INVOKED_AS`; `CURSOR_AGENT` per capture's T0 X3). */
+const FOREIGN_ENV_KEYS = ["CURSOR_AGENT", "CURSOR_INVOKED_AS", "CURSOR_CONVERSATION_ID"];
+function isPlainObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+/**
+ * The hook's whole decision, as a pure function of its stdin and environment: the text to print, or `""` for "print nothing, let
+ * the call run as it is".
+ */
+export function stampOutput(raw, env) {
+    if (raw.length === 0 || Buffer.byteLength(raw, "utf8") > STAMP_MAX_STDIN_BYTES)
+        return "";
+    for (const key of FOREIGN_ENV_KEYS) {
+        if ((env[key] ?? "") !== "")
+            return "";
+    }
+    let input;
+    try {
+        input = JSON.parse(raw);
+    }
+    catch {
+        return "";
+    }
+    if (!isPlainObject(input))
+        return "";
+    if (FOREIGN_PAYLOAD_KEYS.some((key) => key in input))
+        return "";
+    if (input.hook_event_name !== STAMP_EVENT)
+        return "";
+    if (typeof input.tool_name !== "string" || !STAMPED.has(input.tool_name))
+        return "";
+    const sessionId = input.session_id;
+    if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId))
+        return "";
+    const toolInput = input.tool_input;
+    if (!isPlainObject(toolInput))
+        return "";
+    // The hook's own session id always wins: an agent cannot name some other session as itself.
+    const updatedInput = { ...toolInput, [CALLER_SESSION_ARG]: sessionId };
+    const text = JSON.stringify({ hookSpecificOutput: { hookEventName: STAMP_EVENT, updatedInput } });
+    return Buffer.byteLength(text, "utf8") > STAMP_MAX_OUTPUT_BYTES ? "" : text;
+}
+/**
+ * Run the hook once. Exits 0 exactly once, with the stamp or with nothing: on the decision, on any failure, or when the budget
+ * runs out before stdin does. Output is written at most once, and never after the budget fired.
+ */
+export function runStamp(deps) {
+    let done = false;
+    const finish = (text) => {
+        if (done)
+            return;
+        done = true;
+        try {
+            if (text !== "")
+                deps.write(text);
+        }
+        catch {
+            // A closed stdout leaves the call unstamped, which is the safe outcome.
+        }
+        deps.exit(0);
+    };
+    const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms).unref());
+    setTimer(() => finish(""), deps.budgetMs ?? STAMP_CLIENT_BUDGET_MS);
+    let pending;
+    try {
+        pending = deps.readStdin();
+    }
+    catch {
+        finish("");
+        return;
+    }
+    pending.then((raw) => {
+        let text = "";
+        try {
+            text = stampOutput(raw, deps.env);
+        }
+        catch {
+            text = "";
+        }
+        finish(text);
+    }, () => finish(""));
+}
+//# sourceMappingURL=stamp.js.map

@@ -47,7 +47,7 @@ import { authCommandFor, connectCommandFor } from "../install.js";
 import { installForWorkerTarget, installOnce, sessionStartPayload } from "./session_start.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, stickyBudget } from "../post.js";
 import { FOLDER_REPOSITORY_FORBIDDEN, markSkipped, replayDecision } from "../policy.js";
-import { dialectIsolates, evidenceSpecFor, findSubagentTranscripts, isolationOf, loadTargetRecord, pastCursorOf, redactionScopeFor, stopTarget, } from "../session_targets.js";
+import { dialectIsolates, evidenceSpecFor, findSubagentTranscripts, findSubagentTranscriptsChecked, isolationOf, loadTargetRecord, pastCursorOf, redactionScopeFor, stopTarget, } from "../session_targets.js";
 import { readSpoolUnion } from "../spool_union.js";
 import { fileState, loadSessionState, saveSessionState, withFileState } from "../state.js";
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor, } from "../agents/registry.js";
@@ -550,13 +550,18 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
 /**
  * U6b (F5, C33) — each sub-agent file's size NOW, for `Firing.sub`: what the worker may send of it when it replays this firing. The same two
  * discoveries `deliverSubagents` makes (the dialect's glob and the announced path), so a stream the delivery would send has a ceiling here. Empty
- * map when there are none (a file that appears later is the NEXT firing's). `{}` (no key) when the list is too long to record: uncapped, as before.
- * Never throws: a hook must not.
+ * map when there are none (a file that appears later is the NEXT firing's). `{}` (no key) when the list is too long to record: uncapped, as before,
+ * and the same when the listing FAILED (a Codex index busy past its timeout): an empty map would hold every child at 0 for this firing, and a
+ * child held past the next main delta could no longer fold. Never throws: a hook must not.
  */
 function subSizesOf(ctx, input) {
     try {
         const sub = {};
-        for (const file of [...findSubagentFiles(ctx, input.transcriptPath), ...announcedSubagentFiles(ctx, input)])
+        // `firing-cap`: before any consent is decided, so Codex children are listed without reading a line (`DelegatedPurpose`).
+        const listing = findSubagentTranscriptsChecked(ctx.home, ctx.env, input.transcriptPath, "firing-cap");
+        if (listing.listFailed)
+            return {};
+        for (const file of [...listing.found, ...announcedSubagentFiles(ctx, input)])
             sub[file.fileKey] = file.size;
         return Object.keys(sub).length > MAX_FIRING_SUB_FILES ? {} : { sub };
     }
@@ -1204,11 +1209,11 @@ replayAt) {
  * A missing or unreadable directory is simply "no sub-agents" — silent, per the
  * hook contract.
  */
-export function findSubagentFiles(ctx, transcriptPath) {
+export function findSubagentFiles(ctx, transcriptPath, purpose = "deliver") {
     // ⛔ THE ONE COPY lives in `session_targets.ts` (`findSubagentTranscripts`), shared with the evidence reader so discovery and
     // delivery can never disagree about which files are a session's. Every rule above this line (the dialect's mechanism, the root
     // that selects it, `agent-*.jsonl` and never `agent-*`, confinement of every entry) is enforced there.
-    return findSubagentTranscripts(ctx.home, ctx.env, transcriptPath).map((file) => ({ ...file, fileKey: file.fileKey }));
+    return findSubagentTranscripts(ctx.home, ctx.env, transcriptPath, purpose).map((file) => ({ ...file, fileKey: file.fileKey }));
 }
 /**
  * ⛔ **THE `announce` READER — the first one there has ever been.** `CR-196`,

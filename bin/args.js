@@ -11,7 +11,7 @@
  */
 import { INGEST_TOKEN_PREFIX } from "./credential.js";
 /** The user verbs this check governs: PR-A's six, and PR-B's `status`, `off` and `backfill` (T22). */
-export const CHECKED_VERBS = ["connect", "auth", "scan", "why", "finalize", "report", "status", "off", "backfill"];
+export const CHECKED_VERBS = ["connect", "auth", "scan", "why", "read", "finalize", "report", "status", "off", "backfill"];
 export function isCheckedVerb(value) {
     return value !== undefined && CHECKED_VERBS.includes(value);
 }
@@ -37,6 +37,10 @@ export const FLAG_TABLE = {
     ],
     scan: [{ name: "--json", value: false }],
     why: [{ name: "--json", value: false }],
+    read: [
+        { name: "--turns", value: true },
+        { name: "--view", value: true },
+    ],
     finalize: [
         { name: "--session", value: true },
         { name: "--latest", value: false },
@@ -62,6 +66,7 @@ export const POSITIONALS = {
     auth: "auth-check",
     scan: "refuse",
     why: "target",
+    read: "target",
     finalize: "refuse",
     report: "refuse",
     status: "refuse",

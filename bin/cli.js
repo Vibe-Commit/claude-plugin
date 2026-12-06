@@ -40,6 +40,7 @@ import { report } from "./commands/report.js";
 import { backfill, backfillForConnect } from "./commands/backfill.js";
 import { scan } from "./commands/scan.js";
 import { why } from "./commands/why.js";
+import { readVerb } from "./commands/read.js";
 import { defaultTempRoots } from "./temp_roots.js";
 import { ARGS, AUTH, COMMANDS, HELP, INTERNAL, USAGE } from "./copy/index.js";
 import { INGEST_TOKEN_PREFIX } from "./credential.js";
@@ -402,6 +403,9 @@ async function runVerb(verb, argv, ctx) {
             // `<file>:<line>` and refuses `--json`, which is the smallest shape that
             // satisfies the verbatim-approved `--help` sentence.
             return await why(ctx, argv.slice(1));
+        case "read":
+            // PR-a (the file lane, plan section 2.6): a recorded conversation written to a file, read through `read_conversation` on `why`'s session path.
+            return await readVerb(ctx, argv.slice(1));
         case "report":
             // CR-108, W10. Same shape as `why`: `argv.slice(1)` is everything after
             // the verb, and the verb reads its own two flags rather than adding an

@@ -26,6 +26,7 @@
 import { isAbsolute } from "node:path";
 import { CALL_LOG_BUDGET_BYTES, DIR_OVERHEAD_BYTES, boundedId, boundedName, bytesOf, storedBytes } from "./bounded_id.js";
 import { MAX_PATH_BYTES, joinRaw, pathTooLong } from "./physical_path.js";
+import { callReachesConversationFolder, inputNamesConversationFolder, programNamesConversationFolder, programReachesConversationFolder } from "./conversation_files.js";
 import { fileURLToPath } from "node:url";
 /** The longest `file://` URL that can decode to a path of `MAX_PATH_BYTES`: every byte percent-encoded (3 characters), plus the scheme and a little slack. */
 const FILE_URL_MAX_CHARS = 3 * MAX_PATH_BYTES + 16;
@@ -99,14 +100,14 @@ export function ownFoldersOf(record) {
 const CALL_TYPES = new Set(["function_call", "custom_tool_call", "local_shell_call"]);
 const OUTPUT_TYPES = new Set(["function_call_output", "custom_tool_call_output", "local_shell_call_output"]);
 /** The `call_id` of a call record, or null. */
-function callIdOf(record) {
+export function callIdOf(record) {
     if (record.type !== "response_item" || !isObject(record.payload))
         return null;
     const p = record.payload;
     return typeof p.type === "string" && CALL_TYPES.has(p.type) && typeof p.call_id === "string" ? boundedId(p.call_id) : null;
 }
 /** The `call_id` of an output record, or null. */
-function outputIdOf(record) {
+export function outputIdOf(record) {
     if (record.type !== "response_item" || !isObject(record.payload))
         return null;
     const p = record.payload;
@@ -283,6 +284,33 @@ function programWorkdirsLoose(source) {
             dirs.push(literal.value);
     }
     return dirs;
+}
+/**
+ * RU2, for a span judged alone (no tracker): the sessions and cells a CALL polls (`write_stdin`'s `session_id`, `wait`'s `cell_id`, an `exec` program's
+ * session literals; `anySession`: a program whose session id is not a whole literal may poll any of them), or null when it is not a poll.
+ */
+export function codexPollsOf(record) {
+    if (record.type !== "response_item" || !isObject(record.payload))
+        return null;
+    const p = record.payload;
+    if (p.type === "custom_tool_call" && p.name === "exec" && typeof p.input === "string") {
+        if (!p.input.includes("session_id"))
+            return null;
+        return { sessions: programSessionsLoose(p.input), cells: [], anySession: programSessions(p.input) === null };
+    }
+    if (p.type !== "function_call" || (p.name !== "write_stdin" && p.name !== "wait"))
+        return null;
+    const args = decodedArguments(p.arguments);
+    if (!isObject(args))
+        return { sessions: [], cells: [], anySession: true };
+    const id = p.name === "write_stdin" ? args.session_id : args.cell_id;
+    const key = typeof id === "number" || typeof id === "string" ? [boundedId(String(id))] : [];
+    return p.name === "write_stdin" ? { sessions: key, cells: [], anySession: key.length === 0 } : { sessions: [], cells: key, anySession: key.length === 0 };
+}
+/** RU2, for a span judged alone: the sessions and cells an OUTPUT announces, read by every announcement rule (its call's tool is not known here). */
+export function codexStartedBy(record) {
+    const text = outputTextOf(record);
+    return text === undefined ? { sessions: [], cells: [] } : mergeLearned(learnFromOutput("exec_command", text), learnFromOutput("exec", text));
 }
 /** Every polled `session_id` that is a whole numeric literal, skipping the rest. */
 function programSessionsLoose(source) {
@@ -1099,11 +1127,11 @@ function unknownWith(files, inputFiles = [], evidence = [], overflow = false) {
 function guardFiles(record, env) {
     const call = callIdOf(record);
     if (call !== null)
-        return callGuard(record);
+        return callGuard(record, ownFolderOf(record) ?? env.turnFolder());
     const output = outputIdOf(record);
     if (output !== null)
         return outputGuard(output, env);
-    return unmeasuredGuard(record);
+    return unmeasuredGuard(record, ownFolderOf(record) ?? env.turnFolder());
 }
 function addFiles(result, extra) {
     if (extra.length === 0)
@@ -1221,11 +1249,15 @@ function unreadableArguments(p) {
  * C57 G1 + G2, for ANY call, placed or not: unreadable arguments, or a patch marker anywhere in the raw payload (arguments of any type serialized, input,
  * action) that the call's own patch rule did not read, name files nobody judged: the call, and with it its output, is unjudged.
  */
-function callGuard(record) {
+function callGuard(record, turn = null) {
     if (record.type !== "response_item" || !isObject(record.payload))
         return [];
     const p = record.payload;
     if (unreadableArguments(p))
+        return [UNJUDGED_FILE];
+    // RU2 (`conversation_files.ts`): a call whose input names the conversation folder reads a recorded conversation: the call, and with it its output, is
+    // withheld from every copy (the unjudged mark travels to the output through the call table, as the patch guard's does).
+    if (codexCallNamesConversationFolder(record, turn))
         return [UNJUDGED_FILE];
     // C58 (2): an `exec` program that names `apply_patch` ANYWHERE (a call, a comment) may build a patch the marker count cannot see (a JS-escaped or concatenated
     // marker): it is source text, so it is unjudged. (A fully computed name, `tools["apply" + "_patch"]`, is the stated residual.)
@@ -1248,8 +1280,125 @@ function outputGuard(output, env) {
         out.push(UNJUDGED_FILE);
     return out;
 }
+/**
+ * RU2: does this CALL record's input name the conversation folder (`conversation_files.ts`)? The input as the tool receives it: `arguments` decoded once,
+ * a custom call's `input` text, a shell call's `action`. A patch's text is not read as text: the files it changes are judged by its headers, as paths, and a
+ * source file that merely mentions the folder must not condemn its own patch.
+ */
+export function codexCallNamesConversationFolder(record, turn = null) {
+    if (record.type !== "response_item" || !isObject(record.payload))
+        return false;
+    const p = record.payload;
+    if (typeof p.type !== "string" || !CALL_TYPES.has(p.type))
+        return false;
+    // One verdict per parsed record and turn folder: the redactor asks twice per line (noting the call, judging the record), and a call's arguments can be
+    // megabytes. A different turn folder (the tracker's, the span's) is asked afresh: a relative token can land elsewhere.
+    const cached = CONVERSATION_CALLS.get(record);
+    if (cached !== undefined && cached.turn === turn)
+        return cached.verdict;
+    const verdict = callTextNamesConversationFolder(p, turn);
+    CONVERSATION_CALLS.set(record, { turn, verdict });
+    return verdict;
+}
+const CONVERSATION_CALLS = new WeakMap();
+/**
+ * A patch's BODY is content (what it writes), read neither as text nor as a place; its headers and the text around it (a shell command, a heredoc) are read.
+ * An `exec` program is JavaScript: its `cmd` literals are read as shell commands, its other literals literally, and its words through links
+ * (`programNamesConversationFolder`, `programReachesConversationFolder`); a patch inside one is no reason to skip any of it.
+ */
+function callTextNamesConversationFolder(p, turn) {
+    const isPatch = (text) => text.includes(PATCH_BEGIN);
+    const tool = typeof p.name === "string" ? p.name : null;
+    if (p.type === "custom_tool_call") {
+        if (typeof p.input !== "string")
+            return false;
+        if (p.name === "exec")
+            return programNamesConversationFolder(p.input) || programReachesConversationFolder(p.input, turn);
+        return inputNamesConversationFolder(p.input, NO_KEYS, NO_KEYS, isPatch, tool);
+    }
+    if (p.type === "local_shell_call") {
+        const action = isObject(p.action) ? p.action : null;
+        if (inputNamesConversationFolder(p.action, NO_KEYS, NO_KEYS, isPatch, tool))
+            return true;
+        if (action === null)
+            return false;
+        const dir = typeof action.working_directory === "string" ? resolveFrom(action.working_directory, turn) : turn;
+        return callReachesConversationFolder({ command: action.command }, dir);
+    }
+    // Arguments that are not JSON are read as text (the call guard already withholds them as unreadable; the redactor's in-span rule reads them too).
+    const decoded = decodedArguments(p.arguments);
+    if (inputNamesConversationFolder(decoded === undefined ? p.arguments : decoded, NO_KEYS, NO_KEYS, isPatch, tool))
+        return true;
+    if (!isObject(decoded))
+        return false;
+    // A shell call's words, and a tool's search root, through links, from its working folder (else the turn folder).
+    const dir = typeof decoded.workdir === "string" ? resolveFrom(decoded.workdir, turn) : turn;
+    return callReachesConversationFolder(decoded, dir, tool);
+}
+/**
+ * RU2: does this event record name the conversation folder in the CALL it reports? A command event (`exec_command_end`, an `item_completed`
+ * `CommandExecution`) repeats the command beside its output, and an MCP tool-call event (`item_completed` `McpToolCall`, `mcp_tool_call_end`) repeats
+ * the tool's arguments beside its result; its item id is not a call id, so the call table cannot link it. Each is judged by its own call text, read as the
+ * call reads it (a command as a shell command, an MCP `path` as a path), and through links from the folder the event names (else `turn`).
+ */
+export function codexEventNamesConversationFolder(record, turn = null) {
+    if (record.type !== "event_msg" || !isObject(record.payload))
+        return false;
+    const cached = CONVERSATION_EVENTS.get(record);
+    if (cached !== undefined && cached.turn === turn)
+        return cached.verdict;
+    const verdict = eventTextNamesConversationFolder(record.payload, turn);
+    CONVERSATION_EVENTS.set(record, { turn, verdict });
+    return verdict;
+}
+const CONVERSATION_EVENTS = new WeakMap();
+function eventTextNamesConversationFolder(p, turn) {
+    const item = isObject(p.item) ? p.item : null;
+    const invocation = isObject(p.invocation) ? p.invocation : null;
+    const itemInvocation = isObject(item?.invocation) ? item.invocation : null;
+    const call = { command: [p.command, item?.command], arguments: [item?.arguments, invocation?.arguments, itemInvocation?.arguments], rest: [p.invocation, item?.invocation] };
+    if (inputNamesConversationFolder(call, NO_KEYS, ARGUMENT_KEYS))
+        return true;
+    // Links: the command's words from the folder the event ran in, and an MCP call's search root.
+    const own = folderFromValue(item?.cwd) ?? folderFromValue(p.cwd);
+    const dir = own ?? turn;
+    const words = [];
+    for (const command of [p.command, item?.command]) {
+        if (typeof command === "string")
+            words.push(command);
+        else if (Array.isArray(command))
+            for (const part of command)
+                if (typeof part === "string")
+                    words.push(part);
+    }
+    if (words.length > 0 && callReachesConversationFolder({ command: words }, dir))
+        return true;
+    for (const args of call.arguments) {
+        const decoded = typeof args === "string" ? decodedArguments(args) : args;
+        if (isObject(decoded) && callReachesConversationFolder(decoded, dir))
+            return true;
+    }
+    return false;
+}
+/** An MCP call's `arguments` may arrive as a JSON string: read as a document. */
+const ARGUMENT_KEYS = new Set(["arguments"]);
+const NO_KEYS = new Set();
+/** `arguments` decoded once (a JSON string), or nothing when it is not JSON. */
+function decodedArguments(value) {
+    if (typeof value !== "string")
+        return undefined;
+    try {
+        return JSON.parse(value);
+    }
+    catch {
+        return undefined;
+    }
+}
 /** C57 G1 for a record kind nobody measured (UNKNOWN): a patch it carries names files nobody judged. */
-function unmeasuredGuard(record) {
+function unmeasuredGuard(record, turn = null) {
+    // RU2: a command event that names the conversation folder carries that command's output: withheld from every copy.
+    if (codexEventNamesConversationFolder(record, turn))
+        return [UNJUDGED_FILE];
     if (record.type === "session_meta" || record.type === "turn_context" || takesTurnFolder(record))
         return [];
     return (JSON.stringify(record) ?? "").includes(PATCH_BEGIN) ? [UNJUDGED_FILE] : [];
@@ -1398,7 +1547,7 @@ export class CodexTracker {
             const tool = toolOf(record) ?? "";
             const paths = placed_ === null ? [] : own === undefined || own === null ? placed_.paths : [...new Set([...placed_.paths, own])];
             // C57: the guard stage (`callGuard`) runs for every call, placed or not; placement only adds to it.
-            const knownFiles = [...new Set([...(placed_ !== null ? placed_.files : (partial?.files ?? [])), ...callGuard(record)])];
+            const knownFiles = [...new Set([...(placed_ !== null ? placed_.files : (partial?.files ?? [])), ...callGuard(record, callCtx.turn)])];
             const files = knownFiles.length > 0 ? knownFiles : undefined;
             const evidence = partial !== null && partial.evidence.length > 0 ? partial.evidence : undefined;
             const base = { tool, paths, ...(files === undefined ? {} : { files }), ...(evidence === undefined ? {} : { evidence }) };

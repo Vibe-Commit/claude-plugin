@@ -14,6 +14,7 @@
  * @provenance vibecommit-schema ingest_sessions.file_key — CHECK bound 1..128, retyped
  */
 import { createHash } from "node:crypto";
+import { closeSync, openSync, readSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { physicalPath } from "./physical_path.js";
 /** Root of the client's own state. Never Claude Code's — see the plan's keychain note. */
@@ -571,6 +572,95 @@ export function announcedSubagentFileKey(fileName) {
         return null;
     const key = `agent-${childId}`;
     return key.length <= 128 ? key : null;
+}
+/**
+ * Is this a Codex thread id as a CHILD stream's key and its parent's session id carry it: a whole LOWERCASE UUID? The server's join
+ * (mcp #254) matches `agent-<childId>` only in this form, so an uppercase or partial id would travel and never fold.
+ *
+ * Checked character by character, not with a regex: it also runs on `parent_thread_id`, a value read out of a record, and no regex
+ * runs over record text outside the files the C68 battery probes.
+ */
+export function isCodexFoldId(value) {
+    if (value.length !== 36)
+        return false;
+    for (let i = 0; i < value.length; i += 1) {
+        const c = value.charCodeAt(i);
+        const ok = i === 8 || i === 13 || i === 18 || i === 23 ? c === 0x2d : (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66);
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+/** How much of a Codex rollout's first line is read: P11's bound. Every local rollout's first line measured under 23 KB (1,046). */
+export const CODEX_LINE_ONE_MAX_BYTES = 64 * 1024;
+/**
+ * ⛔ **D60 §D6 EXCEPTION 2 (P11, 2026-12-04): the session a Codex SUB-AGENT's rollout travels under.**
+ *
+ * Exception 1 is backfill's folder check (`firstRecordedCwd`: one top-level `cwd`). This is the second value this client reads out
+ * of a transcript to decide where its bytes go, and it is bounded the same way:
+ *
+ *   - **What is read:** the FIRST LINE only, at most `CODEX_LINE_ONE_MAX_BYTES`. No newline inside the bound, malformed JSON, or a
+ *     `type` other than `session_meta` is `unreadable`, and its callers skip the rollout: it is never uploaded under its own id.
+ *   - **What is kept:** `payload.thread_source` and `payload.parent_thread_id`, and nothing else from the record.
+ *   - **What it decides:** only the SESSION the child travels under. The child's own stream key stays filename-derived
+ *     (`agent-<childId>`, `codexThreadIdOf`), as the rule for every other stream key in this file says.
+ *   - **Who checks the rest:** the caller (`agents/codex_children.ts`) requires the parent to be a root thread Codex's own index lists
+ *     in the same `CODEX_HOME`, and never the child itself. The server folds the child only into a turn whose own records name it.
+ *   - **When:** after the consent check and the admission rules of the path that reads it (backfill: after the yes).
+ */
+export function parseCodexLineOne(line) {
+    let record;
+    try {
+        record = JSON.parse(line);
+    }
+    catch {
+        return { kind: "unreadable", why: "malformed" };
+    }
+    if (record === null || typeof record !== "object" || Array.isArray(record))
+        return { kind: "unreadable", why: "malformed" };
+    const { type, payload } = record;
+    if (type !== "session_meta" || payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+        return { kind: "unreadable", why: "not-session-meta" };
+    }
+    const { thread_source: source, parent_thread_id: parent } = payload;
+    if (source !== "subagent")
+        return { kind: "root" };
+    return typeof parent === "string" && isCodexFoldId(parent) ? { kind: "child", parentId: parent } : { kind: "orphan" };
+}
+/** `parseCodexLineOne` over the file's first line, read under the bound. The caller has already confined `path`. */
+export function readCodexLineOne(path) {
+    let fd;
+    try {
+        fd = openSync(path, "r");
+        const buf = Buffer.alloc(CODEX_LINE_ONE_MAX_BYTES);
+        let filled = 0;
+        while (filled < buf.length) {
+            const n = readSync(fd, buf, filled, buf.length - filled, filled);
+            if (n === 0)
+                break;
+            const newline = buf.subarray(filled, filled + n).indexOf(0x0a);
+            filled += n;
+            if (newline >= 0)
+                break;
+        }
+        const end = buf.subarray(0, filled).indexOf(0x0a);
+        if (end < 0)
+            return { kind: "unreadable", why: "no-line" };
+        return parseCodexLineOne(buf.subarray(0, end).toString("utf8"));
+    }
+    catch {
+        return { kind: "unreadable", why: "io" };
+    }
+    finally {
+        if (fd !== undefined) {
+            try {
+                closeSync(fd);
+            }
+            catch {
+                // A read-only descriptor that will not close is not a second finding.
+            }
+        }
+    }
 }
 /**
  * Is `candidate` really inside `root`?

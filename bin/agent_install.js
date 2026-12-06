@@ -40,12 +40,18 @@
  */
 import { accessSync, constants, existsSync } from "node:fs";
 import { dirname } from "node:path";
-import { hasRegistration, hookCommand, mergeHookDocument, readAgentConfig, registrationStale, writeAgentHooks, } from "./agent_hooks.js";
+import { hasRegistration, hookCommand, mergeHookDocument, readAgentConfig, registrationStale, stampCommand, writeAgentHooks, } from "./agent_hooks.js";
 import { DIALECTS } from "./agents/registry.js";
 import { HOOK_EVENTS } from "./agents/types.js";
-/** Every event this client registers, in one agent's own vocabulary. */
+import { STAMP_EVENT, STAMP_REGISTERED_TIMEOUT_MS, STAMPED_TOOL_NAMES } from "./hooks/stamp.js";
+/**
+ * Every event this client registers, in one agent's own vocabulary: the lifecycle events for every agent, and for Claude Code
+ * alone the caller-session stamp (`hooks/stamp.ts`), one `PreToolUse` entry per stamped tool name with that exact name as its
+ * matcher. Codex and Cursor get no stamp (P11, 2026-12-03): the server reads Codex's `_meta.sessionId`, and Cursor callers get the
+ * no-id rule.
+ */
 export function registrationsFor(dialect, binPath) {
-    return HOOK_EVENTS.map((event) => ({
+    const lifecycle = HOOK_EVENTS.map((event) => ({
         event: dialect.eventNames[event],
         command: hookCommand(binPath, dialect.id),
         // ⛔ SECONDS, from the registry's milliseconds. Every one of the three
@@ -55,6 +61,15 @@ export function registrationsFor(dialect, binPath) {
         // number we write is the number that takes effect.
         timeoutSec: Math.max(1, Math.round(dialect.events[event].registeredTimeoutMs / 1000)),
     }));
+    if (dialect.id !== "claude-code")
+        return lifecycle;
+    const stamp = STAMPED_TOOL_NAMES.map((tool) => ({
+        event: STAMP_EVENT,
+        matcher: tool,
+        command: stampCommand(binPath),
+        timeoutSec: Math.max(1, Math.round(STAMP_REGISTERED_TIMEOUT_MS / 1000)),
+    }));
+    return [...lifecycle, ...stamp];
 }
 /** Is this agent on the machine at all? The DIRECTORY, never the config file. */
 export function agentPresent(dialect, home, env) {

@@ -100,7 +100,21 @@ export const ERROR_CODES = {
     RECORD_SERVICE_ERROR: { summary: "The record service could not answer." },
     RECORD_ANSWER_UNREADABLE: { summary: "The record service answered in a way this version cannot read." },
     WHY_NEEDS_FILE_AND_LINE: { summary: "`why` needs a file and a line number." },
-    BLAME_FAILED: { summary: "`git blame` could not attribute the line." },
+    // — read (PR-a, the file lane). DRAFT copy. —
+    READ_NEEDS_CONVERSATION: { summary: "`read` was given no conversation." },
+    READ_INVALID_ARGUMENT: { summary: "An argument is not in a shape `read` accepts." },
+    READ_NOT_FOUND: { summary: "No conversation that can be read has that value." },
+    READ_RATE_LIMITED: { summary: "Reads are rate limited past what one run waits; the pages read so far are kept for the next run." },
+    READ_TIME_LIMIT: { summary: "`read` reached its run-time limit; the pages read so far are kept for the next run." },
+    READ_CONVERSATION_CHANGED: { summary: "The conversation was renumbered while it was read." },
+    READ_WRITE_FAILED: { summary: "The conversation file could not be written." },
+    READ_NO_WORKSPACE: { summary: "`read` was run in the home folder outside a repository." },
+    READ_FOLDER_IS_LINK: { summary: "The conversation folder is a link, or not a folder." },
+    READ_FOLDER_NOT_IGNORED: { summary: "git would not ignore the conversation file." },
+    // 0.18.0: retired. `why` reads `git log -L` now, so no path raises this; the code is never reused (the contract header).
+    BLAME_FAILED: { summary: "`git blame` could not attribute the line.", retired: true },
+    LINE_HISTORY_FAILED: { summary: "git could not read the history of the lines named." },
+    RECORD_RATE_LIMITED: { summary: "The record service asked to wait before the next lookup." },
     // T16: retired. The window has a default now, so no path raises this; the code is never reused (the contract header).
     REPORT_NEEDS_SINCE: { summary: "`report` needs a start date.", retired: true },
     REPORT_SINCE_UNREADABLE: { summary: "The start date could not be read." },
