@@ -280,6 +280,7 @@ function parseFiring(text, stem) {
     };
 }
 const LOG_SUFFIX = ".firings.jsonl";
+const CURSOR_SUFFIX = ".firings.cursor";
 /**
  * Every session that has a firing log: the file stems, oldest-modified first (so a session that has waited longest is served first). A
  * stem is `sanitise(sid)`; it names the log and cursor files and nothing else, because the id to SEND is `Firing.sid`. Never throws.
@@ -295,6 +296,32 @@ export function firingSessions(home) {
     }
     catch {
         return [];
+    }
+}
+/**
+ * A stamp of every firing log and cursor: name, size and mtime, one directory listing and one stat each, no file read. The worker compares it
+ * with the one it took before its last look: unchanged means no firing was appended and no cursor moved since (an append grows its log), so the
+ * look need not be repeated. `null` when it cannot be taken: the caller then looks, as it always did. Never throws.
+ */
+export function firingStamp(home) {
+    try {
+        const dir = targetsDir(home);
+        const parts = [];
+        for (const name of readdirSync(dir)) {
+            if (!name.endsWith(LOG_SUFFIX) && !name.endsWith(CURSOR_SUFFIX))
+                continue;
+            try {
+                const st = statSync(`${dir}/${name}`);
+                parts.push(`${name}:${st.size}:${st.mtimeMs}`);
+            }
+            catch {
+                parts.push(`${name}:gone`);
+            }
+        }
+        return parts.sort().join("|");
+    }
+    catch {
+        return null;
     }
 }
 function modifiedAt(path) {
