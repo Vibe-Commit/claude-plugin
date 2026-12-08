@@ -19,16 +19,16 @@
   ],
   "capture": {
     "repo": "Vibe-Commit/vibecommit-capture",
-    "commit": "4b3382323299250c61b441e1aa22c33181c2e2fc",
+    "commit": "88de24e5a8ea7d1669a20db8fc9a837dacce6f8f",
     "npmPackage": "@vibe-commit/capture",
-    "npmVersion": "0.18.0"
+    "npmVersion": "0.18.1"
   },
   "bundle": {
     "root": "bin",
     "algorithm": "sha256",
-    "digest": "5254ddd3cd60b974a7acf62e2e23e7c6011e59d0e4cdca9832a52f851be5d19a",
+    "digest": "76f9d644ad7e0e042e0f08483c667fadc8b6f158b86dc6e57f941c8103493edf",
     "fileCount": 129,
-    "byteCount": 2489152,
+    "byteCount": 2492022,
     "files": {
       "account_not_here.js": "c53aa1f6f1bc6734db8c2c377f9fafc83903973a201fc421b203e193287452de",
       "agent_hooks.js": "1500f9e40741c9cf6e8b1c5a2b73a8123c4f4b314b9704ad480e5d28a99949f2",
@@ -69,7 +69,7 @@
       "commands/status_hooks.js": "35aadaea984d1e0bff96f5bc001a56612b24eb89cb1213eac9942aad14f831df",
       "commands/status_machine.js": "f30d21577842ba88e2314f357890b0674c976b2ed583973b2ec901bd41385b09",
       "commands/sync_reason.js": "d67bbb547a0fd737ed7628f1d37a92f5c80ed862bb5a4fb83b4ddb3c9011b9d9",
-      "commands/upload_worker.js": "4a6d301a2a48fc1e776595bc119b346e97d75ef351cc37af495e75b89980277e",
+      "commands/upload_worker.js": "c50508f7ab31a46b7cbcedfb1713f375a04e62d57d3e5679a26e416c06a24ddc",
       "commands/why.js": "06fb0fcff2aecbc198629ae658ca7f655597494bff7bef2b91d9327377065d38",
       "commit_carry.js": "03f662fa81ce6a287482a6c1c92b6fda4c6dd44ffdffc8cefea87ee227aee3da",
       "commit_files.js": "edaca05726e72afab0901a9df2626cdd8ce9b438b52fa0680ed452a23431f753",
@@ -89,7 +89,7 @@
       "dropped_tally.js": "f33ccc8212425fcec4d2a1cab26d432a40992155adcb5914495c20b51b6d269b",
       "event_tally.js": "cf8f3851aa13cffec1b81c6d1afacd9c5bf00439b17ab415f2fb743ce3cdf64d",
       "exit.js": "c7c811bf33fd7626636e045c874ddc502e0de065bb5080757c4bba9e8f13a83d",
-      "firing.js": "d8dc14b8cb160e51c3e0912415dc132844681a90785c5de4b36ef6aa899033a3",
+      "firing.js": "b463d6ae1da07b956837fccbea85f8fcfdabfd80a8fecf6c8b30b148d66211ce",
       "folder_grants.js": "2e2fd1ecc39b1da0fe14211b79f6a8ea186817fa3b807dc716ce9f23fb146e1f",
       "git.js": "a225cfbe78db7566c662eb371e453e97073099915f148ac86c736bfe50c8650e",
       "grants_sync.js": "a4c39012134616372f54248157a1d2f1d6a58a77a5c2ef79f06d9d0e8f5b672e",
@@ -158,7 +158,7 @@
       "verb_help.js": "52d38e61546855b496d243b45c0817d3c850280a68897eef40fe151540028c39",
       "verb_start.js": "14ed68677a67ef4b6073cc34e32d9aa954c730f336bd161a4817ce8d6859ab8c",
       "verbs.js": "471d8d4ac6d2aa18267157153f663ae4cfed25ce12cef56bba8ab7e9ab4196de",
-      "version.js": "331d24dde1db7864217f9fea702dccca950c53199b68af38c7e2ce4f36b1e15b"
+      "version.js": "36205994c0d7898d31caefa3cb2444ca4e0a721453faa556176a076b8401cdbd"
     }
   }
 }

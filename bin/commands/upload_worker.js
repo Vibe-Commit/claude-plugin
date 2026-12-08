@@ -27,7 +27,7 @@
  */
 import { writeFileAtomic } from "../atomic_write.js";
 import { drainIdleStep } from "../drain.js";
-import { firingSessions, readCursor, readFirings } from "../firing.js";
+import { firingSessions, firingStamp, readCursor, readFirings } from "../firing.js";
 import { unboundedPaceMs } from "../hooks/entry.js";
 import { claimUploader, UPLOADER_BEAT_MS } from "../hooks/fire_lock.js";
 import { identityDigest } from "../identity.js";
@@ -122,6 +122,24 @@ export async function runUploadWorker(opts) {
     const drain = { bytes: 0 };
     let drainFailures = 0;
     let drainNotBefore = 0;
+    // 0.18.1: the firing logs are walked again only when something may have changed (see `firingStamp`). A walk costs a read per log, and a drain
+    // pass over N records made N/40 of them in a row. `lastStamp` is the stamp taken BEFORE the last walk (a firing appended during it differs next
+    // time); `lastWalkWaiting` says that walk left a stem waiting (busy, backing off), which a clock, not a file, will free; `scannedLast` says the
+    // last pass ended in a drain `scanned` step, the only step after which the walk may be skipped.
+    let lastStamp = null;
+    let lastWalkWaiting = true;
+    let scannedLast = false;
+    // The stamp taken before an owes walk that found nothing owed; the same stamp again means no firing was appended and no cursor moved since.
+    let owesCleanStamp = null;
+    const anyOwed = () => {
+        const stamp = firingStamp(opts.home);
+        if (stamp !== null && stamp === owesCleanStamp)
+            return false;
+        opts.onWalk?.("owes");
+        const owed = firingSessions(opts.home).some((stem) => owes(cfg, stem));
+        owesCleanStamp = owed ? null : stamp;
+        return owed;
+    };
     const writeStatus = (state, exit) => {
         const status = {
             v: 1,
@@ -177,7 +195,13 @@ export async function runUploadWorker(opts) {
                 let worked = false;
                 let waiting = false;
                 let newer = false;
-                for (const stem of firingSessions(opts.home)) {
+                // After a drain `scanned` step nothing but a new firing (or a stem waiting on a clock) can give the live queue work: skip the walk.
+                const stamp = firingStamp(opts.home);
+                const skipWalk = scannedLast && !lastWalkWaiting && stamp !== null && stamp === lastStamp;
+                scannedLast = false;
+                if (!skipWalk)
+                    opts.onWalk?.("firings");
+                for (const stem of skipWalk ? [] : firingSessions(opts.home)) {
                     if ((notBefore.get(stem) ?? 0) > now()) {
                         waiting = true;
                         continue;
@@ -261,6 +285,10 @@ export async function runUploadWorker(opts) {
                 }
                 if (exit !== null)
                     break;
+                if (!skipWalk) {
+                    lastStamp = stamp;
+                    lastWalkWaiting = waiting || newer;
+                }
                 if (newer) {
                     exit = "newer-firing";
                     break;
@@ -307,6 +335,7 @@ export async function runUploadWorker(opts) {
                                 // Forty records examined, none actionable, more of the pass to go. No request was made, so this is not progress, but the
                                 // worker must not go idle before the pass is done: yield, look at the live queue again, then the next forty.
                                 worked = true;
+                                scannedLast = true;
                                 await sleep(YIELD_MS);
                                 break;
                             case "idle":
@@ -317,7 +346,7 @@ export async function runUploadWorker(opts) {
                     }
                 }
                 if (!worked) {
-                    if (!waiting && ![...firingSessions(opts.home)].some((stem) => owes(cfg, stem))) {
+                    if (!waiting && !anyOwed()) {
                         exit = "idle";
                         break;
                     }
@@ -334,7 +363,8 @@ export async function runUploadWorker(opts) {
             // Release FIRST, look at the queue SECOND: the hook appends first and checks the lock second, so at least one side sees the other.
             claim.release();
         }
-        if (exit === "idle" && firingSessions(opts.home).some((stem) => owes(cfg, stem))) {
+        // (`anyOwed` takes its stamp now, after the release: an append before the release changes the stamp, so it is looked at.)
+        if (exit === "idle" && anyOwed()) {
             // A firing arrived between the last look and the release, and the hook that wrote it saw our lock still held and did not spawn.
             continue;
         }
