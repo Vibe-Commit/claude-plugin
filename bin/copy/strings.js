@@ -293,7 +293,7 @@ const STATUS_ROUTE_WHY = {
     installation_suspended: "its GitHub connection is suspended",
     other_personal_owner: "another person's GitHub account owns it",
     unowned: "no organization owns it",
-    not_github: "folders and non-GitHub remotes stay private",
+    not_github: "folders and non-GitHub remotes stay visible only to you",
 };
 export const STATUS = {
     onForRepo: "Capture is on for this repository.",
@@ -1412,13 +1412,13 @@ export const PICKER = {
     temporaryFoldersTyped: (count) => `${count} temporary ${count === 1 ? "folder" : "folders"} · type more to list them`,
     labelFolders: "folders",
     /** The folder grant line (R7 · D9): the one claim about who can read a folder's sessions. */
-    folderPrivate: "(private to you)",
+    folderPrivate: "(visible only to you)",
     questionStopFolders: "Stop capturing these folders?",
     questionStopMixed: "Stop capturing these repositories and folders?",
     /** After a folder grant (R3 · R7), once, under "Capture is on": which folders, and who can read what they capture. */
     onFolders: (names) => `Capture is on for the folders ${names} on this machine.`,
     /** `agents` names who a folder grant captures, built from the registry predicate (`folderCaptureAgents`), never typed here (C34). */
-    onFoldersProof: (agents) => `A ${agents} session started there that touches no repository is captured when it ends. It is private to you: no one else in your organization can read it unless you share it. A session that touches a repository goes to that repository when it is on.`,
+    onFoldersProof: (agents) => `A ${agents} session started there that touches no repository is captured when it ends. It is visible only to you: no one else in your organization can read it unless you share it. A session that touches a repository goes to that repository when it is on.`,
     stoppedFolders: "Stopped capturing the folders above.",
     stoppedMixed: "Stopped capturing the repositories and folders above.",
     /** The owner row ALWAYS states how many repos `aN` covers (D9), so a hidden repo is never covered unseen. */
