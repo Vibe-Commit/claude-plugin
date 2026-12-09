@@ -14,7 +14,7 @@
  *               row (D9: at most 8 repos before `+ N more`).
  *   folders     (any-folder capture, R3) folders outside every work tree that hold sessions, one `Folders` group. A folder grant
  *               captures the sessions there that touch no repository, under a `local:folder:` identity that only the uploader
- *               can read; its grant line SAYS so ("private to you", R7). Granted folders are `on now` rows, removable like any.
+ *               can read; its grant line SAYS so ("visible only to you", R7). Granted folders are `on now` rows, removable like any.
  *   turned off  slugs in `excluded`. Choosing one is a re-include; the grant block names it on a `turn on` row, inside
  *               the same y/N (D7 · 3A), and only a yes clears the exclusion.
  *   on your account  (slice 2) what the account grants that this machine has not named. Unticked until chosen, like any
