@@ -705,19 +705,19 @@ export const CONNECT = {
      */
     consentDetail: "That means the full text of the session: your prompts, the agent's replies, the arguments to every tool call, the file contents inside Edit records, and the output of commands it ran. File paths include private-repo paths.",
     /**
-     * ⚠ THE NUMBER AND ITS QUALIFIER ARE ONE UNIT.
+     * ⚠ THE CLAIM AND ITS QUALIFIER ARE ONE UNIT.
      *
-     * **13 is the server's counted figure since mcp #174** (a PEM `private_key` pattern joined the twelve `CR-042` counted, merged `6d8ec68`,
-     * so the earlier text said 12). Taken rather than recounted: the patterns live in `vibecommit-mcp/src/scrubber/patterns.ts`, which is closed
-     * source and another chain's repo. `CR-042` exists precisely because the draft said 10 — a number is a claim, and this one is counted from
-     * code. Alexander's OK for the change: 2026-11-06 04:35Z (relayed by P1); the web copy (`disclosure.ts`, digest-pinned) changes in lockstep.
+     * **No count** (Alexander, 2026-12-09, after audit H-3). The text said 13, the server's pattern count since mcp #174; mcp `ed2445e0`
+     * (2026-12-09) added nine provider kinds and the secret-name rules, and every count went stale with the next rule. It names families
+     * instead, each one a kind in `vibecommit-mcp/src/scrubber/patterns.ts` `REDACTION_KINDS`: `aws_key`/`aws_secret`, `github_pat`, `openai`,
+     * `anthropic`. The web copy (`disclosure.ts`, digest-pinned) changes in lockstep.
      *
-     * The qualifier is as load-bearing as the number. Without *"it is a pattern
+     * The qualifier is as load-bearing as the claim. Without *"it is a pattern
      * list, not a general secret detector"* and *"a secret it has no pattern for
-     * is uploaded"*, the count reads as PROTECTION — which is the reassurance D65
-     * §DR7 bans, arriving as arithmetic instead of as an adjective.
+     * is uploaded"*, the list of families reads as PROTECTION — which is the
+     * reassurance D65 §DR7 bans.
      */
-    consentScrubber: "A scrubber removes 13 known secret formats (AWS keys, GitHub tokens, and similar). It is a pattern list, not a general secret detector: a secret it has no pattern for is uploaded. Command output is not path-filtered.",
+    consentScrubber: "A scrubber removes known secret formats (AWS keys, GitHub tokens, OpenAI and Anthropic keys, and similar). It is a pattern list, not a general secret detector: a secret it has no pattern for is uploaded. Command output is not path-filtered.",
     /**
      * ⛔ **THE SECOND DATA CLASS, AND THE DISCLOSURE DID NOT MENTION IT AT ALL —
      * `T15`, `D190`.**
@@ -744,7 +744,7 @@ export const CONNECT = {
      * rightly: `post_commit.ts` gathered the list and it stayed in the spool. From 0.10.0 `capSpool` also returns `files` and the
      * delta that carries `x-commits` carries the list too, for a GRANTED REPOSITORY only (never a folder). The paths are git's own
      * (`git diff-tree -z --name-only`), unchanged, and the transcript scrubber does not run on them, which the sentence says
-     * because "a scrubber removes 13 known secret formats" two paragraphs up would otherwise read as covering them. **Not
+     * because "a scrubber removes known secret formats" two paragraphs up would otherwise read as covering them. **Not
      * describing the paths as uploaded would now be the FALSE DISCLOSURE, which is as much a claims defect as describing what
      * does not leave.** The committer DATE (git's `%cI`, settable) still stays local.
      *
