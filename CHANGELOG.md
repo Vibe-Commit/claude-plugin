@@ -14,8 +14,7 @@ changes, so this one brings everything below, and the bundled client, to install
   `SessionEnd` — each invoking the capture binary with `hook` as its first
   argument, which is what selects the hook exit contract (exit 0 on every path,
   empty stderr, at most one `systemMessage` on stdout) over interactive CLI
-  semantics. `.mcp.json` is untouched; the cooperative and deterministic paths
-  coexist during the refactor.
+  semantics.
 - **A `PreToolUse` hook for the two search tools.** It runs the bundled client's `stamp`, which adds
   the session's id to `explain_code` and `find_conversations` calls, under this plugin's server and
   under one named `vibecommit`. The server leaves that session out of its answer. Without an id it
@@ -72,11 +71,10 @@ changes, so this one brings everything below, and the bundled client, to install
   - **`scripts/check_npm_bundle.mjs`** — corroboration against the **published**
     tarball, which needs no credential because the package publishes
     `--access public`, and verifies the registry signature D64 kept when it
-    dropped `--provenance`. ⚠ **It skips today, loudly**: the package has never
-    been published (D64), and the check says so in the job summary rather than
-    passing in silence. "Not published" (a declared state) and "the registry
-    could not be reached" (an outage) exit **differently** — an empty result
-    that reads as clean is the failure this replaces.
+    dropped `--provenance`. When the registry does not show the pinned version it skips,
+    and says so in the job summary rather than passing in silence. That and "the
+    registry could not be reached" (an outage) exit **differently** — an empty
+    result that reads as clean is the failure this replaces.
   - What CI **cannot** do is rebuild the bundle from source:
     `vibecommit-capture` is private (D64) and this repo is public
     non-negotiably (D20), so a
@@ -87,8 +85,9 @@ changes, so this one brings everything below, and the bundled client, to install
   Capture's `ci.yml` has POSTed `capture-release` with
   `client_payload.version` to this repo on every tag build; nothing listened, so
   it returned 204 and did nothing. The receiver compares `bin/` against the
-  released client and, on anything short of a clean match, **files an issue and
-  fails the run** — never a silent skip, because at that moment the bundle
+  released client and, on anything short of a clean match, re-vendors it from the
+  published tarball and opens the pull request. If that fails it **files an issue
+  and fails the run** — never a silent skip, because at that moment the bundle
   every plugin user installs has just become the old client.
 
 ### Changed
