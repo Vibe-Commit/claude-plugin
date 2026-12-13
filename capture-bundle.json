@@ -19,19 +19,19 @@
   ],
   "capture": {
     "repo": "Vibe-Commit/vibecommit-capture",
-    "commit": "bb8500672b697195f4ab799945f599af84a9c860",
+    "commit": "1b5e684d607b91aa280ea28398b4f3db05f71c76",
     "npmPackage": "@vibe-commit/capture",
-    "npmVersion": "0.19.2"
+    "npmVersion": "0.19.3"
   },
   "bundle": {
     "root": "bin",
     "algorithm": "sha256",
-    "digest": "c072688e47896ab4b773aff507939a8a91d94beed7cb0addfe1b24f88941bbbf",
+    "digest": "7086ea3d6fc995d2ceb0103a81822e791c30e6e895e8c48866d67da759c65250",
     "fileCount": 167,
-    "byteCount": 2765653,
+    "byteCount": 2766208,
     "files": {
       "account_not_here.js": "c53aa1f6f1bc6734db8c2c377f9fafc83903973a201fc421b203e193287452de",
-      "agent_hooks.js": "6d807fccb906197963a105bc178ce40b458a5406603e195a04bb93549183a2fd",
+      "agent_hooks.js": "0a6793492cac7ecd0b800cb74d29efd39578b0ad207d9f5b025ae4476a1cd409",
       "agent_install.js": "85baad41599debc9b388b95d93559f5aafc1e5348ddba8e0c673be4720496a56",
       "agents/claude_code.js": "a885d9b2d1837b7f0945b00e85f46ea90bfab7cbf710015a4ca13fb31db3082a",
       "agents/codex_children.js": "3aa32f113adbeacc8cad2947b9ced325649b925ae0cd8275aa69f978fb7359dc",
@@ -128,12 +128,12 @@
       "index.js": "fa42c2719667d1ac9f156b02dbde5a3701558c7475cea4eb7f1f6e0e90bbd00a",
       "inferred_squash.js": "7f2f5f7f60b16b56190fb37cb5d5619fcbf4d0ddd53052ab454ebe920c559bc5",
       "inferred_tally.js": "61d4febef9e0439e6d88da55b81d93b37ab9a4b90a718dbcaa1dbf98e837f287",
-      "install.js": "2351953f83dd8db738d1ab5551c31993e6d963c1e5cee94fbea0baf7d2cfaadb",
+      "install.js": "8d076898d75bb63e69e4a911f25bb347c0db76674d9870fe48e81d2f6988a023",
       "json.js": "14bc57cc14b1d50139568c4888788cd88b265d4cf8eab666d405199d6946e4ed",
       "machine_state.js": "9f6fb6eead31d99fc08972fbf1f0117c1877754ff6401f272850c12d1389810c",
       "mcp/agent_kind.js": "24a4a82824b8a97e3ec13d49eb11cd92ccb55393d4fb54517337a0d808b589b4",
       "mcp/bridge.js": "573a9b3b8fe995775aadcc93e493023f12f238cb5811ddb107c96e2b218b8048",
-      "mcp/caller_session.js": "8acc460c572824f73c287814e22361c53ced6e108adc6fba09b9ccf1766a7fe3",
+      "mcp/caller_session.js": "3dcce2a7bb9fc7a89b365bc508ad5f9c779389078bc0674f2def058a9af63050",
       "mcp/serve.js": "b36ad92b1d4668414027f2c029b319d71eafc5d8e3daf7fd4e0566489bb7f3d7",
       "mcp/server_request.js": "2a1e7dd8be5c0df7480e997cc735dcecd1ef9944e353bb6424c5df9dc175eb31",
       "mcp/tool_list.js": "2df6d556b0a395ad9eea5ffbb8f8411e3ddb0e4a39684dadaa9eee5638526bba",
@@ -196,7 +196,7 @@
       "verb_help.js": "52d38e61546855b496d243b45c0817d3c850280a68897eef40fe151540028c39",
       "verb_start.js": "14ed68677a67ef4b6073cc34e32d9aa954c730f336bd161a4817ce8d6859ab8c",
       "verbs.js": "e9e532ec53ae72e1d5b060ed4088c60100d0815aaf63974259098957cc9e7262",
-      "version.js": "abfcecabceb9e057394d3fea2673e2dac53f99498a27ee7922f7b49e90ca4922"
+      "version.js": "415a7cc68ce35afbbbdbb92186b5a8dbc55018df34ea8b6ab82a88f03b1f7afa"
     }
   }
 }
