@@ -61,7 +61,7 @@
  * @provenance vibecommit-mcp src/transport/server.ts — POST /oauth/ingest-credential is the mint route, verified
  * @provenance vibecommit-web app/api/ingest-credentials/route.ts — the dashboard producer the paste path still serves, verified
  */
-import { AUTH, COMMANDS, DEVICE, PICKER, URLS } from "../copy/index.js";
+import { AUTH, COMMANDS, DEVICE, PICKER, SIGNIN, URLS } from "../copy/index.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { authCommandFor, channelCommand } from "../install.js";
 import { writeLines } from "./context.js";
@@ -151,6 +151,11 @@ export async function auth(ctx, argv, deps = {}) {
     // gate IS the CLI's own skip decision, never a re-derived `piped`, so the words cannot drift from whether the retry ran. Piped and
     // `--stdin` `auth` runs no retry and keeps 0.17.0's words.
     const retryRan = verbStartRetryRuns("auth", argv, ctx);
+    const asked = authCommandFor(ctx.env, ctx.selfPath);
+    // After `auth --github <account>` the way on is that command: what is pasted could be any account's.
+    const next = github !== null && !piped && !argv.includes(PASTE_FLAG)
+        ? { fixLabel: SIGNIN.deniedFix, fixes: [`${asked} --github ${github}`] }
+        : { fixLabel: AUTH.mintFix(URLS.settings), fixes: AUTH.mintCommands(asked) };
     // ── `CR-226`: the browser, first, on a terminal only. ──────────────────────
     if (!piped && !argv.includes(PASTE_FLAG) && deps.browser !== undefined) {
         const minted = await deps.browser(ctx, "auth", { device: argv.includes(DEVICE_FLAG), ...(github === null ? {} : { github }) });
@@ -187,8 +192,7 @@ export async function auth(ctx, argv, deps = {}) {
             code: "CREDENTIAL_EMPTY",
             what: AUTH.emptyWhat,
             why: [retryRan ? AUTH.emptyWhyAfterSignIn : AUTH.emptyWhy],
-            fixLabel: AUTH.mintFix(URLS.settings),
-            fixes: AUTH.mintCommands(authCommandFor(ctx.env, ctx.selfPath)),
+            ...next,
         }, ctx.colour));
         return EXIT.failure;
     }
@@ -202,8 +206,7 @@ export async function auth(ctx, argv, deps = {}) {
             code: "CREDENTIAL_NOT_INGEST",
             what: AUTH.wrongClassWhat,
             why: [retryRan ? AUTH.wrongClassWhyAfterSignIn : AUTH.wrongClassWhy],
-            fixLabel: AUTH.mintFix(URLS.settings),
-            fixes: AUTH.mintCommands(authCommandFor(ctx.env, ctx.selfPath)),
+            ...next,
         }, ctx.colour));
         return EXIT.failure;
     }

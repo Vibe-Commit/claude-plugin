@@ -21,9 +21,9 @@ That's it. Claude Code now:
   captured history, once this machine is signed in
   (`explain_code`, `find_conversations`, `read_conversation`,
   `commit_coverage`, `diff_conversation`)
-- Adds the session's id to each `explain_code` and `find_conversations` call, so
-  a search leaves out the session that runs it and finds your others. That hook
-  changes nothing else and decides no permission
+- Adds the session's id to each `explain_code`, `find_conversations` and
+  `commit_conversation` call, so a search leaves out the session that runs it
+  and finds your others. That hook changes nothing else and decides no permission
 
 ## Connect this machine (once)
 
@@ -54,7 +54,7 @@ The plugin installs hooks and the MCP server config:
 
 | Component | Purpose |
 |---|---|
-| `hooks/hooks.json` | `Stop`, `PreCompact` and `SessionEnd` hooks that run the bundled capture client, and a `PreToolUse` hook that adds the session's id to `explain_code` and `find_conversations` calls |
+| `hooks/hooks.json` | `Stop`, `PreCompact` and `SessionEnd` hooks that run the bundled capture client, and a `PreToolUse` hook that adds the session's id to `explain_code`, `find_conversations` and `commit_conversation` calls |
 | `bin/` | The vendored capture client those hooks invoke |
 | `.mcp.json` | MCP server config that starts the bundled client's `mcp` command, which uses this machine's sign-in |
 
@@ -127,7 +127,7 @@ VibeCommit's own repos, stays behind the project deploy gate.
 
 ## Version
 
-Plugin version is pinned at `1.1.0` in `.claude-plugin/plugin.json`. You only
+Plugin version is pinned at `1.1.1` in `.claude-plugin/plugin.json`. You only
 receive updates when this field is bumped — no surprise rebuilds on every commit.
 
 ## License

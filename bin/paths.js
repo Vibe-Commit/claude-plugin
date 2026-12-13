@@ -124,9 +124,13 @@ export function signInAttemptPath(home) {
 export function uploadAccountPath(home) {
     return join(stateDir(home), "upload-account.json");
 }
-/** Empty, and there once an agent here recorded its own session with `commit_conversation` (`mcp/caller_session.ts`). */
-export function agentRecordedPath(home) {
-    return join(stateDir(home), "agent-recorded");
+/** One empty file per call a Cursor chat is about to make (`cursor_calls.ts`). */
+export function cursorCallsDir(home) {
+    return join(stateDir(home), "cursor", "calls");
+}
+/** One empty file per main Cursor chat (`cursor_calls.ts`). */
+export function cursorMainDir(home) {
+    return join(stateDir(home), "cursor", "main");
 }
 /** The update nudge's 24-hour cache of what `GET /client/latest` said — `13A`. */
 export function updateCheckPath(home) {

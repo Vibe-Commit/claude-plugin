@@ -40,6 +40,7 @@ import { zstdCompressSync } from "node:zlib";
 import { grantsUnreadable, hasAnyConsent, isCaptureAllowed, isLocalSlug, normalizeSlug } from "../consent.js";
 import { endingSoon, metaFor } from "../credential_meta.js";
 import { envCredentialToken, loadCredential } from "../credential.js";
+import { cliChatOf, signMainChat } from "../cursor_calls.js";
 import { EXIT } from "../exit.js";
 import { headRef, onceRepoSlug } from "../git.js";
 import { redactSpan, rulesForTranscript } from "../redact.js";
@@ -331,6 +332,23 @@ function dialectBudgetMs(agentId) {
     return Math.min(...budgets);
 }
 /**
+ * Keep the sign that this Cursor chat is a main one (`cursor_calls.ts`): its id, and nothing of the chat. Like every other byte of state, only
+ * on a machine that captures something.
+ */
+function signCursorChat(home, raw) {
+    try {
+        const payload = JSON.parse(raw);
+        if (payload.hook_event_name !== "sessionStart" && payload.hook_event_name !== "sessionEnd")
+            return;
+        const chat = cliChatOf(payload);
+        if (chat !== null && hasAnyConsent(home))
+            signMainChat(home, chat, Date.now());
+    }
+    catch {
+        // No sign: a search from this chat goes without an id.
+    }
+}
+/**
  * The hook body. Returns the stdout payload, or null for silence.
  *
  * Ordering is load-bearing in two places:
@@ -347,6 +365,9 @@ function dialectBudgetMs(agentId) {
  */
 async function hookBody(ctx, budgetMs, hookStartedAt) {
     const raw = await ctx.readStdin();
+    // Ahead of the parse, which asks for a transcript: a chat that just started has none.
+    if (ctx.agentId === "cursor")
+        signCursorChat(ctx.home, raw);
     const parsed = parseHookInput(raw);
     if (parsed === null)
         return null;

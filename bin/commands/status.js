@@ -48,7 +48,7 @@ import { commitsWaitingForRepo, heldAtEndForRepo, inferredUnacknowledgedForRepo,
 import { LABEL_GUTTER, WRAP_COLUMNS, glyph, labelled, paint, renderErrorBlock, tildePath, truncatePath, wrap, } from "../term.js";
 import { credentialProblem, credentialProblemBlock, rejectedCredentialBlock } from "./credential_problem.js";
 import { captureBasis, machineCapture } from "../machine_state.js";
-import { accountStatusLines } from "./status_account.js";
+import { accountStatusLines, revokeThisMachine } from "./status_account.js";
 import { accountRowsFor, machineStatus } from "./status_machine.js";
 import { writeFailure, writeLines } from "./context.js";
 import { stoppedSyncReason } from "./sync_reason.js";
@@ -503,11 +503,11 @@ function actionLines(ctx, on) {
     const pairs = on
         ? [
             [STATUS.turnOffLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.off)],
-            [STATUS.revokeLabel, URLS.settings],
+            revokeThisMachine(ctx),
         ]
         : [
             [STATUS.fixCommandLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)],
-            [STATUS.revokeLabel, URLS.settings],
+            revokeThisMachine(ctx),
         ];
     const width = Math.max(...pairs.map(([label]) => label.length));
     return pairs.map(([label, value]) => {

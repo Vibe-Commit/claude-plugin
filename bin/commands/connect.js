@@ -37,7 +37,8 @@ import { EXIT } from "../exit.js";
 import { onceRepoSlug, resolveRepoSlug } from "../git.js";
 import { shownToken } from "../args.js";
 import { confinementRoots, hookBudgetMs, readSpan, recordCutter, DEFAULT_HOOK_BUDGET_MS } from "../hooks/entry.js";
-import { installAgentHooks } from "../agent_install.js";
+import { agentHookVerdicts, installAgentHooks } from "../agent_install.js";
+import { staysPut } from "../history_tools.js";
 import { authCommandFor, channelCommand, classifyInstall, connectCommandFor, installChannel, installPostCommitHook } from "../install.js";
 import { realpathSync } from "node:fs";
 import { deliver, credentialFingerprint, ingestUrl, isHeldDelivery, } from "../post.js";
@@ -165,10 +166,24 @@ async function connectAgents(ctx, options, deps) {
     if (tools !== null)
         await chooseTools(ctx, tools, "no");
     await applyTools(ctx, tools);
+    cursorHooks(ctx, options);
     const got = await obtainCredential(ctx, deps, options, undefined, { renew: await renewalWanted(ctx, options, deps) });
     if (run !== null)
         noteSignIn(run, got);
     return endOn(ctx, got.kind === "exit" ? got.code : EXIT.ok, tools, run, options);
+}
+/**
+ * `--agents cursor` puts Cursor's hooks right too: without ours a search there can't say which chat is asking (`cursor_calls.ts`), so the
+ * entry alone would be half of it. ⛔ Only where something is captured, as everywhere, and only from a copy that stays where it is.
+ */
+function cursorHooks(ctx, options) {
+    if (options.agents?.includes("cursor") !== true || machineCapture(ctx.home).kind !== "on" || !staysPut(ctx))
+        return;
+    const verdict = agentHookVerdicts(ctx.home, ctx.env, ctx.selfPath).find(({ agentId }) => agentId === "cursor");
+    if (verdict === undefined || (verdict.kind === "readable" && verdict.ours === "all" && !verdict.stale))
+        return;
+    setupBeatStart(ctx, true);
+    agentHookBeat(ctx, connectRerunOf(ctx, options), null, true, ["cursor"]);
 }
 /** The last lines of a run that has done its work: what to ask an agent next, after what an agent's own run has to pass on. */
 function endOn(ctx, code, tools, run, options) {
@@ -468,8 +483,13 @@ unasked = null, noticeShown = false, tools = null) {
 /**
  * CR-PRB T9b-2b (4.4a): the `local:` path's ending says setup is unfinished when branch (a) holds after its sign-in failed. Empty
  * otherwise. The grant was just written, so the machine is on; `toplevels` is empty because the hooks were written before the sign-in.
+ *
+ * For a person at the terminal only. An agent passes "press Enter" on to somebody who sees no prompt, and its run has said already what it
+ * waits for or what went wrong.
  */
 function localSetupLines(ctx, rerun) {
+    if (!canAsk(ctx))
+        return [];
     const finding = setupState({ home: ctx.home, env: ctx.env, selfPath: ctx.selfPath, grantsOn: true, toplevels: [], syncUnauthorized: false });
     if (finding.kind !== "checked" || !finding.noCredential)
         return [];
@@ -1033,8 +1053,8 @@ export function holdTail(ctx, unconfirmed) {
  * into a file shared by every project — the one new responsibility `CR-195`
  * names — so "we configured your editor" is the shape this must not take.
  */
-export function agentHookBeat(ctx, rerun, commit = null, work = true) {
-    const outcomes = installAgentHooks(ctx.home, ctx.env, ctx.selfPath);
+export function agentHookBeat(ctx, rerun, commit = null, work = true, only) {
+    const outcomes = installAgentHooks(ctx.home, ctx.env, ctx.selfPath, only);
     const rows = [];
     const blocks = [];
     for (const outcome of outcomes) {

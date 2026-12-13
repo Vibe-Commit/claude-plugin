@@ -121,6 +121,10 @@ export const PACKAGED_TOOLS = [
                         "successor_sha"
                     ],
                     "additionalProperties": false
+                },
+                "caller_session": {
+                    "type": "string",
+                    "description": "set by the VibeCommit hook; leave it out"
                 }
             },
             "required": [],
