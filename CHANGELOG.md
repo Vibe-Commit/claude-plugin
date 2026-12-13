@@ -2,6 +2,20 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.1]
+
+### Added
+
+- **The `PreToolUse` hook covers `commit_conversation`.** A session the agent records with that tool now
+  carries its id, so a search leaves it out for itself and still finds it from your other sessions. One
+  recorded without an id is left out of every search by your own agents. The hook takes a call of up
+  to 1 MiB, as much as the server does. A larger one goes out as it is, and the server refuses it.
+
+### Changed
+
+- **The bundled client is capture 0.19.2.** The new hook entries need it: an earlier one leaves
+  `commit_conversation` as it is.
+
 ## [1.1.0]
 
 The first new version since 1.0.0. Claude Code updates an installed plugin only when this number
