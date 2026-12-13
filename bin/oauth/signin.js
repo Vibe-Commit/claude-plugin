@@ -14,24 +14,19 @@
  * server is down", a denied grant is "you declined", and a malformed token
  * response is ours to fix, not the user's.
  *
- * ## `authorizedAccessToken` is the part to read carefully
- *
- * It is the only caller of `refreshGrant`, and it takes `withRefreshLock` around
- * a **re-read of the session from disk**. That order is the whole control: by
- * the time a waiter gets the lock, the winner has rotated and saved, so the tail
- * the waiter loaded before waiting is already a parent row — and presenting it
- * is the replay that revokes the family and signs the user out everywhere. See
- * `lock.ts`'s module note for why that is a Tuesday and not an edge case.
+ * Keeping a sign-in alive is `authorized.ts`, which `vibecommit mcp` loads without this file's browser and listener.
  */
 import { spawn } from "node:child_process";
 import { discover } from "./discovery.js";
 import { listenForCallback } from "./loopback.js";
-import { REFRESH_REQUEST_TIMEOUT_MS, withRefreshLock } from "./lock.js";
+import { authorizedAccessToken, rotateUnderLock } from "./authorized.js";
 import { generatePkce, generateState } from "./pkce.js";
 import { mintUrl, requestMint } from "./mint.js";
 import { callTool } from "./read.js";
-import { isFresh, loadSession, saveSession } from "./session.js";
-import { buildAuthorizeUrl, exchangeCode, refreshGrant } from "./token.js";
+import { beginSignIn, saveSignIn } from "./session.js";
+import { endSession } from "./end_session.js";
+import { buildAuthorizeUrl, exchangeCode } from "./token.js";
+export { authorizedAccessToken } from "./authorized.js";
 /**
  * How long the browser round trip may take. It contains a full identity-provider
  * login — reading an email, a password manager, possibly a second factor — so
@@ -89,7 +84,11 @@ export async function signIn(deps) {
     const discovery = await discover(deps.mcpEndpoint, { fetch: deps.fetch, timeoutMs });
     if (discovery.kind !== "ok")
         return noServer(discovery);
-    const { issuer, authorization_endpoint, token_endpoint } = discovery.metadata;
+    const { issuer, authorization_endpoint, token_endpoint, vibecommit_cli } = discovery.metadata;
+    // Numbered before the browser opens: the wait below is where a newer sign-in can start and finish.
+    const begun = await beginSignIn(deps.home);
+    if (begun.kind === "busy")
+        return { kind: "busy" };
     const pkce = generatePkce();
     const state = generateState();
     const loopback = await listenForCallback({
@@ -128,80 +127,16 @@ export async function signIn(deps) {
     }, { fetch: deps.fetch, timeoutMs, nowMs: deps.nowMs() });
     if (exchanged.kind !== "ok")
         return fromToken(exchanged);
-    const session = { tokens: exchanged.tokens, issuer, tokenEndpoint: token_endpoint };
-    saveSession(deps.home, session);
-    return { kind: "ok", session };
-}
-/**
- * A usable access token, refreshing under the cross-process lock if needed.
- *
- * The fast path takes no lock at all: a fresh access token is the common case
- * and serialising every read behind a lock file would be a needless cost on
- * every command.
- */
-export async function authorizedAccessToken(deps) {
-    const load = loadSession(deps.home);
-    if (load.kind !== "ok")
-        return { kind: "no-session", load };
-    const { access, expiresAtMs, refresh } = load.session.tokens;
-    if (isFresh(load.session, deps.nowMs()))
-        return { kind: "ok", access, expiresAtMs, refresh };
-    return await rotateUnderLock(deps, refresh);
-}
-/**
- * Take the cross-process lock and rotate — unless somebody else already did.
- *
- * `superseded` is the refresh token the caller found unusable. Under the lock
- * the session is re-read, and if the stored token is no longer that one, another
- * process rotated while we waited: its token is the live one, and rotating again
- * would present a token that is already a parent row. That is the family revoke,
- * so the check is the point of the function rather than an optimisation.
- *
- * ⚠ `/cso` finding, HIGH: this compares the TOKEN, not the expiry it used to
- * compare. `expiresAtMs` is `nowMs + expires_in * 1000`, so two rotations
- * sampling the same millisecond with the same lifetime produce the SAME number —
- * and the guard would then read "nobody rotated" immediately after somebody did,
- * present the dead token, and revoke the family. Over a real network the
- * round trip makes that collision vanishingly unlikely; over loopback it is
- * merely unlikely. The refresh token is 32 random bytes and cannot collide, so
- * the narrow window closes rather than shrinking.
- */
-async function rotateUnderLock(deps, superseded) {
-    const locked = await withRefreshLock(deps.home, async () => {
-        // ⚠ RE-READ INSIDE THE LOCK, ALWAYS. See the module note: the session was
-        // loaded before waiting, and if we waited at all, the winner has already
-        // rotated and saved.
-        const current = loadSession(deps.home);
-        if (current.kind !== "ok")
-            return { kind: "no-session", load: current };
-        if (current.session.tokens.refresh.expose() !== superseded.expose()) {
-            const { access, expiresAtMs, refresh } = current.session.tokens;
-            return { kind: "ok", access, expiresAtMs, refresh };
-        }
-        const rotated = await refreshGrant(current.session.tokenEndpoint, current.session.tokens.refresh, {
-            fetch: deps.fetch,
-            timeoutMs: deps.timeoutMs ?? REFRESH_REQUEST_TIMEOUT_MS,
-            nowMs: deps.nowMs(),
-        });
-        if (rotated.kind === "denied")
-            return { kind: "expired", error: rotated.error };
-        if (rotated.kind === "unreachable")
-            return { kind: "unreachable" };
-        if (rotated.kind === "malformed")
-            return { kind: "malformed" };
-        // Saved BEFORE returning, and before any read uses it: the old token is dead
-        // the instant the server answered, so a crash between here and the save
-        // would lose the only live token in the family.
-        const next = { ...current.session, tokens: rotated.tokens };
-        saveSession(deps.home, next);
-        return {
-            kind: "ok",
-            access: next.tokens.access,
-            expiresAtMs: next.tokens.expiresAtMs,
-            refresh: next.tokens.refresh,
-        };
-    });
-    return locked.kind === "ok" ? locked.value : { kind: "busy" };
+    const session = { tokens: exchanged.tokens, issuer, tokenEndpoint: token_endpoint, attempt: begun.attempt };
+    const saved = await saveSignIn(deps.home, session);
+    if (saved.kind === "saved")
+        return { kind: "ok", session };
+    // Nobody will hold these tokens again, so end them on the server. Best effort: a server without the route has nothing to call.
+    if (vibecommit_cli !== undefined) {
+        await endSession(vibecommit_cli.revocation_endpoint, session.tokens.refresh, { fetch: deps.fetch, timeoutMs });
+    }
+    // Nothing was to be saved alongside it, so nothing could refuse.
+    return saved.kind === "refused" ? { kind: "busy" } : saved;
 }
 /**
  * Call a read tool with the signed-in user's token: refresh ONCE, retry ONCE.
@@ -215,7 +150,8 @@ async function rotateUnderLock(deps, superseded) {
  * clock is simply wrong. Those look identical from here, and one retry after a
  * genuine rotation resolves all three or fails honestly.
  */
-export async function readWithSession(mcpEndpoint, name, args, deps) {
+export async function readWithSession(mcpEndpoint, name, args, given) {
+    const deps = { ...given, endpoint: mcpEndpoint };
     const first = await authorizedAccessToken(deps);
     if (first.kind !== "ok")
         return { kind: "not-authorized", authorized: first };
@@ -243,7 +179,8 @@ export async function readWithSession(mcpEndpoint, name, args, deps) {
  * ⚠ Both retried outcomes are refusals that happen BEFORE the server writes, so
  * retrying cannot mint twice.
  */
-export async function mintWithSession(mcpEndpoint, label, deps) {
+export async function mintWithSession(mcpEndpoint, label, given) {
+    const deps = { ...given, endpoint: mcpEndpoint };
     const endpoint = mintUrl(mcpEndpoint);
     const first = await authorizedAccessToken(deps);
     if (first.kind !== "ok")

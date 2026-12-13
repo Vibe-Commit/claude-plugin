@@ -97,8 +97,10 @@ function invokedAsBinary() {
  * interactive branch is the opposite on purpose: a broken install should be LOUD there, so its rejection is not caught.
  */
 if (invokedAsBinary()) {
-    installPipeGuards();
     const argv = process.argv.slice(2);
+    // `mcp` has its own (`mcp/serve.ts`): it may be renewing the sign-in when the pipe closes, and must save it before it exits.
+    if (argv[0] !== "mcp")
+        installPipeGuards();
     if (argv[0] === "stamp") {
         // The fourth hidden verb: Claude Code's `PreToolUse` caller-session stamp (`hooks/stamp.ts`). Not in `VERBS`, for the same reason
         // as `post-commit`. FIRST, because it runs before every stamped tool call and must stay as cheap as a hook can be: it loads only
@@ -149,6 +151,16 @@ if (invokedAsBinary()) {
             .then(({ runUploadWorkerMain }) => runUploadWorkerMain(process.env, homedir()))
             .then((code) => process.exit(code))
             .catch(() => process.exit(EXIT.ok));
+    }
+    else if (argv[0] === "__finish-sign-in") {
+        // Hidden, like the upload worker: `connect` or `auth` run by an agent starts it to wait for the browser, and may return before it ends.
+        void import("./commands/background_sign_in.js").then(({ runFinishSignIn }) => runFinishSignIn(argv[1], process.env)).finally(() => process.exit(EXIT.ok));
+    }
+    else if (argv[0] === "mcp") {
+        // `vibecommit mcp`: an agent starts it and talks to it on stdin, one process per agent window, so it loads only its own modules. Not in
+        // `VERBS`, because no person types it. Before the env-keyed hook branch, so an inherited `CLAUDE_HOOK_EVENT` cannot route it into the
+        // hook. A failed import is loud, on stderr: an agent shows that in its log, and a server that exits in silence is a riddle.
+        void import("./mcp/serve.js").then(({ serveMcp }) => serveMcp(argv.slice(1), process.env, homedir()));
     }
     else if (invocationMode(process.env, argv) === "hook") {
         // `runHook` installs the contract guards before it does any work and always calls `process.exit(0)`. It never returns, so

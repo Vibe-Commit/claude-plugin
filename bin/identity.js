@@ -11,8 +11,11 @@
  *  - the credential SOURCE: the constant `file` for the saved credential, and for `VIBECOMMIT_TOKEN` a hash of the token itself,
  *  - `CLAUDE_CONFIG_DIR` and `CODEX_HOME` (a different agent profile is a different set of transcripts).
  *
- * ⛔ The saved credential is a CONSTANT on purpose. A fingerprint there would strand every queued firing the moment `vibecommit auth`
- * rotates it: the worker re-reads the file every round, so rotation takes effect at once and the identity must not change with it.
+ *  - the ACCOUNT of the saved credential, once this machine has switched accounts (`upload_account.ts`); absent before that.
+ *
+ * ⛔ The saved credential's SOURCE is a constant on purpose. A fingerprint there would strand every queued firing the moment `vibecommit auth`
+ * rotates it: the worker re-reads the file every round, so rotation takes effect at once and the identity must not change with it. The
+ * account is what does change the identity: a session queued under one account is never uploaded to another.
  *
  * ⛔ A LEAF: it imports `node:crypto` and nothing of this package, so the hook can compute it without loading the worker. It reads a token
  * only to hash it and never returns, stores or logs it; the digest is not reversible and carries no secret.
@@ -29,7 +32,10 @@ export function credentialSourceOf(env) {
  */
 export function identityDigest(input) {
     const hash = createHash("sha256");
-    for (const part of [input.url, credentialSourceOf(input.env), input.env.CLAUDE_CONFIG_DIR ?? "", input.env.CODEX_HOME ?? ""]) {
+    const source = credentialSourceOf(input.env);
+    // Only the saved credential has an account here: an environment token already names itself.
+    const account = source === "file" && input.account != null ? [input.account] : [];
+    for (const part of [input.url, source, input.env.CLAUDE_CONFIG_DIR ?? "", input.env.CODEX_HOME ?? "", ...account]) {
         hash.update(`${Buffer.byteLength(part)}:`);
         hash.update(part);
     }

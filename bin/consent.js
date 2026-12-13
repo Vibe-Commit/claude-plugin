@@ -627,20 +627,6 @@ export function excludeSlug(home, slug) {
     return changed;
 }
 /**
- * A yes at the disclosure re-includes a turned-off repo; nothing else does. `"none"` when the slug was not excluded
- * (no file is written then), `"unreadable"` when `grants.json` cannot be read.
- */
-export function clearExclusion(home, slug) {
-    const name = normalizeSlug(slug);
-    const read = readGrants(home);
-    if (read.kind === "unreadable")
-        return "unreadable";
-    if (read.kind === "missing" || !read.grants.excluded.includes(name))
-        return "none";
-    updateGrants(home, (g) => ({ ...g, excluded: g.excluded.filter((x) => x !== name) }));
-    return "cleared";
-}
-/**
  * Interpret an answer to the consent prompt. **Only an explicit yes is a yes.**
  * Empty (the user pressed return) is NO, which is what makes `[y/N]` honest.
  */

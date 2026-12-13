@@ -10,8 +10,9 @@
  * dispatches before `cli.ts` is loaded.
  */
 import { INGEST_TOKEN_PREFIX } from "./credential.js";
+import { isGithubLogin } from "./github_login.js";
 /** The user verbs this check governs: PR-A's six, and PR-B's `status`, `off` and `backfill` (T22). */
-export const CHECKED_VERBS = ["connect", "auth", "scan", "why", "read", "finalize", "report", "status", "off", "backfill"];
+export const CHECKED_VERBS = ["connect", "auth", "scan", "why", "read", "finalize", "report", "status", "off", "backfill", "erase", "machines"];
 export function isCheckedVerb(value) {
     return value !== undefined && CHECKED_VERBS.includes(value);
 }
@@ -23,14 +24,17 @@ export const GLOBAL_FLAGS = ["--no-color", "--help", "-h"];
  */
 export const FLAG_TABLE = {
     connect: [
+        { name: "--github", value: true },
         { name: "--sign-in", value: false },
         { name: "--device", value: false },
         // T7 (4.9, B3): skips the earlier-sessions offer, its question and the test capture. A `connect` flag, never a "yes" (D65 §DR7).
         { name: "--no-backfill", value: false },
         { name: "--typed", value: false },
+        { name: "--agents", value: true },
         { name: "--agent", value: true, equalsOnly: true },
     ],
     auth: [
+        { name: "--github", value: true },
         { name: "--stdin", value: false },
         { name: "--paste", value: false },
         { name: "--device", value: false },
@@ -54,6 +58,8 @@ export const FLAG_TABLE = {
     status: [{ name: "--json", value: false }],
     off: [],
     backfill: [],
+    erase: [{ name: "--cancel", value: false }],
+    machines: [],
 };
 /**
  * What a bare (non-flag) token means to each verb:
@@ -72,9 +78,37 @@ export const POSITIONALS = {
     status: "refuse",
     off: "target",
     backfill: "refuse",
+    erase: "target",
+    machines: "target",
 };
 /** The longest token the refusal names; longer ones are cut with an ellipsis (`unknownCommandWhat`'s rule). */
 export const SHOWN_LENGTH = 40;
+/** The value of `--flag value` or `--flag=value`, or null. */
+export function flagValue(args, name) {
+    for (const [i, token] of args.entries()) {
+        if (token === name)
+            return args[i + 1] ?? null;
+        if (token.startsWith(`${name}=`))
+            return token.slice(name.length + 1);
+    }
+    return null;
+}
+/** What is typed beside a verb's flags: every token that is neither a flag nor a flag's value (`--github alice` names an account, not a repo). */
+export function bareTokens(verb, args) {
+    const takesNext = (token) => FLAG_TABLE[verb].some((spec) => spec.value && spec.equalsOnly !== true && spec.name === token);
+    return args.filter((token, i) => !token.startsWith("-") && !takesNext(args[i - 1]));
+}
+/** The agents a `--agents` value names (`codex,cursor`): an id, or the start of only one. A name that is neither is returned as it is. */
+export function agentsNamed(value, agentIds) {
+    const ids = new Set();
+    for (const name of value.split(",").map((part) => part.trim().toLowerCase())) {
+        const matches = agentIds.filter((id) => id === name || (name !== "" && id.startsWith(name)));
+        if (matches.length !== 1)
+            return { unknown: name };
+        ids.add(matches[0]);
+    }
+    return { ids: [...ids] };
+}
 /** `a, b or c`: the registry's ids, named in their order, for a sentence. */
 export function orList(items) {
     if (items.length <= 1)
@@ -180,9 +214,20 @@ export function checkArgs(verb, args, agentIds) {
                 return { kind: "unrecognized", shown: shownToken(token), index: i, suggestion: null, accepted: null };
             continue;
         }
+        if (name === "--agents") {
+            const value = eq >= 0 ? token.slice(eq + 1) : (args[i + 1] ?? "");
+            if (value === "" || value.startsWith("-"))
+                return { kind: "needs-value", shown: name };
+            const named = agentsNamed(value, agentIds);
+            const at = eq >= 0 ? i : i + 1;
+            if ("unknown" in named)
+                return { kind: "unrecognized", shown: shownToken(named.unknown), index: at, suggestion: null, accepted: agentIds };
+            i = at;
+            continue;
+        }
         if (eq >= 0) {
             const value = token.slice(eq + 1);
-            if (value === "")
+            if (value === "" || (name === "--github" && !isGithubLogin(value)))
                 return { kind: "needs-value", shown: name };
             if (name === "--agent") {
                 if (agentIds.includes(value))
@@ -197,7 +242,7 @@ export function checkArgs(verb, args, agentIds) {
         if (spec.equalsOnly === true)
             return { kind: "needs-value", shown: name };
         const next = args[i + 1];
-        if (next === undefined || next.startsWith("-"))
+        if (next === undefined || next.startsWith("-") || (name === "--github" && !isGithubLogin(next)))
             return { kind: "needs-value", shown: name };
         i += 1;
     }

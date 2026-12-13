@@ -22,9 +22,10 @@
  * from the `auth` chain (which has no browser, and always leaves a credential).
  */
 import { PICKER, REPLACE } from "../copy/index.js";
+import { GITHUB_SIGNIN } from "../copy/sign_in.js";
 import { isAffirmative, normalizeOwner, normalizeSlug, ownerOfSlug, readAccountState, readPendingOffer, holdsAny, updateGrants, writeAccountState, } from "../consent.js";
 import { existsSync } from "node:fs";
-import { saveCredential } from "../credential.js";
+import { metaFor } from "../credential_meta.js";
 import { stoppedSyncReason } from "./sync_reason.js";
 import { EXIT } from "../exit.js";
 import { fetchAccountGrants, GRANTS_VERB_BODY_BYTES } from "../grants_sync.js";
@@ -34,8 +35,9 @@ import { COMMANDS } from "../copy/index.js";
 import { addPendingRevoke, holdsRow, removePendingRevoke, revokeHeld } from "../pending_revoke.js";
 import { machineCapture, readPerClone } from "../machine_state.js";
 import { credentialsPath } from "../paths.js";
-import { ingestUrl } from "../post.js";
+import { credentialFingerprint, ingestUrl } from "../post.js";
 import { paint, renderErrorBlock, wrap } from "../term.js";
+import { saveForAccount } from "./finish_mint.js";
 import { askOrCancel, connectRerunOf, savedBlock } from "./connect.js";
 import { credentialProblemBlock } from "./credential_problem.js";
 import { writeLines } from "./context.js";
@@ -168,7 +170,18 @@ rerun = connectCommandFor(ctx.env, ctx.selfPath)) {
  * the row's deletion. `committed` flips as soon as the credential is on disk, so a failure of the deletion (or a kill between the two)
  * never revokes what the person kept: the row's token IS the current credential, and the next verb's retry skips and drops it.
  */
-export function commitG(ctx, g, save = saveCredential) {
+export async function commitG(ctx, g) {
+    if (g.signIn === null)
+        return commitHeld(ctx, g);
+    // ⛔ Both halves under the sign-in's lock, or neither: a newer sign-in that finished while the question was open keeps the machine, and a
+    // pair from two sign-ins would upload to one account and read another. What is not saved is ended by the run's `finally` (`settleG`).
+    let outcome = "occupied";
+    const saved = await g.signIn.save(() => (outcome = commitHeld(ctx, g)) === "committed");
+    return saved === "saved" ? "committed" : outcome;
+}
+export function commitHeld(ctx, g, 
+// `finishMint` recorded the held credential's account when it was made.
+save = (home, credential) => saveForAccount(ctx, credential, metaFor(home, credentialFingerprint(credential))?.account ?? null, null)) {
     if (g.credential === null)
         return "lost";
     // ⛔ BEFORE ANYTHING IS WRITTEN: the row is `g`'s lease on the credential. If it is gone, another verb's retry settled it (revoked it)
@@ -276,6 +289,7 @@ export async function mintForG(ctx, options, deps, account) {
         device: options.device === true,
         scope: "repos",
         hold: written.hold,
+        ...(options.github == null ? {} : { github: options.github }),
         // 0.17.5 item 5b: the re-run as typed (`connectRerunOf`), here too: `g` is connect's own sign-in and has the run's options.
         connectPath: {
             rerun: connectRerunOf(ctx, options),
@@ -303,7 +317,7 @@ export async function mintForG(ctx, options, deps, account) {
             maxBodyBytes: GRANTS_VERB_BODY_BYTES,
         });
     const snapshot = read !== null && read.kind === "ok" ? read : null;
-    return { kind: "minted", credential: minted.credential, snapshot, notes: minted.notes ?? [], origin: written.origin() };
+    return { kind: "minted", credential: minted.credential, signIn: minted.signIn ?? null, snapshot, notes: minted.notes ?? [], origin: written.origin() };
 }
 /** The account's own list as a picker change: its owners, and its repos that no listed owner covers and that are not turned off. */
 export function accountChange(snapshot) {
@@ -332,6 +346,8 @@ export async function settleG(ctx, deps, g,
 rerun = connectCommandFor(ctx.env, ctx.selfPath)) {
     if (g.credential === null || g.committed)
         return;
+    // The machine first: it ends the upload credential with it, and then the credential's own revoke below answers "already gone".
+    const signInEnded = (await g.signIn?.end()) ?? true;
     const result = await revokeHeld(ctx.home, g.credential, g.origin, deps.fetch ?? globalThis.fetch);
     // A queue file that is insecure is named, with its fix: until it is fixed no later verb can read the row.
     if (result.insecure !== null) {
@@ -351,8 +367,14 @@ rerun = connectCommandFor(ctx.env, ctx.selfPath)) {
     // ⛔ "Nothing is captured on this machine" is for a run that ended with no credential kept AND nothing granted. An occupied
     // `credentials.json` means the grants are saved and a credential is on disk: capture IS on, so that case says what happened and
     // then what became of the credential this run made, on its own line.
+    // The read sign-in is a thing of its own on the server: whatever became of the credential, it may still be live.
+    const list = channelCommand(ctx.env, ctx.selfPath, COMMANDS.machines);
     if (g.end === "occupied") {
-        writeLines(ctx.stdout, ["", ...wrap(PICKER.gOccupied(connect), 2), ...wrap(fate, 2)]);
+        writeLines(ctx.stdout, ["", ...wrap(PICKER.gOccupied(connect), 2), ...wrap(signInEnded ? fate : GITHUB_SIGNIN.notEnded(list), 2)]);
+        return;
+    }
+    if (!signInEnded) {
+        writeLines(ctx.stdout, ["", ...wrap(GITHUB_SIGNIN.declinedNotEnded(list), 2)]);
         return;
     }
     const line = g.end === "lost" && result.kind === "revoked"

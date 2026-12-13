@@ -122,7 +122,7 @@ export function accountRowsFor(ctx, sync) {
     const view = readAccountView(ctx.home, capture.kind === "on" ? capture.perClone.flatMap((c) => (c.slug === null ? [] : [normalizeSlug(c.slug)])) : [], sync);
     return view === null ? [] : accountRows(ctx, view);
 }
-export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps) {
+export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, account = []) {
     const capture = machineCapture(ctx.home);
     // CR-PRB T9a (plan §4.4a). Machine-level status names no clone, so it passes no toplevels and never evaluates (b) (ENG-29).
     const setup = setupState({ home: ctx.home, env: ctx.env, selfPath: ctx.selfPath, grantsOn: capture.kind === "on", toplevels: [], syncUnauthorized: false }, deps);
@@ -225,6 +225,7 @@ export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps) {
     // Codex runs no user-level hook until the user trusts it. T8 (D-CODEX): said only where Codex hooks exist on this machine.
     if (capture.kind === "on" && codexHooksHere(ctx))
         lines.push("", ...wrap(AGENT_HOOKS.codexTrust, 2));
+    lines.push(...account);
     const pairs = [
         [STATUS.changeLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)],
         ...(capture.kind === "on" ? [[STATUS.turnOffInside, channelCommand(ctx.env, ctx.selfPath, COMMANDS.off)]] : []),

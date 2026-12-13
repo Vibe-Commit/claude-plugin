@@ -3,12 +3,13 @@
  * any folder (D6) and the picker's "No changes" line all say the same thing about the same facts, so they ask here.
  *
  * Reads `grants.json` and `projects.json` and, for each per-clone consent, the clone's remote (one `git remote get-url`
- * apiece). Opens no transcript and writes nothing.
+ * apiece). Opens no transcript, and writes nothing but the end of an offer (`forgetOffer`).
  */
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
-import { EMPTY_GRANTS, normalizeSlug, ownerOfSlug, isLocalSlug, readAccountState, readAllowList, readGrants } from "./consent.js";
-import { folderStandingOf, grantedFolders } from "./folder_grants.js";
+import { EMPTY_GRANTS, GrantsUnreadableError, isLocalSlug, normalizeSlug, ownerOfSlug, readAccountState, readAllowList, readGrants, readPendingOffer, slugGrantedHere, updateGrants, } from "./consent.js";
+import { excludedFolders, folderStandingOf, grantedFolders } from "./folder_grants.js";
+import { projectsPath } from "./paths.js";
 import { resolveProjectKeys } from "./project.js";
 import { readStoppedFolders, readUndecidedNames } from "./session_targets.js";
 import { remoteSlugOfCommonDir } from "./git.js";
@@ -92,6 +93,37 @@ export function undecidedNow(home, sinceMs) {
             out.push({ kind: "repo", name: name.name });
     }
     return out;
+}
+/** What still waits for an answer about its earlier sessions (`pending_offer`), without what has been turned off since. */
+export function offersStillGranted(home) {
+    const read = readGrants(home);
+    if (read.kind !== "ok")
+        return [];
+    const folders = new Set(grantedFolders(home));
+    return readPendingOffer(home).filter(({ kind, value }) => kind === "owner" ? read.grants.owners.includes(value) : kind === "folder" ? folders.has(value) : slugGrantedHere(home, value));
+}
+/** The offer was made, or there is nothing in it: the next run starts without one. */
+export function forgetOffer(home) {
+    if (readPendingOffer(home).length === 0)
+        return;
+    try {
+        updateGrants(home, (g) => g, { pending_offer: null });
+    }
+    catch (error) {
+        if (!(error instanceof GrantsUnreadableError))
+            throw error;
+    }
+}
+/**
+ * Did somebody choose on this machine what is captured? Then a run that names nothing adds nothing, also when everything was turned off since.
+ * A `grants.json` that only a sync wrote, after a sign-in, holds no choice. `projects.json` is only written by one: turning off the last
+ * repository with no remote leaves it there, empty.
+ */
+export function choiceSaved(home) {
+    if (machineCapture(home).kind !== "none" || excludedFolders(home).length > 0 || existsSync(projectsPath(home)))
+        return true;
+    const read = readGrants(home);
+    return read.kind === "ok" && (read.grants.disclosed_at !== null || read.grants.excluded.length > 0);
 }
 /** `1 owner and 2 repos` — or the empty string when nothing is on. A granted folder adds `and 1 folder`. */
 export function machineSummary(capture) {

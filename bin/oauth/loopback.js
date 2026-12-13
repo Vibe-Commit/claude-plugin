@@ -29,6 +29,7 @@
  * @provenance vibecommit-mcp src/transport/server.ts — the code+state+iss handoff, retyped
  */
 import { createServer } from "node:http";
+import { PAGE_HEADERS } from "./local_page.js";
 import { statesMatch } from "./pkce.js";
 /**
  * The literal the server's policy admits. **Not a default — a requirement.**
@@ -49,16 +50,26 @@ export async function listenForCallback(opts) {
     const result = new Promise((resolve) => {
         settle = resolve;
     });
+    /** The one browser waiting for `answer`. */
+    const held = { res: null };
     const server = createServer((req, res) => {
         // `req.url` is a path with a query, so it needs a base to parse. The base is
         // this listener's own address and is never used for anything else.
         const url = new URL(req.url ?? "/", `http://${LOOPBACK_HOST}`);
-        const verdict = classify(url.searchParams, opts);
+        // The same address again while the first browser waits (a reload) is not another callback.
+        const verdict = held.res === null ? classify(url.searchParams, opts) : null;
         if (verdict === null) {
             // Neither acceptable nor a recognised denial: answer, and keep waiting.
             // A stray request must not be able to cancel somebody's sign-in.
             res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
             res.end(opts.page.refused);
+            return;
+        }
+        if (opts.hold === true) {
+            // `answer` ends this request and closes the listener. The wait for a callback is over, so its deadline must not cut the page off.
+            held.res = res;
+            clearTimeout(timer);
+            settle(verdict);
             return;
         }
         res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
@@ -93,7 +104,18 @@ export async function listenForCallback(opts) {
         server.listen(0, LOOPBACK_HOST, resolve);
     });
     const { port } = server.address();
-    return { redirectUri: `http://${LOOPBACK_HOST}:${port}${CALLBACK_PATH}`, result, close };
+    const answer = async (html) => {
+        const { res } = held;
+        if (res !== null && !res.destroyed) {
+            res.writeHead(200, PAGE_HEADERS);
+            await new Promise((resolve) => {
+                res.once("close", resolve);
+                res.end(html, resolve);
+            });
+        }
+        close();
+    };
+    return { redirectUri: `http://${LOOPBACK_HOST}:${port}${CALLBACK_PATH}`, result, answer, close };
 }
 /**
  * Decide what one inbound request is: the callback, a denial, or noise.

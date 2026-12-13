@@ -31,32 +31,10 @@ import { MAX_DELTA_FRAME_BYTES, MAX_DELTA_RAW_BYTES, REPOSITORY_EXCLUDED, classi
 import { fileState, isStopped, loadSessionState, saveSessionState, withFileState, } from "./state.js";
 import { INFERRED_SET_ASIDE_AFTER, dropInferredGroups, dropRewrites, settleSpooledLines, dropSpooled, isFullSha, recordInferredAttempt, setAsideInferredGroup, settleSpooled, } from "./spool.js";
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from "./version.js";
+import { isAllowedIngestUrl } from "./allowed_url.js";
+export { isAllowedIngestUrl };
 /** Production data plane. Overridable for tests and for a self-hosted server. */
 export const DEFAULT_INGEST_URL = "https://api.vibecommit.ai/ingest/v1/session";
-/**
- * Loopback hosts, the only place a plaintext ingest URL is tolerated.
- * The contract test needs `http://127.0.0.1:<port>`; nothing else does.
- */
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
-/**
- * `/cso` finding 2 (2026-08-09), MEDIUM. The override used to be passed to
- * `fetch` unexamined, so `http://` put `Authorization: Bearer vcik_…` on the
- * wire in cleartext — and the ingest credential is long-lived with no rotation
- * by design, so one interception is a durable compromise rather than a
- * 15-minute one.
- */
-export function isAllowedIngestUrl(raw) {
-    let url;
-    try {
-        url = new URL(raw);
-    }
-    catch {
-        return false;
-    }
-    if (url.protocol === "https:")
-        return true;
-    return url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname);
-}
 /** The ingest URL, or null when the override is one we refuse to send to. */
 export function ingestUrl(env) {
     const override = env.VIBECOMMIT_INGEST_URL;
@@ -417,8 +395,8 @@ export async function readCappedJson(res, signal, maxBytes = MAX_ERROR_BODY_BYTE
             signal.removeEventListener("abort", onAbort);
     }
 }
-/** A UUID, any version. The only shape `conversation_id` is believed in, so nothing else reaches a terminal. */
-const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A UUID, any version. The only shape an ID from the server is believed in, so nothing else reaches a terminal or a printed command. */
+export const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /**
  * ⭐ `conversation_id` from a 2xx body, for `connect`'s session link — or `undefined`.
  * **NEVER THROWS, on any input, and never changes the outcome.**

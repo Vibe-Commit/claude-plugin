@@ -43,7 +43,7 @@ import { envCredentialToken, loadCredential } from "../credential.js";
 import { EXIT } from "../exit.js";
 import { headRef, onceRepoSlug } from "../git.js";
 import { redactSpan, rulesForTranscript } from "../redact.js";
-import { authCommandFor, connectCommandFor } from "../install.js";
+import { authCommandFor, connectCommandFor, signInCommandFor } from "../install.js";
 import { installForWorkerTarget, installOnce, sessionStartPayload } from "./session_start.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, stickyBudget } from "../post.js";
 import { FOLDER_REPOSITORY_FORBIDDEN, markSkipped, replayDecision } from "../policy.js";
@@ -53,7 +53,7 @@ import { fileState, loadSessionState, saveSessionState, withFileState } from "..
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor, } from "../agents/registry.js";
 import { UNKNOWN_AGENT_ID } from "../agents/types.js";
 import { FIRING_VERSION, MAX_FIRING_SUB_FILES, capRoots, recordFiring, liveAtOf, liveStampKeys, stampLive } from "../firing.js";
-import { identityDigest } from "../identity.js";
+import { uploadIdentity } from "../upload_account.js";
 import { readUploaderStatus } from "../uploader_status.js";
 import { uploaderAlive } from "./fire_lock.js";
 import { announcedSubagentFileKey, sessionFileStem, sessionLivePath, sessionStatePath, subagentFileKey, } from "../paths.js";
@@ -370,6 +370,7 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
                 ...(envTokenNotIngest(ctx) ? { envWrongClass: true } : {}),
             }
             : {}),
+        ...(state === "reading_ending" ? { signInCommand: signInCommandFor(ctx.env, ctx.selfPath ?? "") } : {}),
         // State 10: the epoch keys its once-per-epoch claim; the count is the sentence.
         ...(account === undefined ? {} : { accountEpoch: account.epoch, unnamedOwners: account.owners, unnamedRepos: account.repos }),
         now: () => new Date(),
@@ -468,7 +469,7 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     const eof = fileSize(input.transcriptPath);
     if (eof === null)
         return null;
-    const identity = identityDigest({ url, env: ctx.env });
+    const identity = uploadIdentity(ctx.home, { url, env: ctx.env });
     // Liveness (plan §3.5): READ BEFORE STAMPING, so the worker can judge `pendingModeFor` as the hook saw it; then stamp `.live`, hook-only.
     const record = loadTargetRecord(ctx.home, input.sessionId);
     const stampKeys = liveStampKeys({

@@ -15,7 +15,7 @@
 import { STATUS, relativeAge } from "./copy/index.js";
 import { firingSessions, readCursor, readFirings } from "./firing.js";
 import { uploaderAlive } from "./hooks/fire_lock.js";
-import { identityDigest } from "./identity.js";
+import { otherAccountOf, uploadIdentity } from "./upload_account.js";
 import { ingestUrl } from "./post.js";
 import { loadTargetRecord } from "./session_targets.js";
 import { fileState, loadSessionState } from "./state.js";
@@ -32,6 +32,7 @@ function problemOf(klass) {
     return null;
 }
 export function uploaderView(home, env, nowMs) {
+    const url = ingestUrl(env);
     const stems = firingSessions(home);
     let sessions = 0;
     let bytes = 0;
@@ -40,18 +41,20 @@ export function uploaderView(home, env, nowMs) {
         const owed = readFirings(home, stem, cursor.offset).firings;
         if (owed.length === 0)
             continue;
+        const last = owed[owed.length - 1].firing;
+        // It waits for another account of this machine, so this uploader will never send it and is not behind on it (`upload_account.ts`).
+        if (url !== null && otherAccountOf(home, { url, env }, last.id) !== null)
+            continue;
         sessions += 1;
         // What the NEWEST owed firing wants delivered, less what the slowest of the session's ledgers has acknowledged. A session the worker has not
         // reached has no record yet: all of it is owed.
-        const last = owed[owed.length - 1].firing;
         const record = loadTargetRecord(home, last.sid);
         const acked = record === null || record.targets.length === 0
             ? 0
             : Math.min(...record.targets.map((target) => fileState(loadSessionState(home, { repoKey: target.ledgerKey, sessionId: last.sid }), "main").sentOffset));
         bytes += Math.max(0, last.eof - acked);
     }
-    const url = ingestUrl(env);
-    const identity = url === null ? null : identityDigest({ url, env });
+    const identity = url === null ? null : uploadIdentity(home, { url, env });
     const status = identity === null ? null : readUploaderStatus(home, identity);
     const alive = identity !== null && uploaderAlive(home, identity, nowMs);
     const outcomes = status?.outcomes ?? [];

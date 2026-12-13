@@ -1,0 +1,240 @@
+/**
+ * VibeCommit's history tools in the agents on this machine: an entry named `vibecommit` in each agent's own MCP setup, which starts
+ * `vibecommit mcp`. Claude Code and Codex are changed through their own commands, and Cursor, which has none for this, through its file.
+ *
+ * The entry names Node and this package by their full paths: an agent opened from the desktop does not have the PATH of the person's shell.
+ * So it is only written from a copy that stays where it is. npx's copy is deleted when npm likes, and the plugin's folder changes with
+ * each update; from either, the npm package comes first.
+ */
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
+import { agentPresent } from "./agent_install.js";
+import { readAgentConfig } from "./agent_hooks.js";
+import { dialectFor } from "./agents/registry.js";
+import { writeFileAtomic } from "./atomic_write.js";
+import { installChannel, resolveOnPath } from "./install.js";
+import { claudeConfigPath } from "./paths.js";
+import { runProgram } from "./run_program.js";
+/** The entry's name in every agent's setup, and the plugin's own name. */
+const NAME = "vibecommit";
+/** `claude` and `codex` start in well under a second. One that hangs must not hang `connect`. */
+const PROGRAM_TIMEOUT_MS = 20_000;
+// ---------------------------------------------------------------------------
+// What is there
+// ---------------------------------------------------------------------------
+export function readTools(m, agentId) {
+    const present = agentPresent(dialectFor(agentId), m.home, m.env);
+    if (agentId === "claude-code" && pluginBringsTools(m))
+        return { agentId, present, state: "plugin", entry: claudeEntry(m) };
+    const found = agentId === "claude-code" ? claudeEntry(m) : agentId === "codex-cli" ? codexEntry(m) : jsonEntry(readJson(cursorFile(m.home)));
+    return { agentId, present, state: found === null ? "none" : startsMcp(found) ? "added" : "old", entry: found };
+}
+const startsMcp = (entry) => entry.args.includes("mcp");
+/** `connect` wrote it: the flag is the last argument, and no setup page prints it. */
+export const writtenByConnect = (entry) => entry !== null && entry.args.at(-2) === "mcp" && entry.args.at(-1)?.startsWith("--agent=") === true;
+/** It names a Node or a package that is gone, so the agent can't start it. */
+export const entryIsDead = (entry) => [entry.command, entry.args[0] ?? ""].some((path) => path.startsWith("/") && !existsSync(path));
+/** An entry under our name. Any shape that does not start a program is an empty command: it is there, and it is not `vibecommit mcp`. */
+function jsonEntry(document) {
+    const servers = isRecord(document) ? document.mcpServers : undefined;
+    const entry = isRecord(servers) ? servers[NAME] : undefined;
+    if (entry === undefined)
+        return null;
+    const { command, args } = isRecord(entry) ? entry : {};
+    return { command: typeof command === "string" ? command : "", args: Array.isArray(args) ? args.filter((arg) => typeof arg === "string") : [] };
+}
+const claudeEntry = (m) => jsonEntry(readJson(claudeConfigPath(m.home, m.env)));
+/** The folders where Claude Code has an entry of our name for that folder alone. There it wins over the one for every folder. */
+function claudeFolders(m) {
+    const document = readJson(claudeConfigPath(m.home, m.env));
+    const projects = isRecord(document) && isRecord(document.projects) ? document.projects : {};
+    return Object.keys(projects).filter((folder) => jsonEntry(projects[folder]) !== null && existsSync(folder));
+}
+/** Is our plugin installed for every folder, and on? One installed for a single folder brings the tools to that folder only. */
+function pluginBringsTools(m) {
+    const folder = claudeFolder(m);
+    const installed = readJson(join(folder, "plugins", "installed_plugins.json"));
+    const plugins = isRecord(installed) && isRecord(installed.plugins) ? installed.plugins : {};
+    const settings = readJson(join(folder, "settings.json"));
+    const enabled = isRecord(settings) && isRecord(settings.enabledPlugins) ? settings.enabledPlugins : {};
+    return Object.entries(plugins).some(([id, installs]) => id.startsWith(`${NAME}@`) && enabled[id] !== false && Array.isArray(installs) && installs.some((one) => isRecord(one) && one.scope === "user"));
+}
+const claudeFolder = (m) => dirname(dialectFor("claude-code").hookConfig.path(m.home, m.env));
+const cursorFile = (home) => join(home, ".cursor", "mcp.json");
+const codexFile = (m) => join(dirname(dialectFor("codex-cli").hookConfig.path(m.home, m.env)), "config.toml");
+/**
+ * Codex's entry, as `codex mcp add` writes it: a `[mcp_servers.vibecommit]` table. Read by hand, because this package has no TOML reader.
+ * An entry written in another form reads as none, and `codex mcp add` then replaces it all the same.
+ */
+function codexEntry(m) {
+    const lines = readText(codexFile(m))?.split(/\r?\n/) ?? [];
+    const start = lines.findIndex((line) => [`[mcp_servers.${NAME}]`, `[mcp_servers."${NAME}"]`].includes(line.trim()));
+    if (start < 0)
+        return null;
+    const rest = lines.slice(start + 1);
+    const end = rest.findIndex((line) => line.startsWith("["));
+    const table = (end < 0 ? rest : rest.slice(0, end)).join("\n");
+    const STRING = /"(?:[^"\\\n]|\\.)*"|'[^'\n]*'/g;
+    const strings = (text) => (text?.match(STRING) ?? []).map(tomlString);
+    const command = strings(/^command\s*=(.*)$/m.exec(table)?.[1])[0] ?? "";
+    // The array may run over lines, and a path in it may hold a `]`, so it ends at the first `]` outside a string.
+    const args = /^args\s*=\s*\[((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^"'\]])*)\]/m.exec(table)?.[1];
+    return { command, args: strings(args) };
+}
+function tomlString(quoted) {
+    if (quoted.startsWith("'"))
+        return quoted.slice(1, -1);
+    try {
+        return JSON.parse(quoted);
+    }
+    catch {
+        return quoted.slice(1, -1);
+    }
+}
+function readText(path) {
+    try {
+        return readFileSync(path, "utf8");
+    }
+    catch {
+        return null;
+    }
+}
+function readJson(path) {
+    try {
+        return JSON.parse(readFileSync(path, "utf8"));
+    }
+    catch {
+        // ⛔ Never the parser's message: it can quote the file, and an agent's setup can hold secrets.
+        return null;
+    }
+}
+function isRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+// ---------------------------------------------------------------------------
+// What to write
+// ---------------------------------------------------------------------------
+/** Does this copy of the program stay where it is? */
+export function staysPut(m) {
+    return installChannel(m.env, m.selfPath).kind !== "plugin" && !real(m.selfPath).split(sep).includes("_npx");
+}
+export function wantedEntry(m, agentId) {
+    return { command: nodePath(m.env), args: [real(m.selfPath), "mcp", `--agent=${agentId}`] };
+}
+/**
+ * This Node, by a path that stays. Homebrew's real path has the version in it and is gone after an upgrade, while the link on the PATH
+ * stays. Other installers keep old versions, and some put a link on the PATH that lasts only as long as the shell.
+ */
+function nodePath(env) {
+    const self = process.execPath;
+    const linked = self.includes(`${sep}Cellar${sep}`) ? resolveOnPath({ PATH: fullPaths(env) }, "node") : null;
+    return linked !== null && real(linked) === real(self) ? linked : self;
+}
+/** The PATH without its relative entries, which mean another folder in every folder. */
+const fullPaths = (env) => (env.PATH ?? "").split(delimiter).filter(isAbsolute).join(delimiter);
+function real(path) {
+    try {
+        return realpathSync(path);
+    }
+    catch {
+        return path;
+    }
+}
+export const sameEntry = (a, b) => a !== null && a.command === b.command && a.args.length === b.args.length && a.args.every((arg, i) => arg === b.args[i]);
+// ---------------------------------------------------------------------------
+// Changing it
+// ---------------------------------------------------------------------------
+export async function addTools(m, agentId) {
+    const now = readTools(m, agentId);
+    if (now.state === "plugin")
+        return { kind: "plugin" };
+    if (!staysPut(m))
+        return { kind: "needs-package" };
+    const entry = wantedEntry(m, agentId);
+    if (agentId === "cursor") {
+        if (!now.present)
+            return { kind: "absent" };
+        if (sameEntry(now.entry, entry))
+            return { kind: "already" };
+        return changeCursor(m.home, entry) ? { kind: "added" } : { kind: "failed", byHand: JSON.stringify({ mcpServers: { [NAME]: entry } }), file: cursorFile(m.home) };
+    }
+    const add = addCommand(agentId, entry);
+    const failed = { kind: "failed", byHand: add.map(quoted).join(" "), file: null };
+    if (agentId === "codex-cli") {
+        if (sameEntry(now.entry, entry))
+            return { kind: "already" };
+        // It replaces an entry of the same name.
+        return (await run(m, add)) ? { kind: "added" } : failed;
+    }
+    const inFolder = removeCommand("claude-code", "local");
+    for (const folder of claudeFolders(m))
+        await run(m, inFolder, folder);
+    const same = sameEntry(now.entry, entry);
+    // `claude mcp add` refuses a name that is taken.
+    if (!same && now.entry !== null)
+        await run(m, removeCommand("claude-code"));
+    if (!same && !(await run(m, add)))
+        return failed;
+    const left = claudeFolders(m).map((folder) => ({ folder, byHand: `cd ${quoted(folder)} && ${inFolder.join(" ")}` }));
+    return left.length > 0 ? { kind: "folders-left", left } : { kind: same ? "already" : "added" };
+}
+export async function removeTools(m, agentId) {
+    if (agentId === "cursor")
+        return changeCursor(m.home, null) ? { kind: "removed" } : { kind: "failed", byHand: JSON.stringify(NAME), file: cursorFile(m.home) };
+    const remove = removeCommand(agentId);
+    return (await run(m, remove)) ? { kind: "removed" } : { kind: "failed", byHand: remove.map(quoted).join(" "), file: null };
+}
+/** What takes the tools out again: a command, or for Cursor the file to take the entry out of. */
+export function undoTools(m, agentId) {
+    return agentId === "cursor" ? { file: cursorFile(m.home) } : { command: removeCommand(agentId).join(" ") };
+}
+const addCommand = (agentId, entry) => agentId === "claude-code"
+    ? ["claude", "mcp", "add", "--scope", "user", NAME, "--", entry.command, ...entry.args]
+    : ["codex", "mcp", "add", NAME, "--", entry.command, ...entry.args];
+const removeCommand = (agentId, scope = "user") => agentId === "claude-code" ? ["claude", "mcp", "remove", "--scope", scope, NAME] : ["codex", "mcp", "remove", NAME];
+const quoted = (arg) => (/^[A-Za-z0-9._/:=@+,-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`);
+/**
+ * ⛔ By its full path, and with only full paths in its PATH: this starts it in the person's project folders, where a relative entry (`.`,
+ * `node_modules/.bin`) would find a program of that repository, this one or the `node` that runs it.
+ * ⛔ HOME is the home this command was given, whatever the environment says: the agent's program changes the setup it finds there.
+ */
+async function run(m, [name, ...args], cwd) {
+    const PATH = fullPaths(m.env);
+    const program = resolveOnPath({ PATH }, name ?? "");
+    if (program === null)
+        return false;
+    const result = await runProgram(program, args, { env: { ...m.env, PATH, HOME: m.home }, timeoutMs: PROGRAM_TIMEOUT_MS, noTerminal: true, ...(cwd === undefined ? {} : { cwd }) });
+    return result?.code === 0;
+}
+/** Put our entry in Cursor's file, or take it out (`null`), and leave everything else in it as it is. False when that can't be done. */
+function changeCursor(home, entry) {
+    const read = readAgentConfig(cursorFile(home));
+    if (read.kind === "refused")
+        return false;
+    if (read.kind === "absent" && entry === null)
+        return true;
+    let document = {};
+    try {
+        if (read.kind === "ok" && read.raw.trim() !== "")
+            document = JSON.parse(read.raw);
+    }
+    catch {
+        return false;
+    }
+    if (!isRecord(document) || (document.mcpServers !== undefined && !isRecord(document.mcpServers)))
+        return false;
+    const { [NAME]: _ours, ...servers } = document.mcpServers ?? {};
+    const text = JSON.stringify({ ...document, mcpServers: entry === null ? servers : { ...servers, [NAME]: entry } }, null, 2);
+    try {
+        // It is replaced, not written into, which would get past a file the person has made read-only.
+        if (read.kind === "ok")
+            accessSync(read.target, constants.W_OK);
+        // Through a link, to the file it points at, with the mode it has: other entries in it can hold secrets.
+        writeFileAtomic(read.target, `${text}\n`, read.kind === "ok" ? statSync(read.target).mode & 0o777 : 0o600);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+//# sourceMappingURL=history_tools.js.map

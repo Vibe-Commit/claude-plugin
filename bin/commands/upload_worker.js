@@ -30,7 +30,7 @@ import { drainIdleStep } from "../drain.js";
 import { firingSessions, firingStamp, readCursor, readFirings } from "../firing.js";
 import { unboundedPaceMs } from "../hooks/entry.js";
 import { claimUploader, UPLOADER_BEAT_MS } from "../hooks/fire_lock.js";
-import { identityDigest } from "../identity.js";
+import { uploadIdentity } from "../upload_account.js";
 import { uploaderStatusPath } from "../paths.js";
 import { ingestUrl } from "../post.js";
 import { scaledMs, setTimerScaleFromEnv } from "../timer_scale.js";
@@ -100,7 +100,7 @@ export async function runUploadWorker(opts) {
     const url = ingestUrl(opts.env);
     if (url === null)
         return "no-url";
-    const identity = identityDigest({ url, env: opts.env });
+    const identity = uploadIdentity(opts.home, { url, env: opts.env });
     const cfg = {
         home: opts.home,
         env: opts.env,

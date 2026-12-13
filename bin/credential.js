@@ -246,6 +246,8 @@ export function fileCredentialToken(raw) {
     }
     return typeof token !== "string" ? null : normalizedCredentialToken(token);
 }
+/** Is `VIBECOMMIT_TOKEN` set? Then it is what uploads use, whatever is saved. A blank value is not set. */
+export const envTokenSet = (env) => (env.VIBECOMMIT_TOKEN ?? "").trim() !== "";
 /**
  * Load the ingest credential. `VIBECOMMIT_TOKEN` first, then the credentials
  * file.

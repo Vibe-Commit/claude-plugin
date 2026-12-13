@@ -24,12 +24,14 @@
  * invented here: `CR-112` (W8) owns the five-absence grammar as one set, and
  * adding a variant now is what that task exists to prevent.
  */
+import { realpathSync } from "node:fs";
 import { AGENT_HOOKS, ARGS, COMMANDS, FINALIZE, OFF, STATUS, URLS, relativeAge } from "../copy/index.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { shownToken } from "../args.js";
 import { authCommandFor, channelCommand } from "../install.js";
 import { credentialFingerprint, ingestUrl } from "../post.js";
 import { GrantsUnreadableError, excludeSlug, grantsUnreadable, isCaptureAllowed, isLocalSlug, normalizeSlug, ownerOfSlug, readAccountState, slugGrantedHere, readAllowList, readGrants, revokeProject, } from "../consent.js";
+import { excludeFolder, isFolderGranted } from "../folder_grants.js";
 import { queueGrantOps } from "../grants_sync.js";
 import { fetchCaptureRoute } from "../capture_route.js";
 import { endDateText, endingSoon, metaFor } from "../credential_meta.js";
@@ -46,6 +48,7 @@ import { commitsWaitingForRepo, heldAtEndForRepo, inferredUnacknowledgedForRepo,
 import { LABEL_GUTTER, WRAP_COLUMNS, glyph, labelled, paint, renderErrorBlock, tildePath, truncatePath, wrap, } from "../term.js";
 import { credentialProblem, credentialProblemBlock, rejectedCredentialBlock } from "./credential_problem.js";
 import { captureBasis, machineCapture } from "../machine_state.js";
+import { accountStatusLines } from "./status_account.js";
 import { accountRowsFor, machineStatus } from "./status_machine.js";
 import { writeFailure, writeLines } from "./context.js";
 import { stoppedSyncReason } from "./sync_reason.js";
@@ -64,8 +67,9 @@ export async function statusVerb(ctx, argv, deps) {
         return status(ctx, argv);
     const sync = await syncForVerb(ctx, argv.includes("--json"), deps);
     // T51b (A74): where this repository's captures go, from the server's shared predicate. Prose only: `--json` stays as it was.
-    const route = argv.includes("--json") ? null : await routeForStatus(ctx, deps);
-    return status(ctx, argv, sync, route);
+    const json = argv.includes("--json");
+    const [route, account] = json ? [null, []] : await Promise.all([routeForStatus(ctx, deps), accountStatusLines(ctx, deps)]);
+    return status(ctx, argv, sync, route, account);
 }
 /**
  * One bounded read of `GET /ingest/v1/capture/route` for the repo `status` is run in. `null` (no line at all) when there is nothing
@@ -99,7 +103,9 @@ async function routeForStatus(ctx, deps) {
         return { kind: "unavailable" };
     }
 }
-export function status(ctx, argv = [], sync = { kind: "skipped" }, route = null) {
+export function status(ctx, argv = [], sync = { kind: "skipped" }, route = null, 
+/** `accountStatusLines`: printed as they are, on either screen. */
+account = []) {
     // `TODOS[184]`. Check-first, before any git/credential/consent resolution — same ordering principle
     // every other verb's `--help` check uses. Reads and writes nothing.
     if (argv.includes("--help") || argv.includes("-h")) {
@@ -115,7 +121,7 @@ export function status(ctx, argv = [], sync = { kind: "skipped" }, route = null)
     const keys = resolveProjectKeys(ctx.cwd);
     // 0.7.0, D6 · 2A: from a folder that is not a work tree `status` answers for the MACHINE, instead of "Not a git repository".
     if (keys === null)
-        return machineStatus(ctx, argv, sync);
+        return machineStatus(ctx, argv, sync, undefined, account);
     const projectKey = keys.worktree;
     // ⛔ CONSENT STATE, on the common dir. A worktree of a consented clone must
     // report ON here, because the hook that runs there is now admitted — a
@@ -421,6 +427,7 @@ export function status(ctx, argv = [], sync = { kind: "skipped" }, route = null)
     // Codex runs no user-level hook until the user trusts it. T8 (D-CODEX): said only where Codex hooks exist on this machine.
     if (on && codexHooksHere(ctx))
         lines.push("", ...wrap(AGENT_HOOKS.codexTrust, 2));
+    lines.push(...account);
     lines.push("", ...actionLines(ctx, on));
     writeLines(ctx.stdout, lines);
     return on ? EXIT.ok : EXIT.notConnected;
@@ -536,6 +543,13 @@ function offLocal(ctx, argv, checkName) {
     if (rest.length === 1)
         return offNamed(ctx, rest[0], checkName);
     const keys = resolveProjectKeys(ctx.cwd);
+    const folder = keys === null ? realpathSync(ctx.cwd) : null;
+    if (folder !== null && isFolderGranted(ctx.home, folder)) {
+        // A folder in no repository, as `connect .` and the picker turn one on.
+        excludeFolder(ctx.home, folder, ctx.now());
+        writeLines(ctx.stdout, [...wrap(OFF.doneFolder, 2), ...wrap(OFF.note, 2), ...wrap(OFF.wayBackLocal(channelCommand(ctx.env, ctx.selfPath, COMMANDS.connectHere)), 2)]);
+        return { kind: "exit", code: EXIT.ok };
+    }
     if (keys === null) {
         // D31 · 25B. Outside a work tree there is no repository to turn off, and the picker is where an owner or
         // another repo is unticked. Exit 2: this is the verb used wrongly, not a failure of the machine.
@@ -565,7 +579,7 @@ function offLocal(ctx, argv, checkName) {
         writeLines(ctx.stdout, [
             ...wrap(changed ? OFF.done : OFF.alreadyOff, 2),
             ...wrap(OFF.note, 2),
-            ...wrap(OFF.wayBackLocal(channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)), 2),
+            ...wrap(OFF.wayBackLocal(channelCommand(ctx.env, ctx.selfPath, COMMANDS.connectHere)), 2),
         ]);
         return { kind: "exit", code: EXIT.ok };
     }
@@ -633,19 +647,9 @@ function refuseSeveralNames(ctx, names, checkName) {
         fixes: [channelCommand(ctx.env, ctx.selfPath, fix)],
     });
 }
-/** One name: an owner is refused with its own code (DX-5); a refused name names the token and offers its fix target; an accepted repository is turned off by slug. */
+/** One name: a refused one names the token and offers its fix target; an accepted repository is turned off by slug. `offVerb` takes an owner. */
 function offNamed(ctx, token, checkName) {
     const check = checkName(token);
-    if (check.ok && check.kind === "owner") {
-        return refuseOff(ctx, {
-            kind: "bad",
-            code: "OFF_OWNER_NEEDS_PICKER",
-            what: OFF.ownerWhat(shownToken(token)),
-            why: [OFF.nothingChanged],
-            fixLabel: OFF.ownerFixLabel,
-            fixes: [channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)],
-        });
-    }
     if (!check.ok) {
         return refuseOff(ctx, {
             kind: "bad",
@@ -710,12 +714,58 @@ export function off(ctx, argv = []) {
     return EXIT.ok;
 }
 /**
+ * `off acme/`: the owner's grant goes, on this machine and, with a credential, on the account. Repositories of it that were chosen one by
+ * one, or by a clone of their own, are grants of their own and stay on, so the output names them.
+ */
+async function offOwner(ctx, owner, deps) {
+    const name = `${owner}/`;
+    if (grantsUnreadable(ctx.home)) {
+        const fixes = [channelCommand(ctx.env, ctx.selfPath, OFF.offCommand(name))];
+        writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "GRANTS_UNREADABLE", what: OFF.grantsUnreadableWhat, why: [OFF.ownerGrantsUnreadableWhy], fixLabel: OFF.grantsUnreadableFixLabel, fixes }, ctx.colour));
+        return EXIT.failure;
+    }
+    const before = readGrants(ctx.home);
+    const wasOn = before.kind === "ok" && before.grants.owners.includes(owner);
+    const tells = loadCredential({ env: ctx.env, home: ctx.home }).kind !== "absent";
+    if (wasOn)
+        (await import("./connect_picker.js")).stopOwner(ctx, owner, tells);
+    // What an earlier `off` could not send goes out now, so it is asked again here and the output says how that went.
+    const now = readGrants(ctx.home);
+    const owed = now.kind === "ok" && now.grants.pending.some(({ kind, value }) => kind === "owner" && value === owner);
+    const sync = tells ? await syncForVerb(ctx, false, deps) : null;
+    const synced = sync?.kind === "ran" && sync.result.kind === "synced";
+    const lines = wrap(!wasOn && !owed ? OFF.nameNotOn(name) : synced ? OFF.doneSlugAccount(name) : wasOn ? OFF.doneSlug(name) : OFF.nameNotOn(name), 2);
+    if (sync !== null && !synced && owed)
+        lines.push(...notSentLines(ctx, sync));
+    const capture = machineCapture(ctx.home);
+    const still = capture.kind === "on" ? capture.repoEntries.flatMap(({ slug }) => (slug !== null && ownerOfSlug(normalizeSlug(slug)) === owner ? [normalizeSlug(slug)] : [])) : [];
+    if (still.length > 0)
+        lines.push(...wrap(OFF.stillOn(still.join(", "), channelCommand(ctx.env, ctx.selfPath, OFF.offCommand(still[0]))), 2));
+    if (wasOn)
+        lines.push(...wrap(OFF.note, 2), ...wayBackLines(ctx, name));
+    writeLines(ctx.stdout, lines);
+    return EXIT.ok;
+}
+/**
+ * The account was not told. "It will retry" is true only of a write that could not be sent or was not attempted; a 400, a 401, a body over
+ * the cap or an unreadable `grants.json` stops it ("0.8.0 truth fixes" F5), and the sentence must not promise a retry that will fail the
+ * same way. R2-1: then say WHY, as `connect` does. An over-cap body or an unreadable file has no reason line of its own.
+ */
+function notSentLines(ctx, sync) {
+    const stopped = sync.kind === "ran" && ["rejected", "unauthorized", "too-large", "unreadable"].includes(sync.result.kind);
+    return [...wrap(stopped ? OFF.notSentStopped : OFF.notSentYet, 2), ...(stopped && sync.kind === "ran" ? (stoppedSyncReason(ctx, sync.result) ?? []) : [])];
+}
+/**
  * The real `off` (slice 2, S4, brief §2 and §5): the local turn-off first, then — on a machine that has a credential — the
  * exclusion is queued for the account and synced once (3 s, silent on failure; a failed write stays queued and is retried by
  * the next verb). T15: the same, from any folder, when the person names the repository.
  */
 export async function offVerb(ctx, argv, deps) {
     const { checkName } = await import("../picker.js");
+    const names = argv.filter((arg) => !arg.startsWith("-"));
+    const only = names.length === 1 && argv.every((arg) => names.includes(arg) || OFF_RECOGNIZED_GLOBAL_FLAGS.includes(arg)) ? checkName(names[0]) : null;
+    if (only?.ok === true && only.kind === "owner")
+        return await offOwner(ctx, only.key, deps);
     const local = offLocal(ctx, argv, checkName);
     if (local.kind === "exit")
         return local.code;
@@ -746,17 +796,8 @@ export async function offVerb(ctx, argv, deps) {
     if (synced !== null && changed && !accountWasOff && synced.unsyncedMachines > 0) {
         lines.push(...wrap(OFF.unsyncedOthers(synced.unsyncedMachines), 2));
     }
-    if (synced === null && recorded) {
-        // "it will retry" is true only of a write that could not be sent or was not attempted; a 400, a 401, a body over the cap or an
-        // unreadable `grants.json` stops it ("0.8.0 truth fixes" F5), and the sentence must not promise a retry that will fail the same way.
-        const stopped = sync.kind === "ran" &&
-            (sync.result.kind === "rejected" || sync.result.kind === "unauthorized" || sync.result.kind === "too-large" || sync.result.kind === "unreadable");
-        lines.push(...wrap(stopped ? OFF.notSentStopped : OFF.notSentYet, 2));
-        // R2-1: say WHY it stopped, as `connect` does (a 400: the account didn't accept it; a 401: the credential is no longer accepted).
-        // An over-cap body or an unreadable file has no reason line of its own: "Stopped here …" alone.
-        if (stopped && sync.kind === "ran")
-            lines.push(...(stoppedSyncReason(ctx, sync.result) ?? []));
-    }
+    if (synced === null && recorded)
+        lines.push(...notSentLines(ctx, sync));
     lines.push(...wrap(OFF.note, 2));
     lines.push(...wayBackLines(ctx, slug));
     writeLines(ctx.stdout, lines);
