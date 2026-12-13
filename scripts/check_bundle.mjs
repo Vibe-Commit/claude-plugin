@@ -162,14 +162,65 @@ if (!allFiles.includes("index.js")) {
 // not ship. Containment is asserted explicitly — a relative specifier that
 // escapes the tree (`../../something.js`) can exist on disk and still be a
 // violation, so `isFile` alone is not the test.
+//
+// ⛔ STATIC IMPORTS ARE READ BY V8'S OWN PARSER, NOT BY A PATTERN. A pattern for
+// `from "…"` cannot tell an import from prose: 0.19.0 ships a tool description
+// that ends in the word "from", its closing quote read as the start of an import,
+// and the automatic re-vendor stopped on a good release (#78). The parser needs a
+// flag, so it runs in a child process. It executes nothing: a module that is only
+// constructed is parsed, and its requests are listed. If Node ever drops the API
+// or a file does not parse, the gate FAILS; it never reads as "no imports".
+//
+// A dynamic `import("…")` is an expression, which that list leaves out, so it
+// keeps its pattern. Prose that spells one out in full fails here, loudly.
 
-const SPEC_RE = /\bfrom\s*"([^"]+)"|\bimport\s*\(\s*"([^"]+)"\s*\)/g;
+const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*"([^"]+)"\s*\)/g;
+
+const LIST_STATIC_IMPORTS = `
+  const { readFileSync } = require("node:fs");
+  const { join } = require("node:path");
+  const { SourceTextModule } = require("node:vm");
+  const { dir, files } = JSON.parse(readFileSync(0, "utf8"));
+  const listed = files.map((file) => {
+    try {
+      const m = new SourceTextModule(readFileSync(join(dir, file), "utf8"), { identifier: file });
+      const specifiers = m.moduleRequests?.map((r) => r.specifier) ?? m.dependencySpecifiers;
+      if (!Array.isArray(specifiers)) throw new Error("this Node does not list a module's imports");
+      return [file, { specifiers: [...specifiers] }];
+    } catch (err) {
+      return [file, { error: String(err.message) }];
+    }
+  });
+  process.stdout.write(JSON.stringify(Object.fromEntries(listed)));
+`;
+
+/** Per file: `{ specifiers }`, or `{ error }` when it could not be read as a module. */
+function staticImports(dir, files) {
+  const child = spawnSync(
+    process.execPath,
+    ["--experimental-vm-modules", "--no-warnings", "-e", LIST_STATIC_IMPORTS],
+    { input: JSON.stringify({ dir, files }), encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024 },
+  );
+  try {
+    return JSON.parse(child.stdout);
+  } catch {
+    const why = child.error?.message ?? child.stderr?.trim().split("\n")[0] ?? `exit ${child.status}`;
+    return Object.fromEntries(files.map((f) => [f, { error: `the parser did not run: ${why}` }]));
+  }
+}
+
 const jsFiles = allFiles.filter((f) => f.endsWith(".js"));
 const present = new Set(jsFiles);
+const parsed = staticImports(BIN_DIR, jsFiles);
 for (const rel of jsFiles) {
+  const { specifiers, error } = parsed[rel] ?? { error: "the parser did not list it" };
+  if (specifiers === undefined) {
+    fail("import-closure", `cannot read the imports of bin/${rel}: ${error}`);
+    continue;
+  }
   const text = readFileSync(join(BIN_DIR, rel), "utf8");
-  for (const m of text.matchAll(SPEC_RE)) {
-    const spec = m[1] ?? m[2];
+  const dynamic = [...text.matchAll(DYNAMIC_IMPORT_RE)].map((m) => m[1]);
+  for (const spec of [...specifiers, ...dynamic]) {
     if (spec.startsWith("node:")) continue;
     if (!spec.startsWith(".")) {
       fail(

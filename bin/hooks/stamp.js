@@ -51,7 +51,7 @@ export const STAMP_CLIENT_BUDGET_MS = 2_000;
 export const STAMP_MAX_STDIN_BYTES = 16 * 1024;
 export const STAMP_MAX_OUTPUT_BYTES = 16 * 1024;
 /** A Claude Code session id: a UUID, which is also the transcript's file name and capture's stream key. Anything else is not stamped. */
-const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Payload keys only another client's hook sends: Cursor (`cursor_version`, `conversation_id`) and Codex (`turn_id`). */
 const FOREIGN_PAYLOAD_KEYS = ["cursor_version", "conversation_id", "turn_id"];
 /** Environment a Cursor agent sets in its hooks and shells (measured: `CURSOR_INVOKED_AS`; `CURSOR_AGENT` per capture's T0 X3). */

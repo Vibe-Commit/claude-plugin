@@ -40,7 +40,7 @@ import { readWithSession } from "../oauth/signin.js";
 import { resolveProjectKey } from "../project.js";
 import { WRAP_COLUMNS, paint, wrap } from "../term.js";
 import { notAGitRepoBlock, writeFailure, writeLines } from "./context.js";
-import { channelCommand, installChannel } from "../install.js";
+import { channelCommand, installChannel, readSignInCommandFor } from "../install.js";
 /** One read, one POST. Generous because it contains a server-side join. */
 const READ_TIMEOUT_MS = 15_000;
 /** A sha is shown at 7, like every other sha this product prints; the page and `--json` keep the full one. */
@@ -491,9 +491,9 @@ function renderPage(ctx, page, heading, local) {
 function notAuthorized(ctx, json, authorized, rerun) {
     switch (authorized.kind) {
         case "no-session":
-            return fail(ctx, json, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, COMMANDS.signIn), EXIT.notConnected);
+            return fail(ctx, json, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, readSignInCommandFor(ctx.env, ctx.selfPath)), EXIT.notConnected);
         case "expired":
-            return fail(ctx, json, errorCopy("SIGNIN_ENDED", SIGNIN.expiredWhat, SIGNIN.expiredWhy, SIGNIN.expiredFix, COMMANDS.signIn), EXIT.notConnected);
+            return fail(ctx, json, errorCopy("SIGNIN_ENDED", SIGNIN.expiredWhat, SIGNIN.expiredWhy, SIGNIN.expiredFix, readSignInCommandFor(ctx.env, ctx.selfPath)), EXIT.notConnected);
         case "busy":
             return fail(ctx, json, errorCopy("SIGNIN_BUSY", SIGNIN.busyWhat, SIGNIN.busyWhy, SIGNIN.busyFix, rerun), EXIT.failure);
         case "unreachable":
@@ -517,7 +517,7 @@ function toolError(ctx, json, document, rerun) {
         case "rate_limited":
             return fail(ctx, json, errorCopy("RECORD_RATE_LIMITED", WHY.rateLimitedWhat, e.retryAfterSeconds === null ? WHY.rateLimitedWhyUnknown : WHY.rateLimitedWhy(e.retryAfterSeconds), WHY.rateLimitedFix, rerun), EXIT.failure);
         case "missing_org_context":
-            return fail(ctx, json, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, COMMANDS.signIn), EXIT.notConnected);
+            return fail(ctx, json, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, readSignInCommandFor(ctx.env, ctx.selfPath)), EXIT.notConnected);
         case "tool_retired":
             return skew(ctx, json);
         default:
@@ -589,7 +589,7 @@ export async function why(ctx, argv, deps = {}) {
             return notAuthorized(ctx, json, outcome.authorized, rerun);
         case "unauthorized":
             // A 401 that survived one refresh and one retry. The bearer is dead.
-            return fail(ctx, json, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, COMMANDS.signIn), EXIT.notConnected);
+            return fail(ctx, json, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, readSignInCommandFor(ctx.env, ctx.selfPath)), EXIT.notConnected);
         case "unreachable":
             return fail(ctx, json, errorCopy("RECORD_SERVICE_UNREACHABLE", WHY.unreachableWhat, WHY.unreachableWhy, WHY.readFix, rerun), EXIT.failure);
         case "rpc-error":

@@ -41,6 +41,7 @@ import { installChannel, installCaptureHooks } from "../install.js";
 import { cloneMarkerPath } from "../paths.js";
 import { credentialFingerprint } from "../post.js";
 import { resolveProjectKeys } from "../project.js";
+import { readingEndsSoonMs } from "../reading_end.js";
 /** The file in the git COMMON dir that names this clone. Shared by every linked worktree; `gc` never touches it. */
 // ⚠ Not `vibecommit-…`: `test/provenance.test.ts` reads every `vibecommit-<word>` token in src/ as a sibling repository
 // that must be declared, so a filename of that shape fails it. The name is a plain one for that reason alone.
@@ -184,7 +185,7 @@ export function installForWorkerTarget(ctx, target) {
  * The `SessionStart` hook body. Returns the stdout payload or null; never throws past the caller's catch, and
  * opens no transcript.
  *
- * Precedence — one hook speaks at most once: 9, then 10, then 1, then 5, then 7, 8, 6. (States 2 and 4 need a send, and
+ * Precedence — one hook speaks at most once: 9, then 10, then 1, then 5, then reading's end, then 7, 8, 6. (States 2 and 4 need a send, and
  * 3 is `hookBody`'s own check ahead of the branch, so on a runtime below the Node floor 3 outranks 9: nothing
  * else on such a runtime works either.) A state that is already claimed returns null and the next one speaks.
  *
@@ -264,6 +265,12 @@ export async function sessionStartPayload(ctx) {
             if (ending !== null)
                 return ending;
         }
+    }
+    const readsUntil = readingEndsSoonMs(ctx.home, (ctx.now ?? (() => new Date()))().getTime());
+    if (readsUntil !== null) {
+        const ending = ctx.notice("reading_ending", null, undefined, new Date(readsUntil).toISOString());
+        if (ending !== null)
+            return ending;
     }
     if (installed.state === null)
         return null;

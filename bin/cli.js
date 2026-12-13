@@ -26,15 +26,16 @@
  */
 import { writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { DIALECTS, resolveAgentId } from "./agents/registry.js";
-import { checkArgs, isCheckedVerb, orList, redactCredential, typedLine } from "./args.js";
+import { agentsNamed, bareTokens, checkArgs, flagValue, isCheckedVerb, orList, redactCredential, typedLine } from "./args.js";
 import { auth } from "./commands/auth.js";
 import { browserCredential } from "./commands/browser_credential.js";
 import { updateNudge } from "./update_nudge.js";
 import { connect } from "./commands/connect.js";
+import { erase } from "./commands/erase.js";
 import { finalize } from "./commands/finalize.js";
+import { machines } from "./commands/machines.js";
 import { offVerb, statusVerb } from "./commands/status.js";
 import { report } from "./commands/report.js";
 import { backfill, backfillForConnect } from "./commands/backfill.js";
@@ -47,8 +48,10 @@ import { INGEST_TOKEN_PREFIX } from "./credential.js";
 import { EXIT } from "./exit.js";
 import { authCommandFor, channelCommand, installChannel } from "./install.js";
 import { renderJsonError } from "./json.js";
-import { readStdin } from "./stdin.js";
+import { readAncestry } from "./process_ancestry.js";
+import { readPiped, readStdin } from "./stdin.js";
 import { LABEL_GUTTER, renderErrorBlock, resolveColour, wrap } from "./term.js";
+import { askLine, screenFor } from "./terminal.js";
 import { verbStartRetryRuns } from "./verb_start.js";
 import { CLIENT_VERSION } from "./version.js";
 import { VERBS, VERB_GROUPS, isVerb } from "./verbs.js";
@@ -99,6 +102,8 @@ export function renderHelp(env = process.env, selfPath = process.argv[1] ?? "") 
     return lines.join("\n");
 }
 export function interactiveContext(argv) {
+    const stdinIsTty = process.stdin.isTTY === true;
+    const screen = screenFor(stdinIsTty, process.stdout, process.stderr);
     return {
         env: process.env,
         home: homedir(),
@@ -116,33 +121,10 @@ export function interactiveContext(argv) {
             noColorFlag: argv.includes("--no-color"),
             json: argv.includes("--json"),
         }),
-        stdinIsTty: process.stdin.isTTY === true,
-        stdout: process.stdout,
+        stdinIsTty,
+        stdout: screen.stdout,
         stderr: process.stderr,
-        /**
-         * The readline interface is created HERE, on the first question, and not
-         * once per invocation — CR-117.
-         *
-         * `createInterface` RESUMES stdin, and a resumed stdin keeps the event loop
-         * alive until it ends. Built eagerly, a verb that returns without ever
-         * prompting sat there until the pipe closed: `connect` refusing a non-TTY,
-         * and `status` / `off`, which never ask anything. On a terminal that looked
-         * fine, because stdin ends at EOF; under `cmd | vibecommit connect` in CI it
-         * is the hang the source finding names first, burning the job's whole
-         * timeout with the refusal already on screen and no way to explain it.
-         *
-         * It also makes style guide §10.2 rule 2 literally true rather than nearly
-         * true: on the refusal path stdin is not read, resumed, or opened at all.
-         */
-        ask: async (question) => {
-            const rl = createInterface({ input: process.stdin, output: process.stdout });
-            try {
-                return await rl.question(question);
-            }
-            finally {
-                rl.close();
-            }
-        },
+        ask: (question) => askLine(process.stdin, screen.forQuestion(), question),
         now: () => new Date(),
         selfPath: process.argv[1] ?? "",
     };
@@ -274,7 +256,7 @@ async function main(argv) {
     const checked = verb === "help" ? argv[1] : verb;
     // FB1 (review finding 2): `auth`'s own rule is that ANY positional token is a pasted credential, whatever its shape, so it runs
     // here, before the shared flag check. `auth --pastee "“vcik_…”"` is then CREDENTIAL_IN_ARGV, not UNRECOGNIZED_ARGUMENT.
-    if (checked === "auth" && argv.slice(verb === "help" ? 2 : 1).some((token) => !token.startsWith("-")))
+    if (checked === "auth" && bareTokens("auth", argv.slice(verb === "help" ? 2 : 1)).length > 0)
         return credentialRefusal(argv);
     // FD6 (review 2, finding 6): `auth` takes no names, so ANY token that contains the prefix is a pasted credential, whatever sits in front
     // of it (`--paste=“vcik_…”` has a smart quote after its `=`, which isCredentialShaped does not look past).
@@ -335,6 +317,11 @@ async function main(argv) {
 }
 /** The real browser beat for `auth` and `connect`: the real network and the real clock, plus `--device`. */
 const realBrowser = (ctx, retry, options) => browserCredential(ctx, retry, {}, options);
+/** `--agents` as the registry's ids. The shared check has refused a name that is none of them. */
+function agentsOf(value) {
+    const named = value === null ? null : agentsNamed(value, DIALECTS.map(({ id }) => id));
+    return named === null || "unknown" in named ? null : DIALECTS.map(({ id }) => id).filter((id) => named.ids.includes(id));
+}
 async function runVerb(verb, argv, ctx) {
     switch (verb) {
         case "auth":
@@ -344,6 +331,7 @@ async function runVerb(verb, argv, ctx) {
             return await auth(ctx, argv.slice(1), {
                 readSecret: readSecretFromTty,
                 readStdin,
+                readPiped,
                 // `CR-226`. The browser mint, first on a terminal; the two readers above
                 // stay the fallback. Injected HERE and nowhere else — the verb's default
                 // is paste-only, so this line is what makes the route reachable.
@@ -371,14 +359,16 @@ async function runVerb(verb, argv, ctx) {
                 noBackfill: argv.includes("--no-backfill"),
                 help: argv.includes("--help") || argv.includes("-h"),
                 // CR-PRB T12 (4.11): the bare arguments are names (`owner/repo`, `owner/`); `connect` checks each one before it reads anything.
-                names: argv.slice(1).filter((token) => !token.startsWith("-")),
+                names: bareTokens("connect", argv.slice(1)),
+                github: flagValue(argv, "--github"),
                 agentFlag: argv.find((token) => token.startsWith("--agent=")) ?? null,
+                agents: agentsOf(flagValue(argv, "--agents")),
                 // Round prb1 #10: a refusal's retry repeats the command as typed, `--no-color` included.
                 noColor: argv.includes("--no-color"),
             }, 
             // `D14`/`D15`: the backfill offer after "Capture is on" (PR 5's `backfillForConnect`).
             // Slice 2: `account` is the network for the sync, the "on your account" group, `g` and the joining-machine question.
-            { browser: realBrowser, backfill: backfillForConnect, account: { fetch: globalThis.fetch } });
+            { browser: realBrowser, backfill: backfillForConnect, account: { fetch: globalThis.fetch }, tools: { ancestry: readAncestry } });
         case "scan":
             // `D33 · 27A`. Read-only, no network, and a public verb so an agent can list capturable repos
             // without entering a consent flow. Reads its own `--json` like `status`.
@@ -397,6 +387,10 @@ async function runVerb(verb, argv, ctx) {
             // landing here by accident) can no longer silently revoke consent.
             // Slice 2 (S4): the turn-off is local first; with a credential it is then queued for the account and synced once.
             return await offVerb(ctx, argv.slice(1), { fetch: globalThis.fetch });
+        case "erase":
+            return await erase(ctx, argv.slice(1), { fetch: globalThis.fetch, ancestry: readAncestry });
+        case "machines":
+            return await machines(ctx, argv.slice(1), { fetch: globalThis.fetch });
         case "why":
             // CR-086. `argv.slice(1)` is everything after the verb — there is no
             // argument parser in this package and `why` does not add one; it reads
@@ -438,20 +432,19 @@ async function runVerb(verb, argv, ctx) {
  */
 function readSecretFromTty(prompt) {
     let muted = false;
+    // Output sent to a file is not where the person types, so the prompt goes to the stream they can see (`terminal.ts`).
+    const shown = process.stdout.isTTY === true ? process.stdout : process.stderr;
     const muffled = new Writable({
         write(chunk, encoding, cb) {
             if (!muted)
-                process.stdout.write(chunk, encoding);
+                shown.write(chunk, encoding);
             cb();
         },
     });
-    const rl = createInterface({ input: process.stdin, output: muffled, terminal: true });
-    const answer = rl.question(prompt);
+    const answer = askLine(process.stdin, muffled, prompt, true);
     muted = true;
-    return answer.finally(() => {
-        rl.close();
-        process.stdout.write("\n");
-    });
+    // An input that ends is an empty answer here: `auth` then says that no credential was given.
+    return answer.catch(() => "").finally(() => void shown.write("\n"));
 }
 /**
  * The INTERACTIVE half of the split exit contract — CR-022, D61 round 3 §D8.

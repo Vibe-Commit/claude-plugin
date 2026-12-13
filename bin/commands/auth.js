@@ -65,17 +65,22 @@ import { AUTH, COMMANDS, DEVICE, PICKER, URLS } from "../copy/index.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { authCommandFor, channelCommand } from "../install.js";
 import { writeLines } from "./context.js";
+import { refuseNamedDevice } from "./browser_credential.js";
 import { EXIT } from "../exit.js";
-import { INGEST_TOKEN_PREFIX, IngestCredential, saveCredential } from "../credential.js";
-import { isCaptureAllowed, ownerOfSlug, readGrants, readPendingOffer, slugGrantedHere } from "../consent.js";
+import { INGEST_TOKEN_PREFIX, IngestCredential } from "../credential.js";
+import { isCaptureAllowed, ownerOfSlug, readGrants } from "../consent.js";
 import { onceRepoSlug } from "../git.js";
-import { grantedFolders } from "../folder_grants.js";
-import { machineCapture, machineSummary } from "../machine_state.js";
+import { machineCapture, machineSummary, offersStillGranted } from "../machine_state.js";
 import { credentialsPath } from "../paths.js";
 import { setupState } from "../setup_state.js";
 import { resolveProjectKeys } from "../project.js";
 import { paint, renderErrorBlock, tildePath, wrap } from "../term.js";
 import { verbStartRetryRuns } from "../verb_start.js";
+import { bareTokens, flagValue } from "../args.js";
+import { canAsk } from "../terminal.js";
+import { saveForAccount } from "./finish_mint.js";
+import { printUnasked, startUnasked } from "./unasked.js";
+import { probeCredential } from "./probe.js";
 /**
  * `--stdin` forces the pipe even on a terminal — the CI shape, where a job may
  * well have a TTY attached and must not start prompting because of it.
@@ -89,7 +94,7 @@ export async function auth(ctx, argv, deps = {}) {
     // ⛔ THE ARGV REFUSAL COMES FIRST, before stdin is read, resumed or opened.
     // Anything else would mean the secret in `argv` had already been accepted by
     // the time we objected to it.
-    const positional = argv.filter((arg) => !arg.startsWith("-"));
+    const positional = bareTokens("auth", argv);
     if (positional.length > 0) {
         writeLines(ctx.stderr, renderErrorBlock({
             kind: "bad",
@@ -110,7 +115,11 @@ export async function auth(ctx, argv, deps = {}) {
         writeLines(ctx.stdout, renderVerbHelp(helpVerb));
         return EXIT.ok;
     }
-    const piped = argv.includes(STDIN_FLAG) || !ctx.stdinIsTty;
+    // With nobody at a terminal, what is piped in is a credential, as it always was. Nothing piped in is an agent, or a script, that wants this
+    // machine signed in: the sign-in runs, and needs nobody when an SSH key matches.
+    const given = !argv.includes(STDIN_FLAG) && !argv.includes(DEVICE_FLAG) && !canAsk(ctx) && deps.readPiped !== undefined ? await deps.readPiped() : null;
+    const unasked = given !== null && given.trim() === "" && !argv.includes(PASTE_FLAG) && deps.browser !== undefined;
+    const piped = !unasked && (argv.includes(STDIN_FLAG) || !canAsk(ctx));
     // `CR-234d`: `--device` is TTY only (the approval is a person's) and is the opposite of `--paste`.
     if (argv.includes(DEVICE_FLAG) && (piped || argv.includes(PASTE_FLAG))) {
         writeLines(ctx.stderr, renderErrorBlock(piped
@@ -132,6 +141,11 @@ export async function auth(ctx, argv, deps = {}) {
             }, ctx.colour));
         return EXIT.usage;
     }
+    const github = flagValue(argv, "--github");
+    if (argv.includes(DEVICE_FLAG) && github !== null) {
+        const authCommand = authCommandFor(ctx.env, ctx.selfPath);
+        return refuseNamedDevice(ctx, "AUTH_FLAGS_CONFLICT", [`${authCommand} --github ${github}`, `${authCommand} ${DEVICE_FLAG}`]);
+    }
     // 0.17.4 (P7 FINAL; P6's binding gate): the paste's refusals say no CREDENTIAL was saved wherever the verb-start revoke retry ran (it
     // may have rewritten or deleted pending-revoke.json): at a terminal, `--paste` and the paste after ANY browser or device failure. The
     // gate IS the CLI's own skip decision, never a re-derived `piped`, so the words cannot drift from whether the retry ran. Piped and
@@ -139,11 +153,16 @@ export async function auth(ctx, argv, deps = {}) {
     const retryRan = verbStartRetryRuns("auth", argv, ctx);
     // ── `CR-226`: the browser, first, on a terminal only. ──────────────────────
     if (!piped && !argv.includes(PASTE_FLAG) && deps.browser !== undefined) {
-        const minted = await deps.browser(ctx, "auth", { device: argv.includes(DEVICE_FLAG) });
+        const minted = await deps.browser(ctx, "auth", { device: argv.includes(DEVICE_FLAG), ...(github === null ? {} : { github }) });
         if (minted.kind === "saved")
-            return await saved(ctx, deps, piped, minted.notes);
+            return await saved(ctx, deps, piped, minted.notes, minted.signedInAs ?? null);
         // The user said NO at the replace confirmation: not a failure of the browser, so no paste prompt.
         if (minted.kind === "declined")
+            return EXIT.failure;
+        // Nobody can paste, and the screen says what happened and what to run.
+        if (minted.kind === "waiting")
+            printUnasked(ctx, { ...startUnasked(), waiting: minted.firstTime ? "first" : "renewal" }, true);
+        if (unasked || minted.kind === "waiting")
             return EXIT.failure;
         // The reason is already on stderr. The documented fallback is the paste
         // this verb has always had, with the page that mints one named first.
@@ -156,7 +175,7 @@ export async function auth(ctx, argv, deps = {}) {
         ]);
     }
     const raw = piped
-        ? await (deps.readStdin ?? (() => Promise.resolve("")))()
+        ? (given ?? (await (deps.readStdin ?? (() => Promise.resolve("")))()))
         : await (deps.readSecret ?? (() => Promise.resolve("")))(AUTH.prompt);
     // One `trim` for both lanes. A paste carries a trailing newline and a pipe may
     // carry `\r\n`; neither is part of the credential, and an untrimmed byte would
@@ -188,7 +207,11 @@ export async function auth(ctx, argv, deps = {}) {
         }, ctx.colour));
         return EXIT.failure;
     }
-    saveCredential(ctx.home, new IngestCredential(secret, "file"));
+    // Whose is it? A session waiting under another account must not go out with it. The question has two seconds and may go unanswered: a
+    // credential is saved offline too, and then has a queue of its own until the server says whose it is.
+    const credential = new IngestCredential(secret, "file");
+    const who = deps.account === undefined ? null : await probeCredential(ctx, credential, deps.account.fetch, { record: false });
+    saveForAccount(ctx, credential, who?.kind === "ok" ? who.account : null, null);
     return await saved(ctx, deps, piped);
 }
 /**
@@ -240,19 +263,11 @@ function nextLines(ctx, capture) {
  * granted. Reads only: `auth` never writes or clears `grants.json` (ENG-44).
  */
 function earlierNotOfferedLine(ctx) {
-    const pending = readPendingOffer(ctx.home);
-    if (pending.length === 0)
-        return null;
-    const read = readGrants(ctx.home);
-    if (read.kind !== "ok")
-        return null;
-    const grants = read.grants;
-    const folders = new Set(grantedFolders(ctx.home));
-    const owners = pending.filter((e) => e.kind === "owner" && grants.owners.includes(e.value)).map((e) => e.value);
+    const pending = offersStillGranted(ctx.home);
+    const owners = pending.filter((e) => e.kind === "owner").map((e) => e.value);
     const granted = new Set(owners);
-    // A repo counts only if the shared check says consent still names it, with no deny list (this file's and the account's) naming it.
-    const repos = pending.filter((e) => e.kind === "repo" && !granted.has(ownerOfSlug(e.value)) && slugGrantedHere(ctx.home, e.value)).length;
-    const folderCount = pending.filter((e) => e.kind === "folder" && folders.has(e.value)).length;
+    const repos = pending.filter((e) => e.kind === "repo" && !granted.has(ownerOfSlug(e.value))).length;
+    const folderCount = pending.filter((e) => e.kind === "folder").length;
     // Nothing still granted is no line at all. (`PICKER.summary` returns "0 repos" for zeros, so the count is what is tested.)
     if (owners.length + repos + folderCount === 0)
         return null;
@@ -266,10 +281,20 @@ function earlierNotOfferedLine(ctx) {
  * A piped or `--stdin` `auth` prints today's saved block with its next-step fix and nothing else (L10). ⛔ It never clears
  * `pending_offer` and never writes `grants.json`.
  */
-async function saved(ctx, deps, piped, notes = []) {
+async function saved(ctx, deps, piped, notes = [], 
+/** Signed in through GitHub, which has printed its own confirmation. */
+signedInAs = null) {
     const capture = piped ? null : machineCapture(ctx.home);
     const next = capture === null ? [] : ["", ...nextLines(ctx, capture)];
-    const earlier = piped ? null : earlierNotOfferedLine(ctx);
+    // Where nobody can be asked the last line asks the agent to ask (`printUnasked`).
+    const earlier = piped || (signedInAs !== null && !canAsk(ctx)) ? null : earlierNotOfferedLine(ctx);
+    if (signedInAs !== null) {
+        writeLines(ctx.stdout, [...next, ...(earlier === null ? [] : ["", ...earlier])]);
+        if (!canAsk(ctx))
+            printUnasked(ctx, { ...startUnasked(), signedInAs }, true);
+        await syncNewCredential(ctx, deps);
+        return EXIT.ok;
+    }
     writeLines(ctx.stdout, [
         ...renderErrorBlock({
             kind: "ok",

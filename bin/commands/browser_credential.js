@@ -30,11 +30,13 @@
 import { lstatSync } from "node:fs";
 import { hostname as osHostname } from "node:os";
 import { headlessReason } from "../device_mode.js";
-import { authCommandFor, channelCommand, resolveOnPath } from "../install.js";
-import { AUTH, COMMANDS, CREDENTIAL, SIGNIN } from "../copy/index.js";
+import { authCommandFor, channelCommand, connectCommandFor, resolveOnPath } from "../install.js";
+import { AUTH, COMMANDS, CREDENTIAL, DEVICE, SIGNIN } from "../copy/index.js";
+import { GITHUB_SIGNIN } from "../copy/sign_in.js";
 import { credentialFolderWritable, loadCredential } from "../credential.js";
 import { EXIT } from "../exit.js";
-import { mcpUrl } from "../oauth/discovery.js";
+import { discover, mcpUrl } from "../oauth/discovery.js";
+import { cliServerOf } from "../oauth/cli_signin.js";
 import { machineLabel } from "../oauth/mint.js";
 import { loadSession } from "../oauth/session.js";
 import { authorizedAccessToken, HTTP_TIMEOUT_MS, mintWithSession, openBrowser as platformOpenBrowser, signIn, } from "../oauth/signin.js";
@@ -47,6 +49,7 @@ import { writeLines } from "./context.js";
 import { deviceCredential } from "./device_credential.js";
 import { connectMintBlock, finishMint, mintCode, savedChoicesLines, withMintTail, withSignInTail, writeAheadOf, } from "./finish_mint.js";
 import { probeCredential } from "./probe.js";
+import { canAsk } from "../terminal.js";
 // `finishMint` and its types moved to `finish_mint.ts` (`CR-234d`) so the device flow can share them without
 // a cycle. Re-exported here because this is where every caller and test has always found them.
 export { finishMint } from "./finish_mint.js";
@@ -146,6 +149,11 @@ export async function signInBeat(ctx, options) {
     }
     if (outcome.kind === "no-browser")
         return NO_BROWSER;
+    // This machine IS signed in, by the sign-in that started later. The caller goes on with that one.
+    if (outcome.kind === "superseded") {
+        writeLines(ctx.stdout, ["", ...wrap(SIGNIN.superseded, 2)]);
+        return EXIT.ok;
+    }
     writeLines(ctx.stderr, ["", ...signInFailure(ctx, options.retry, outcome, options.savedChoices === true, options.connectHost ?? null, options.onConnectPath === true, options.afterWrites ?? null, options.typedFixes ?? null)]);
     return EXIT.failure;
 }
@@ -177,6 +185,8 @@ function signInFailure(ctx, retry, outcome, savedChoices, connectHost, onConnect
             return unreachable("SIGNIN_UNREACHABLE", SIGNIN.unreachableWhat, tailed(SIGNIN.unreachableWhy), SIGNIN.unreachableFix);
         case "malformed":
             return failure("SIGNIN_ANSWER_UNUSABLE", SIGNIN.malformedWhat, SIGNIN.malformedWhy, SIGNIN.malformedFix);
+        case "busy":
+            return failure("SIGNIN_BUSY", SIGNIN.busyWhat, SIGNIN.busyWhy, SIGNIN.busyFix);
     }
 }
 function signInError(ctx, retry, code, what, why, fixLabel = SIGNIN.noServerFix, savedChoices = false, extraWhy = null, onConnectPath = false, afterWrites = null, typedFixes = null) {
@@ -252,11 +262,40 @@ export async function browserCredential(ctx, retry, deps = {}, options = {}) {
             return { kind: "failed" };
         }
     }
+    const headlessWhy = headlessReason(ctx.env, deps.platform ?? process.platform);
+    const open = deps.openBrowser ?? ((url) => canOpenBrowser(ctx.env, deps.platform ?? process.platform) && platformOpenBrowser(url));
+    // A server with a sign-in for the CLI: GitHub, by SSH key or in the browser. `--device` was asked for by name and stays what it was.
+    if (options.device !== true) {
+        const found = await discover(endpoint, { fetch: fetchImpl, timeoutMs: HTTP_TIMEOUT_MS });
+        const server = found.kind === "ok" ? cliServerOf(found.metadata) : null;
+        if (server !== null) {
+            const { signInThroughGithub } = await import("./sign_in.js");
+            return await signInThroughGithub(ctx, {
+                server,
+                endpoint,
+                prior,
+                rerun: options.connectPath?.rerun ?? authCommandFor(ctx.env, ctx.selfPath),
+                github: options.github,
+                noticeShown: options.noticeShown,
+                connectPath: options.connectPath,
+                hold: options.hold,
+                openBrowser: headlessWhy === null ? open : null,
+            }, deps);
+        }
+        // ⛔ Before anything is requested: the website signs in whoever is there, and that would be saved as if it were the account named.
+        // So a server that could not be asked whether it has another way ends the run too.
+        if (options.github !== undefined && found.kind === "ok")
+            return noNamedAccount(ctx, options.github, options);
+        if (options.renewal === true && options.github === undefined)
+            return { kind: "unsupported" };
+        if (!canAsk(ctx) || options.github !== undefined)
+            return noServerFailure(ctx, found, endpoint, options);
+    }
     // ⛔ DEVICE MODE (`CR-234d`, plan item 7). By request (`--device`), or because this machine has no browser
     // of its own: an SSH session, or a Linux box with no display. The loopback sign-in would open a browser
     // nobody can see and wait out its deadline, so the machine asks for a code instead. The prefilled link is
     // opened only where a browser plausibly exists — `--device` on a desktop — never on a headless box.
-    const headless = headlessReason(ctx.env, deps.platform ?? process.platform);
+    const headless = headlessWhy;
     if (options.device === true || headless !== null) {
         return await deviceCredential(ctx, { endpoint, prior, openLink: headless === null, ...scopeOf(options), ...connectPathOf(options) }, deps);
     }
@@ -271,7 +310,7 @@ export async function browserCredential(ctx, retry, deps = {}, options = {}) {
         // A browser that cannot be opened is a headless machine the check above did not recognise: go to
         // the device flow rather than print a URL and wait for a callback nobody can make.
         fallbackToDevice: true,
-        openBrowser: deps.openBrowser ?? ((url) => canOpenBrowser(ctx.env, deps.platform ?? process.platform) && platformOpenBrowser(url)),
+        openBrowser: open,
     });
     if (signedIn === NO_BROWSER) {
         return await deviceCredential(ctx, { endpoint, prior, openLink: false, ...scopeOf(options), ...connectPathOf(options) }, deps);
@@ -294,8 +333,9 @@ export async function browserCredential(ctx, retry, deps = {}, options = {}) {
     // here: the user would be told to sign in by a verb that then says "already
     // signed in". So an `expired` (the refresh grant was refused) gets exactly one
     // fresh sign-in and one more mint. Nothing else does: a `busy` lock or an
-    // unreachable server is not fixed by a browser.
-    if (outcome.kind === "not-authorized" && outcome.authorized.kind === "expired") {
+    // unreachable server is not fixed by a browser. A sign-in that is another
+    // server's (`no-session`) is none for this one, and is replaced the same way.
+    if (outcome.kind === "not-authorized" && (outcome.authorized.kind === "expired" || outcome.authorized.kind === "no-session")) {
         // prc1 S9(a): the retry is the same connect sign-in as the first call, with the same recovery lines (saved choices, host, device).
         if ((await signInBeat(ctx, { ...deps, retry, forMint: true, ...connectSignInOf(options, endpoint), replace: true })) !== EXIT.ok) {
             return LOOPBACK_FAILED;
@@ -336,6 +376,42 @@ export async function browserCredential(ctx, retry, deps = {}, options = {}) {
         }, ctx.colour),
     ]);
     return LOOPBACK_FAILED;
+}
+/** `--device` with `--github`: refused before anything starts, because a code can't be held to an account and would save another one. */
+export function refuseNamedDevice(ctx, code, fixes) {
+    writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code, what: DEVICE.githubConflictWhat, why: [DEVICE.githubConflictWhy], fixLabel: DEVICE.conflictFix, fixes }, ctx.colour));
+    return EXIT.usage;
+}
+function noNamedAccount(ctx, login, options) {
+    const fix = options.connectPath === undefined ? authCommandFor(ctx.env, ctx.selfPath) : connectCommandFor(ctx.env, ctx.selfPath);
+    const why = [GITHUB_SIGNIN.noNamedAccountWhy, ...savedChoicesLines(options.connectPath)];
+    writeLines(ctx.stderr, [
+        "",
+        ...renderErrorBlock({ kind: "bad", code: "SIGNIN_ACCOUNT_UNSUPPORTED", what: GITHUB_SIGNIN.noNamedAccountWhat(login), why, fixLabel: GITHUB_SIGNIN.noNamedAccountFix, fixes: [fix] }, ctx.colour),
+    ]);
+    return { kind: "failed" };
+}
+/**
+ * The server could not be reached, or it is one that needs a person at a terminal and there is none. An agent's sandbox is the usual reason
+ * for the first where nobody can be asked, and only the agent can do something about it.
+ */
+function noServerFailure(ctx, found, endpoint, options) {
+    const auth = authCommandFor(ctx.env, ctx.selfPath);
+    const rerun = options.connectPath?.rerun ?? (options.github === undefined ? auth : `${auth} --github ${options.github}`);
+    const block = found.kind === "ok"
+        ? { kind: "bad", code: "SIGNIN_CODE_NEEDS_TTY", what: GITHUB_SIGNIN.needsNewerServer, why: [], fixLabel: GITHUB_SIGNIN.needsNewerServerFix, fixes: [rerun] }
+        : {
+            kind: "bad",
+            code: "SIGNIN_SERVICE_NOT_FOUND",
+            what: SIGNIN.noServerWhat,
+            why: found.kind === "unreachable"
+                ? [SIGNIN.noServerUnreachableWhy, AUTH.unreachableTried(new URL(endpoint).host), ...(canAsk(ctx) ? [] : [GITHUB_SIGNIN.sandbox.network]), ...savedChoicesLines(options.connectPath)]
+                : [SIGNIN.noServerMalformedWhy, ...savedChoicesLines(options.connectPath)],
+            fixLabel: SIGNIN.noServerFix,
+            fixes: [rerun],
+        };
+    writeLines(ctx.stderr, ["", ...renderErrorBlock(block, ctx.colour)]);
+    return { kind: "failed" };
 }
 /**
  * prc1 S1/S3/S8 (P6's split, 2026-11-22): the checks a sign-in makes before anything is requested, minted or opened. ONE predicate for
@@ -450,7 +526,7 @@ function canOpenBrowser(env, platform) {
     return platform !== "linux" || resolveOnPath(env, "xdg-open") !== null;
 }
 /** One `why` per way the mint can fail. No status codes on screen (§13.6). */
-function mintWhy(outcome) {
+export function mintWhy(outcome) {
     switch (outcome.kind) {
         case "not-authorized":
         case "unauthorized":

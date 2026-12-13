@@ -64,6 +64,13 @@ export function noticeText(state, nodeVersion, authCommand = DEFAULT_AUTH_COMMAN
                 ? line
                 : SYSTEM_MESSAGE.credentialEndingFallback(date);
         }
+        case "reading_ending": {
+            const date = endsAt === undefined ? null : endDateText(endsAt);
+            if (date === null)
+                return "";
+            const line = SYSTEM_MESSAGE.readingEnding(date, extras.signInCommand ?? DEFAULT_CONNECT_COMMAND);
+            return line.length <= SYSTEM_MESSAGE.credentialRejectedBudget ? line : SYSTEM_MESSAGE.readingEndingFallback(date);
+        }
         case "not_connected": {
             // The same ≤120 budget and fallback as state 2: a long plugin realpath would blow it, and a truncated command is worse
             // than the page that always works. On npm the line is 87 characters and the bytes are what they always were.
@@ -123,7 +130,7 @@ export function noticeText(state, nodeVersion, authCommand = DEFAULT_AUTH_COMMAN
 export function noticeClaimPath(ctx, state) {
     // State 9 is about the MACHINE's file, so it is once per (machine, day): a repo or session key would repeat it
     // in every checkout, and "once ever" would go quiet for a file that is still broken tomorrow.
-    if (state === "grants_unreadable")
+    if (state === "grants_unreadable" || state === "reading_ending")
         return machineDayNoticePath(ctx.home, utcDay(ctx.now()), state);
     // State 10 is about the ACCOUNT's grants, so it is once per (machine, account epoch): spoken again only when the grants changed.
     // No epoch means no claim, and no claim is silence — never a shared key.
@@ -191,6 +198,7 @@ export function renderNotice(ctx, state) {
     try {
         const text = noticeText(state, ctx.nodeVersion, ctx.authCommand, ctx.endsAt, {
             ...(ctx.connectCommand === undefined ? {} : { connectCommand: ctx.connectCommand }),
+            ...(ctx.signInCommand === undefined ? {} : { signInCommand: ctx.signInCommand }),
             ...(ctx.credentialSource === undefined ? {} : { credentialSource: ctx.credentialSource }),
             ...(ctx.envWrongClass === undefined ? {} : { envWrongClass: ctx.envWrongClass }),
             ...(ctx.unnamedOwners === undefined ? {} : { unnamedOwners: ctx.unnamedOwners }),

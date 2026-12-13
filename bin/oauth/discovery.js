@@ -36,7 +36,7 @@
  * @provenance vibecommit-mcp src/transport/server.ts — both `.well-known` routes, retyped
  * @provenance vibecommit-web /auth/* — authorize UI is hosted there, not on the MCP host
  */
-import { isAllowedIngestUrl } from "../post.js";
+import { isAllowedIngestUrl } from "../allowed_url.js";
 import { CHALLENGE_METHOD } from "./pkce.js";
 import { stripTrailing } from "../text_tail.js";
 /** RFC 9728 §3.1. */
@@ -57,6 +57,7 @@ export function mcpUrl(env) {
     const candidate = override.trim();
     return isAllowedIngestUrl(candidate) ? candidate : null;
 }
+const CLI_ENDPOINTS = ["authorization_endpoint", "ssh_challenge_endpoint", "ssh_complete_endpoint", "revocation_endpoint"];
 async function getJson(url, deps) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), deps.timeoutMs);
@@ -150,6 +151,14 @@ export async function discover(resourceUrl, deps) {
     if (deviceEndpoint !== undefined && (typeof deviceEndpoint !== "string" || !isAllowedIngestUrl(deviceEndpoint))) {
         return { kind: "malformed", url: asUrl, detail: "insecure_endpoint" };
     }
+    // Optional as a whole. Each address takes a secret or a signature, so one that is missing or not allowed refuses the document.
+    const cli = doc.vibecommit_cli;
+    if (cli !== undefined) {
+        const published = (cli ?? {});
+        if (!CLI_ENDPOINTS.every((name) => typeof published[name] === "string" && isAllowedIngestUrl(published[name]))) {
+            return { kind: "malformed", url: asUrl, detail: "insecure_endpoint" };
+        }
+    }
     // Absent means "unstated", and RFC 8414 §2 says a client that needs S256 must
     // not assume it. We need it: it is the only method this client can produce.
     const methods = doc.code_challenge_methods_supported;
@@ -164,6 +173,7 @@ export async function discover(resourceUrl, deps) {
             token_endpoint: doc.token_endpoint,
             ...(typeof deviceEndpoint === "string" ? { device_authorization_endpoint: deviceEndpoint } : {}),
             code_challenge_methods_supported: methods,
+            ...(cli === undefined ? {} : { vibecommit_cli: cli }),
         },
     };
 }
