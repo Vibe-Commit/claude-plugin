@@ -102,14 +102,16 @@ if (invokedAsBinary()) {
     if (argv[0] !== "mcp")
         installPipeGuards();
     if (argv[0] === "stamp") {
-        // The fourth hidden verb: Claude Code's `PreToolUse` caller-session stamp (`hooks/stamp.ts`). Not in `VERBS`, for the same reason
+        // The fourth hidden verb: the caller-session stamp, Claude Code's (`hooks/stamp.ts`) and Cursor's (`hooks/cursor_stamp.ts`). Not in `VERBS`, for the same reason
         // as `post-commit`. FIRST, because it runs before every stamped tool call and must stay as cheap as a hook can be: it loads only
-        // `hooks/stamp.js`. Any failure, the import's included, exits 0 with nothing written, so the call runs unstamped.
+        // its own module. Any failure, the import's included, exits 0 with nothing written, so the call runs unstamped.
         //
         // `writeSync(1, …)`, as `hooks/entry.ts` does, because stdout to a pipe is asynchronous and `process.exit` does not flush it.
-        void import("./hooks/stamp.js")
-            .then(({ runStamp }) => runStamp({ env: process.env, readStdin, write: (text) => void writeSync(1, text), exit: (code) => process.exit(code) }))
-            .catch(() => process.exit(EXIT.ok));
+        const io = { readStdin, write: (text) => void writeSync(1, text), exit: (code) => process.exit(code) };
+        const ran = argv[1] === "--agent=cursor"
+            ? import("./hooks/cursor_stamp.js").then(({ runCursorStamp }) => runCursorStamp({ ...io, home: homedir(), nowMs: Date.now }))
+            : import("./hooks/stamp.js").then(({ runStamp }) => runStamp({ ...io, env: process.env }));
+        void ran.catch(() => process.exit(EXIT.ok));
     }
     else if (argv[0] === "post-commit") {
         // ⛔ A HIDDEN VERB, dispatched here rather than through `main`, and NOT in `VERBS` — `renderHelp` iterates that list, so

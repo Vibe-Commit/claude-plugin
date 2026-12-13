@@ -468,8 +468,13 @@ unasked = null, noticeShown = false, tools = null) {
 /**
  * CR-PRB T9b-2b (4.4a): the `local:` path's ending says setup is unfinished when branch (a) holds after its sign-in failed. Empty
  * otherwise. The grant was just written, so the machine is on; `toplevels` is empty because the hooks were written before the sign-in.
+ *
+ * For a person at the terminal only. An agent passes "press Enter" on to somebody who sees no prompt, and its run has said already what it
+ * waits for or what went wrong.
  */
 function localSetupLines(ctx, rerun) {
+    if (!canAsk(ctx))
+        return [];
     const finding = setupState({ home: ctx.home, env: ctx.env, selfPath: ctx.selfPath, grantsOn: true, toplevels: [], syncUnauthorized: false });
     if (finding.kind !== "checked" || !finding.noCredential)
         return [];

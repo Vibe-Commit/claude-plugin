@@ -4,12 +4,14 @@
  *
  * It never fails `status`: without an answer it prints what this machine knows by itself.
  */
-import { COMMANDS, shortDate } from "../copy/index.js";
+import { COMMANDS, shortDate, STATUS, URLS } from "../copy/index.js";
 import { ACCOUNT, ACCOUNT_STATUS, MACHINES } from "../copy/account.js";
+import { loadCredential } from "../credential.js";
 import { endDateText } from "../credential_meta.js";
 import { channelCommand, signInCommandFor } from "../install.js";
 import { erasesIn, machinesIn } from "../oauth/account.js";
 import { loadSession } from "../oauth/session.js";
+import { credentialFingerprint } from "../post.js";
 import { terminalSafe } from "../printable.js";
 import { readingEndsAtMs, RENEW_WITHIN_MS } from "../reading_end.js";
 import { wrap } from "../term.js";
@@ -18,6 +20,21 @@ import { dueText } from "./erase.js";
 import { howSignedIn } from "./machines.js";
 /** `status` is run to look at something quickly, so it doesn't wait long for this part. */
 const TIMEOUT_MS = 3_000;
+/**
+ * How to revoke this machine: its command, or the website. ⛔ The command only where uploads go out with the credential the saved sign-in
+ * made. After `auth --paste`, or with `VIBECOMMIT_TOKEN` set, they go out with another one, and would go on after the machine is revoked. A
+ * sign-in from before 0.19.1 doesn't say which one it made.
+ */
+export function revokeThisMachine(ctx) {
+    const signIn = loadSession(ctx.home);
+    const uploads = loadCredential({ env: ctx.env, home: ctx.home });
+    if (signIn.kind === "ok" && uploads.kind === "ok" && signIn.session.uploadCredential === credentialFingerprint(uploads.credential)) {
+        const { machineId } = signIn.session;
+        if (machineId !== undefined)
+            return [STATUS.revokeMachineLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.machinesRevoke(terminalSafe(machineId.slice(0, 8))))];
+    }
+    return [STATUS.revokeLabel, URLS.settings];
+}
 export async function accountStatusLines(ctx, deps) {
     // A machine that only uploads, such as a build server, has nothing here.
     if (loadSession(ctx.home).kind !== "ok")

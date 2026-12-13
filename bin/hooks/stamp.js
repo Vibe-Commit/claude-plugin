@@ -12,7 +12,7 @@
  *   - Claude Code only. Cursor loads Claude Code's hook config and rewrites a matcher `mcp__<server>__<tool>` to `MCP:<tool>`, which
  *     drops the server (cursor-agent 2026.08.11 bundle), and it applies a Claude-style `updatedInput`. So a payload or environment
  *     carrying a Cursor marker is never stamped, and neither is a Codex payload (`turn_id`): Codex callers are identified by
- *     `_meta.sessionId` on the server, and Cursor callers get the no-id rule.
+ *     `_meta.sessionId` on the server, and Cursor callers by the note Cursor's own hook leaves (`cursor_stamp.ts`).
  *   - Any failure lets the call run unstamped: malformed or oversized stdin, a missing or odd session id, an exception, or no stdin
  *     inside the budget. In every case it writes nothing and exits 0. It never exits 2, which would block the user's tool call.
  *

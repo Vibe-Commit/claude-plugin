@@ -201,8 +201,9 @@ export function toolsLeftOut(ctx, run) {
     return run.setUp || everyAgent(ctx).some(hasTools) ? null : HISTORY_TOOLS.notRecognized(connectAgents(ctx, HISTORY_TOOLS.anyAgent));
 }
 /**
- * ⛔ Nobody is sent to Cursor with a question about their own work. A search never returns the session that runs it, and Cursor does not say
- * which one that is, so the server leaves out every session the person recorded.
+ * ⛔ Nobody is sent to Cursor with a question about their own work. A search never returns the session that runs it. In Cursor's desktop app
+ * nothing says which one that is (`cursor_calls.ts`), so the server leaves out every session the person recorded, and this command can't
+ * know whether the person uses the app or the command line.
  */
 const recallsOwnWork = (id) => id !== "cursor";
 /** The agents that have the tools and can find the person's own work with them. */
