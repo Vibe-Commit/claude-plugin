@@ -2,7 +2,10 @@
 
 All notable changes to this plugin will be documented here.
 
-## [Unreleased]
+## [1.1.0]
+
+The first new version since 1.0.0. Claude Code updates an installed plugin only when this number
+changes, so this one brings everything below, and the bundled client, to installs made before it.
 
 ### Added
 
@@ -11,8 +14,11 @@ All notable changes to this plugin will be documented here.
   `SessionEnd` — each invoking the capture binary with `hook` as its first
   argument, which is what selects the hook exit contract (exit 0 on every path,
   empty stderr, at most one `systemMessage` on stdout) over interactive CLI
-  semantics. `.mcp.json` is untouched; the cooperative and deterministic paths
-  coexist during the refactor.
+  semantics.
+- **A `PreToolUse` hook for the two search tools.** It runs the bundled client's `stamp`, which adds
+  the session's id to `explain_code` and `find_conversations` calls, under this plugin's server and
+  under one named `vibecommit`. The server leaves that session out of its answer. Without an id it
+  leaves out every session of yours, so a search on a machine with only the plugin found none of them.
 - **`bin/` — the capture binary, vendored and committed.** The emitted `.js`
   tree of `vibecommit-capture`, built with that repo's own
   `npm ci && npm run build` at the commit recorded in `capture-bundle.json`
@@ -65,11 +71,10 @@ All notable changes to this plugin will be documented here.
   - **`scripts/check_npm_bundle.mjs`** — corroboration against the **published**
     tarball, which needs no credential because the package publishes
     `--access public`, and verifies the registry signature D64 kept when it
-    dropped `--provenance`. ⚠ **It skips today, loudly**: the package has never
-    been published (D64), and the check says so in the job summary rather than
-    passing in silence. "Not published" (a declared state) and "the registry
-    could not be reached" (an outage) exit **differently** — an empty result
-    that reads as clean is the failure this replaces.
+    dropped `--provenance`. When the registry does not show the pinned version it skips,
+    and says so in the job summary rather than passing in silence. That and "the
+    registry could not be reached" (an outage) exit **differently** — an empty
+    result that reads as clean is the failure this replaces.
   - What CI **cannot** do is rebuild the bundle from source:
     `vibecommit-capture` is private (D64) and this repo is public
     non-negotiably (D20), so a
@@ -80,12 +85,19 @@ All notable changes to this plugin will be documented here.
   Capture's `ci.yml` has POSTed `capture-release` with
   `client_payload.version` to this repo on every tag build; nothing listened, so
   it returned 204 and did nothing. The receiver compares `bin/` against the
-  released client and, on anything short of a clean match, **files an issue and
-  fails the run** — never a silent skip, because at that moment the bundle
+  released client and, on anything short of a clean match, re-vendors it from the
+  published tarball and opens the pull request. If that fails it **files an issue
+  and fails the run** — never a silent skip, because at that moment the bundle
   every plugin user installs has just become the old client.
 
 ### Changed
 
+- **The history tools start from the bundled client.** `.mcp.json` runs
+  `node ${CLAUDE_PLUGIN_ROOT}/bin/index.js mcp --agent=claude-code` in place of the server's
+  address. The address needed a sign-in of its own, which Claude Code could not complete against
+  the server. The bundled client uses the sign-in that `connect` makes, and answers with the
+  command to run when there is none. It needs a bundle of capture 0.19.0 or later: an earlier one
+  has no `mcp` command.
 - **The rules text teaches the new read tools (MCP PR2).** The read section names `explain_code`,
   `find_conversations` and `read_conversation` in place of the three read tools the server retired,
   keeps `commit_coverage` and `diff_conversation`, and adds: the edit-time sentence ("Before changing

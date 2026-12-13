@@ -21,8 +21,8 @@ The driver:
 
 1. Parses the current session's Claude Code JSONL transcript into an array of
    record objects.
-2. Reads the OAuth token already stored on disk by the cooperative flow (the
-   same token the MCP server obtained on first login — see the security note).
+2. Reads the sign-in that `vibecommit connect` saves on this machine (see the
+   security note).
 3. Calls the `commit_conversation` MCP tool with the transcript and the
    commit-linkage fields:
    - `commit_sha` — `git rev-parse HEAD`
@@ -103,8 +103,8 @@ enforcement path. The plugin does not ship it.
 
 ## Security note (read before enabling)
 
-This hook **reuses the OAuth token already stored on disk** by the cooperative
-flow. Any process that can run the hook can therefore capture on your behalf.
+This hook **reuses the sign-in that `vibecommit connect` saves on this
+machine**. Any process that can run the hook can therefore capture on your behalf.
 That is acceptable inside a trusted developer or CI environment, but it means
 you should not enable this hook on a machine where untrusted code can trigger
 `Bash`/`PostToolUse`. This is why the path is opt-in and, in VibeCommit's own
