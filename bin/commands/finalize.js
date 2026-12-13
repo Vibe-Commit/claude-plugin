@@ -50,8 +50,8 @@ import { onceRepoSlug, onceStrictRepoSlug } from "../git.js";
 import { confinementRoots, fileSize, sendTimeoutMs, wait } from "../hooks/entry.js";
 import { STALE_MARGIN_MS, claimSessionWriter } from "../hooks/fire_lock.js";
 import { firingSessions, readFirings } from "../firing.js";
-import { identityDigest } from "../identity.js";
-import { REQUEST_TIMEOUT_MS, replayAllUnderLock } from "../replay.js";
+import { recordedAccount, uploadIdentity } from "../upload_account.js";
+import { REQUEST_TIMEOUT_MS, replayAllUnderLock, waitsForAccount } from "../replay.js";
 import { FOLDER_REPOSITORY_FORBIDDEN } from "../policy.js";
 import { LockLostError, dialectIsolates, resolveTargets, stopKeyOf, stopTarget } from "../session_targets.js";
 import { credentialsPath, repoSessionsDir, sessionStatePath } from "../paths.js";
@@ -331,7 +331,7 @@ async function finalizeBody(ctx, argv, releases) {
         const replayUrl = ingestUrl(ctx.env);
         if (replayUrl === null || loadCredential({ env: ctx.env, home: ctx.home }).kind !== "ok")
             return undefined;
-        return { home: ctx.home, env: ctx.env, nodeVersion: ctx.nodeVersion, identity: identityDigest({ url: replayUrl, env: ctx.env }), url: replayUrl };
+        return { home: ctx.home, env: ctx.env, nodeVersion: ctx.nodeVersion, identity: uploadIdentity(ctx.home, { url: replayUrl, env: ctx.env }), url: replayUrl };
     };
     const prepareAnyFolder = async () => {
         if (args.session === null || !SESSION_ID.test(args.session))
@@ -366,6 +366,9 @@ async function finalizeBody(ctx, argv, releases) {
         // `finalize --session S` run inside granted repo B create a B target for a session that never touched B. Which repos a session
         // belongs to comes from the session's own records only; the cwd repo's own close is the ledger-gated branch below.
         const replay = replayConfig();
+        const waits = replay === undefined ? null : waitsForAccount(replay, sessionId);
+        if (waits !== null)
+            return { kind: "other-account", sessionId, account: waits };
         const resolved = await resolveSessionTargets({ home: ctx.home, env: ctx.env, nowMs: ctx.now().getTime(), turnEndCwd: null }, sessionId, transcriptPath, null, releases, {
             ...(replay === undefined ? {} : { replay }),
             ...(held === undefined ? {} : { held }),
@@ -396,11 +399,27 @@ async function finalizeBody(ctx, argv, releases) {
     const rejectedFix = () => envCredentialToken(ctx.env) !== null
         ? { fixLabel: REJECTED.fixLabelEnv, fixes: [COMMANDS.unsetToken] }
         : { fixLabel: FINALIZE.credentialStoppedFix, fixes: [authCommandFor(ctx.env, ctx.selfPath)] };
+    /**
+     * The session waits for another account this machine was signed in to. ⛔ NOTHING IS SENT: `backfill` is the one command that gives a
+     * session to the account signed in now, because there a person chose it.
+     */
+    const otherAccountBlock = (sessionId, account) => {
+        writeLines(ctx.stderr, renderErrorBlock({
+            kind: "bad",
+            code: "FINALIZE_OTHER_ACCOUNT",
+            what: FINALIZE.otherAccount(sessionId, account),
+            why: [FINALIZE.otherAccountWhy(recordedAccount(ctx.home))],
+            fixLabel: FINALIZE.otherAccountFix,
+            fixes: [channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill)],
+        }, ctx.colour));
+        return EXIT.failure;
+    };
     const replayStoppedBlock = (step) => {
-        if (step.kind === "fatal" && step.why === "rejected") {
+        // `account-changed` here is a credential that is not the one saved with the account on record. A new one ends that too.
+        if (step.kind === "fatal" && (step.why === "rejected" || step.why === "account-changed")) {
             writeLines(ctx.stderr, renderErrorBlock({
                 kind: "bad",
-                code: "CREDENTIAL_REJECTED",
+                code: step.why === "rejected" ? "CREDENTIAL_REJECTED" : "FINALIZE_OTHER_ACCOUNT",
                 what: FINALIZE.credentialStopped,
                 why: [],
                 ...rejectedFix(),
@@ -418,6 +437,8 @@ async function finalizeBody(ctx, argv, releases) {
             return busyBlock();
         if (prepared.kind === "replay-stopped")
             return replayStoppedBlock(prepared.step);
+        if (prepared.kind === "other-account")
+            return otherAccountBlock(prepared.sessionId, prepared.account);
         return null;
     };
     let anyFolder = { kind: "none" };
@@ -570,7 +591,11 @@ async function finalizeBody(ctx, argv, releases) {
         // ── U5b: THE SESSION'S RECORDED FIRINGS ARE REPLAYED FIRST, under its lock, before anything asks whether the session exists. After U6 the
         //    hook writes no state file and promotes nothing, so a session the worker has not reached has neither, and `--session` would answer
         //    FINALIZE_UNKNOWN_SESSION for it. A replay that stops early ends the verb here with no `final`. ──
-        const early = await takeSessionLock({ home: ctx.home }, sessionId, releases, replayConfig());
+        const replay = replayConfig();
+        const waits = replay === undefined ? null : waitsForAccount(replay, sessionId);
+        if (waits !== null)
+            return otherAccountBlock(sessionId, waits);
+        const early = await takeSessionLock({ home: ctx.home }, sessionId, releases, replay);
         if (early.kind === "busy")
             return busyBlock();
         if (early.kind === "replay-stopped")

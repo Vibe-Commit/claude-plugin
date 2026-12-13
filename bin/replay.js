@@ -38,6 +38,7 @@ import { sessionFileStem } from "./paths.js";
 import { LockLostError, resolveTargets } from "./session_targets.js";
 import { fileState, loadSessionState } from "./state.js";
 import { gitToplevel } from "./project.js";
+import { isRecordedCredential, otherAccountOf, uploadIdentity } from "./upload_account.js";
 /** The request timeout of the worker (plan §3.12): finite, longer than the slowest request observed (44 s), shorter than undici's own. */
 export const REQUEST_TIMEOUT_MS = 120_000;
 /** How often the worker re-stamps a session lock it holds, from a timer, whatever its request is doing. */
@@ -48,6 +49,22 @@ export const SESSION_BEAT_MS = 15_000;
  * from a timer (`SESSION_BEAT_MS`), so a 120 s request no longer needs a lock that outlives it.
  */
 export const SESSION_LOCK_STALE_MS = 4 * SESSION_BEAT_MS;
+/**
+ * Is the credential just loaded for the queue this process serves? ⛔ Ask AFTER loading it, every round: a switch records the account first
+ * and saves the credential second, so a new credential is never seen with the old identity. A crash between the two leaves the new
+ * account's identity with the old account's credential, which only the credential itself can tell.
+ */
+export function servesThisAccount(cfg, credential) {
+    return uploadIdentity(cfg.home, { url: cfg.url, env: cfg.env }) === cfg.identity && isRecordedCredential(cfg.home, credential);
+}
+/**
+ * The other account a session waits for (`""`: one nobody can name), or null when this machine's credential may send it. The newest firing
+ * decides: a session that went on after the switch belongs to the account it went on under.
+ */
+export function waitsForAccount(cfg, sessionId) {
+    const newest = readFirings(cfg.home, sessionFileStem(sessionId), 0).firings.at(-1)?.firing;
+    return newest === undefined ? null : otherAccountOf(cfg.home, cfg, newest.id);
+}
 /**
  * Run the oldest unconsumed firing of one session for one step.
  *
@@ -186,6 +203,8 @@ async function deliverOne(cfg, read, heartbeat, isLastLine, sealStem) {
     const load = loadCredential({ env: cfg.env, home: cfg.home });
     if (load.kind !== "ok")
         return { kind: "fatal", why: "no-credential" };
+    if (!servesThisAccount(cfg, load.credential))
+        return { kind: "fatal", why: "account-changed" };
     const resolution = resolveTargets({
         home: cfg.home,
         env: cfg.env,

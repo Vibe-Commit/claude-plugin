@@ -27,12 +27,12 @@
  * @provenance vibecommit-mcp src/transport/server.ts — POST /oauth/ingest-credential now mints one, verified
  */
 import { setupState } from "../setup_state.js";
-import { machineCapture } from "../machine_state.js";
+import { choiceSaved, forgetOffer, machineCapture } from "../machine_state.js";
 import { ARGS, AUTH, CONNECT, PICKER, SETUP, COMMANDS, AGENT_HOOKS, COMMIT_HOOK, HELP, PATH_CLASH, REJECTED, DEVICE, RUNTIME, SIGNIN, URLS, relativeAge, } from "../copy/index.js";
 import { dialectFor } from "../agents/registry.js";
 import { TEST_CAPTURE_RECENT_MS } from "../agents/types.js";
-import { clearExclusion, grantProject, grantsUnreadable, isAffirmative, isCaptureAllowed, isLocalSlug, } from "../consent.js";
-import { loadCredential } from "../credential.js";
+import { grantProject, grantsUnreadable, isAffirmative, isCaptureAllowed, isLocalSlug, normalizeSlug, } from "../consent.js";
+import { envTokenSet, loadCredential } from "../credential.js";
 import { EXIT } from "../exit.js";
 import { onceRepoSlug, resolveRepoSlug } from "../git.js";
 import { shownToken } from "../args.js";
@@ -50,9 +50,14 @@ import { isWorking, setupReportLines } from "../setup_report.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { credentialProblem, credentialProblemBlock, rejectedCredentialBlock, replaceableInline } from "./credential_problem.js";
 import { probeCredential } from "./probe.js";
+import { canAsk } from "../terminal.js";
+import { GITHUB_SIGNIN } from "../copy/sign_in.js";
+import { noticeLines } from "./notice.js";
+import { applyTools, chooseTools, nextStep, startTools, toolsExit } from "./agent_tools.js";
+import { endUnasked, folderName, noteSignIn, nothingCaptured, startUnasked } from "./unasked.js";
 import { writeLines } from "./context.js";
 import { connectRetryCommand } from "./connect_retry.js";
-import { signInBeat, signInPreflight } from "./browser_credential.js";
+import { refuseNamedDevice, signInBeat, signInPreflight } from "./browser_credential.js";
 export async function connect(ctx, options = {}, deps = {}) {
     // `TODOS[184]`. Checked first, before the node-floor check below — nothing about `--help` on
     // `connect` carries the "already exposed" urgency `auth`'s own positional refusal does, so first is
@@ -76,6 +81,10 @@ export async function connect(ctx, options = {}, deps = {}) {
         }, ctx.colour));
         return EXIT.usage;
     }
+    if (options.device === true && options.github != null) {
+        const command = (text) => channelCommand(ctx.env, ctx.selfPath, text);
+        return refuseNamedDevice(ctx, "CONNECT_ARGS_CONFLICT", [command(COMMANDS.connectGithub(options.github)), command(COMMANDS.connectDevice)]);
+    }
     // (1) The runtime floor refuses LOUDLY here, unlike in the hook: the user is
     // watching and can act, and D57 §DX11 asks for exactly that asymmetry.
     if (!meetsNodeFloor(ctx.nodeVersion)) {
@@ -98,9 +107,13 @@ export async function connect(ctx, options = {}, deps = {}) {
     // healthy credential is not checked here: a 401 is known only after the probe, and browserCredential checks the queue itself.
     const preflight = connectPreflight(ctx, options);
     if (preflight !== null) {
-        writeLines(ctx.stderr, renderErrorBlock(preflight, ctx.colour));
+        const sandboxed = !canAsk(ctx) && preflight.kind === "bad" && preflight.code === "CREDENTIAL_FOLDER_UNWRITABLE";
+        writeLines(ctx.stderr, renderErrorBlock(sandboxed ? { ...preflight, why: [...preflight.why, GITHUB_SIGNIN.sandbox.home] } : preflight, ctx.colour));
         return EXIT.notConnected;
     }
+    // Agents alone, on a machine that is set up: the run is about them, whatever folder it is in.
+    if (options.agents != null && (options.names ?? []).length === 0 && choiceSaved(ctx.home))
+        return await connectAgents(ctx, options, deps);
     // CR-PRB T12 (4.11): names are the whole choice. Their checks come before anything is read, echoed or asked (DX-3), so a refused
     // name never reaches the scan beat, and the covered path below is not taken for them.
     if (options.names !== undefined && options.names.length > 0)
@@ -126,19 +139,13 @@ export async function connect(ctx, options = {}, deps = {}) {
     // 0.7.0: the same decision the hooks make. A repo that is excluded (`vibecommit off`) is NOT already connected here
     // even when its common-dir consent survives, so it falls through to the disclosure, and only a yes below clears it.
     const slugOf = onceRepoSlug(keys.worktree);
-    if (grantsUnreadable(ctx.home) && !isLocalSlug(slugOf())) {
+    if (isLocalSlug(slugOf()))
+        return await connectLocal(ctx, keys, options, deps, false);
+    if (grantsUnreadable(ctx.home)) {
         writeLines(ctx.stderr, grantsUnreadableBlock(ctx, connectRerunOf(ctx, options)));
         return EXIT.failure;
     }
     if (isCaptureAllowed(ctx.home, keys, slugOf)) {
-        if (isLocalSlug(slugOf())) {
-            // The local: repo keeps the 0.6.0 flow (4.10): its line, the sync, and the ending.
-            writeLines(ctx.stdout, wrap(CONNECT.alreadyConnectedLocal, 2));
-            // Slice 2: a verb that runs on a machine with a credential is where queued changes get delivered (bounded, silent on failure).
-            if (deps.account !== undefined)
-                await (await import("../grants_verb.js")).syncForVerb(ctx, false, deps.account);
-            return await afterConsent(ctx, keys, options, deps, false);
-        }
         writeLines(ctx.stdout, wrap(CONNECT.alreadyConnected(slugOf()), 2));
         // CR-PRB T11 (plan §4.10, C1 = 3F; ENG-30). On a terminal (stdin and stdout), the picker opens with this repo as `this repo`, and
         // its Enter finishes any repair (4.4a). Without one, the repair path below asks nothing and says what it did.
@@ -147,41 +154,68 @@ export async function connect(ctx, options = {}, deps = {}) {
         }
         return await coveredRepairs(ctx, keys, deps, options);
     }
-    if (!isLocalSlug(slugOf())) {
-        return await (await import("./connect_picker.js")).connectPicker(ctx, options, deps, { slug: slugOf(), toplevel: keys.worktree, kind: "repo" }, keys);
+    return await (await import("./connect_picker.js")).connectPicker(ctx, options, deps, { slug: slugOf(), toplevel: keys.worktree, kind: "repo" }, keys);
+}
+/** A machine that has only signed in is still new, for the agents as for the repositories. */
+export const toolsRun = (ctx, options, deps) => startTools(ctx, deps.tools, options.agents ?? null, options.agentFlag ?? null, choiceSaved(ctx.home));
+/** `connect --agents …` on a machine that is set up: those agents get the history tools, and the sign-in they read with is made good. */
+async function connectAgents(ctx, options, deps) {
+    const run = canAsk(ctx) ? null : startUnasked(options);
+    const tools = toolsRun(ctx, options, deps);
+    if (tools !== null)
+        await chooseTools(ctx, tools, "no");
+    await applyTools(ctx, tools);
+    const got = await obtainCredential(ctx, deps, options, undefined, { renew: await renewalWanted(ctx, options, deps) });
+    if (run !== null)
+        noteSignIn(run, got);
+    return endOn(ctx, got.kind === "exit" ? got.code : EXIT.ok, tools, run, options);
+}
+/** The last lines of a run that has done its work: what to ask an agent next, after what an agent's own run has to pass on. */
+function endOn(ctx, code, tools, run, options) {
+    if (run !== null)
+        return endUnasked(ctx, run, false, code, tools);
+    if (options.noBackfill === true)
+        forgetOffer(ctx.home);
+    const next = code === EXIT.ok ? (nextStep(ctx, tools) ?? nothingCaptured(ctx, null)) : null;
+    if (next !== null)
+        writeLines(ctx.stdout, ["", ...wrap(next, 2)]);
+    return toolsExit(code, tools);
+}
+/** `connect` in a repository with no remote: the 0.6.0 flow, one clone by its folder. `named`: the person or the agent typed `connect .`. */
+async function connectLocal(ctx, keys, options, deps, named) {
+    const run = canAsk(ctx) ? null : startUnasked(options);
+    const tools = toolsRun(ctx, options, deps);
+    const asks = named && tools?.setUp === true ? "no" : "yes";
+    if (isCaptureAllowed(ctx.home, keys, onceRepoSlug(keys.worktree))) {
+        // The local: repo keeps the 0.6.0 flow (4.10): its line, the sync, and the ending.
+        writeLines(ctx.stdout, wrap(CONNECT.alreadyConnectedLocal, 2));
+        // Slice 2: a verb that runs on a machine with a credential is where queued changes get delivered (bounded, silent on failure).
+        if (deps.account !== undefined)
+            await (await import("../grants_verb.js")).syncForVerb(ctx, false, deps.account);
+        if (tools !== null && !(await chooseTools(ctx, tools, asks)))
+            return cancelled(ctx);
+        return endOn(ctx, await afterConsent(ctx, keys, options, deps, false, run === null ? undefined : null, run, false, tools), tools, run, options);
     }
-    // ENG-31 (CR-PRB T13b): a terminal stdin with a piped stdout refuses before the disclosure and before any question (plan 4.5). A piped
-    // stdin keeps the stdin refusal below, after the disclosure, as it was.
-    if (ctx.stdinIsTty && ctx.stdout.isTTY !== true) {
-        writeLines(ctx.stderr, renderErrorBlock({
-            kind: "bad",
-            code: "CONSENT_NEEDS_TTY",
-            what: CONNECT.outputNotTerminalWhat,
-            why: [CONNECT.outputNotTerminalWhy, ARGS.nothingRead],
-            fixLabel: CONNECT.outputNotTerminalFix,
-            fixes: [connectRetryCommand(ctx.env, ctx.selfPath, [], options)],
-        }, ctx.colour));
-        return EXIT.usage;
+    // Nobody to ask. Naming the folder is the yes, and so is running this here on a machine that was never set up.
+    if (run !== null) {
+        if (!named && choiceSaved(ctx.home)) {
+            run.leftOut = { name: folderName(keys.worktree, ctx.home), add: HERE, turnedOff: false };
+            const got = await obtainCredential(ctx, deps, options, undefined, { renew: await renewalWanted(ctx, options, deps) });
+            noteSignIn(run, got);
+            await applyTools(ctx, tools);
+            return endOn(ctx, got.kind === "exit" ? got.code : EXIT.ok, tools, run, options);
+        }
+        grantProject(ctx.home, keys.consent, ctx.now());
+        run.added.push({ name: folderName(keys.worktree, ctx.home), off: "" });
+        if (tools !== null)
+            await chooseTools(ctx, tools, asks);
+        // ⛔ No session goes up without a yes: the newest one here may be an earlier one, or another agent's.
+        return endOn(ctx, await afterConsent(ctx, keys, options, deps, true, null, run, false, tools), tools, run, options);
     }
+    if (tools !== null && !(await chooseTools(ctx, tools, asks)))
+        return cancelled(ctx);
     // (3) The disclosure, then the gate. A repo with no remote: the 0.6.0 screen, under its own heading (D35).
     writeLines(ctx.stdout, disclosure(ctx, false));
-    // (4) Non-TTY REFUSES. A consent prompt that proceeds when nobody can answer
-    // it is not a consent prompt (D65 §DR7). Exit 2 — DESIGN.md §13.7 names this
-    // case explicitly, so it is a usage error and not a failure.
-    if (!ctx.stdinIsTty) {
-        writeLines(ctx.stderr, renderErrorBlock({
-            kind: "bad",
-            code: "CONSENT_NEEDS_TTY",
-            what: CONNECT.nonInteractiveWhat,
-            why: [CONNECT.nonInteractiveWhy],
-            // PR 6 item 6: names the folder the user is to run it in, cut from the LEFT to fit the line (§13.4).
-            fixLabel: CONNECT.nonInteractiveFix(truncatePath(terminalSafe(tildePath(keys.worktree, ctx.home)), 46)),
-            // 0.17.5 (P6 ruling on 5b): the command as typed, as the same code's terminal-stdout refusal above prints it. No names reach this
-            // path (they returned through `connectNamed`), so the tokens are `[]`; the flags passed the shared check.
-            fixes: [connectRetryCommand(ctx.env, ctx.selfPath, [], options)],
-        }, ctx.colour));
-        return EXIT.usage;
-    }
     // ⛔ Codex rvprb #4 (plan 4.8: CEO-12 / ENG-4 applied to `local:`): the test capture's transcript is located ONCE, here, before the question,
     // with the picker's rules (`pinTestTranscript`). The question names the check when a fresh one exists, and the send after the yes uses
     // exactly this file, up to the size pinned here. `--no-backfill` pins nothing and names nothing.
@@ -201,17 +235,9 @@ export async function connect(ctx, options = {}, deps = {}) {
         // Declining is a successful consent flow, not a failure. Exit 0 (§13.7).
         return EXIT.ok;
     }
-    // A yes is the ONLY thing that lifts an exclusion: `off` recorded the slug, and the disclosure above was shown again.
-    // ⛔ `grants.json` FIRST, THE COMMON-DIR CONSENT SECOND (VR #28, on merged #73). `clearExclusion` refuses to touch a file it
-    // cannot read BEFORE it writes anything, so a race with an edit of `grants.json` since the check above stops here with
-    // nothing written — which keeps "Nothing was changed." true. The other order had already written `projects.json`.
-    // A repo with no remote has no slug to exclude and is exempt from an unreadable file (`isCaptureAllowed`), so it skips this.
-    if (!isLocalSlug(slugOf()) && clearExclusion(ctx.home, slugOf()) === "unreadable") {
-        writeLines(ctx.stderr, grantsUnreadableBlock(ctx, connectRerunOf(ctx, options)));
-        return EXIT.failure;
-    }
+    // A repository with no remote has no slug, so `grants.json` holds no exclusion to lift.
     grantProject(ctx.home, keys.consent, ctx.now());
-    return await afterConsent(ctx, keys, options, deps, true, pinned);
+    return endOn(ctx, await afterConsent(ctx, keys, options, deps, true, pinned, null, true, tools), tools, null, options);
 }
 /**
  * CR-PRB T12 (plan §4.11): `connect owner/repo | owner/…`. Each name is checked with the one validator (`checkName`, picker.ts). A
@@ -224,6 +250,8 @@ async function connectNamed(ctx, tokens, options, deps) {
     const verb = "connect"; // an identifier, not a literal, at the writer: `copy-inline-literals` follows argument positions
     const named = [];
     for (const token of tokens) {
+        if (token === HERE)
+            continue;
         const check = checkName(token);
         if (!check.ok) {
             // DX-2: the last line is runnable. The corrected command where the token has one, else `--help`. A bare word gets `--help`,
@@ -253,20 +281,6 @@ async function connectNamed(ctx, tokens, options, deps) {
         }, ctx.colour));
         return EXIT.usage;
     }
-    // ENG-31: a run that asks needs a terminal on stdin AND stdout. The fix line is the exact command, with the names and every
-    // accepted argument given (DX-23), so an agent can relay it as it is. A piped stdout names the output; a piped stdin names the choice.
-    if (!ctx.stdinIsTty || ctx.stdout.isTTY !== true) {
-        const stdinPiped = !ctx.stdinIsTty;
-        writeLines(ctx.stderr, renderErrorBlock({
-            kind: "bad",
-            code: "CONSENT_NEEDS_TTY",
-            what: stdinPiped ? CONNECT.pickerNonInteractiveWhat : CONNECT.outputNotTerminalWhat,
-            why: stdinPiped ? [CONNECT.pickerNonInteractiveWhy] : [CONNECT.outputNotTerminalWhy, ARGS.nothingRead],
-            fixLabel: stdinPiped ? CONNECT.pickerNonInteractiveFix : CONNECT.outputNotTerminalFix,
-            fixes: [namedCommand(ctx, tokens, options)],
-        }, ctx.colour));
-        return EXIT.usage;
-    }
     const keys = resolveProjectKeys(ctx.cwd);
     let here = null;
     if (keys !== null) {
@@ -274,7 +288,27 @@ async function connectNamed(ctx, tokens, options, deps) {
         if (!isLocalSlug(slug))
             here = { slug, toplevel: keys.worktree, kind: atHome(ctx) ? "folder" : "repo" };
     }
+    if (tokens.includes(HERE)) {
+        if (here !== null)
+            named.push({ token: here.slug, kind: "repo", key: normalizeSlug(here.slug) });
+        else if (atHome(ctx))
+            return refuseHere(ctx, CONNECT.hereIsHome);
+        else if (keys === null)
+            named.push({ token: folderName(realpathSync(ctx.cwd), ctx.home), kind: "folder", key: realpathSync(ctx.cwd) });
+        // One clone by its folder is a flow of its own, with nothing to add other names to.
+        else if (tokens.length > 1)
+            return refuseHere(ctx, CONNECT.hereGoesAlone);
+        else
+            return await connectLocal(ctx, keys, options, deps, true);
+    }
     return await (await import("./connect_picker.js")).connectPicker(ctx, options, deps, here, keys, named);
+}
+/** `connect .`: the folder the command runs in. The only path `connect` takes, for a folder that has no `owner/repo` to name. */
+export const HERE = ".";
+function refuseHere(ctx, why) {
+    const verb = "connect"; // an identifier, not a literal, at the writer: `copy-inline-literals` follows argument positions
+    writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "UNRECOGNIZED_ARGUMENT", what: ARGS.unrecognizedWhat(HERE, verb), why: [why, ARGS.nothingRead], fixLabel: ARGS.fixLabel, fixes: [channelCommand(ctx.env, ctx.selfPath, ARGS.helpCommand(verb))] }, ctx.colour));
+    return EXIT.usage;
 }
 /** The command a names refusal repeats: `connect`, the names, then every accepted argument the run was given (DX-23). `--typed` is left out. */
 function namedCommand(ctx, tokens, options) {
@@ -322,31 +356,20 @@ async function coveredRepairs(ctx, keys, deps, options) {
         setupBeatStart(ctx, true);
         agentHookBeat(ctx, connectCmd, installOneCommitHook(ctx, keys.worktree), true);
     }
-    const load = loadCredential({ env: ctx.env, home: ctx.home });
-    if (unauthorized && load.kind === "ok") {
-        writeLines(ctx.stderr, rejectedCredentialBlock({ home: ctx.home, fingerprint: credentialFingerprint(load.credential), nowMs: ctx.now().getTime(), authCommand: connectCmd, source: load.credential.source, colour: ctx.colour, standing: false }));
-        return EXIT.notConnected;
-    }
-    if (load.kind !== "ok" && load.kind !== "absent") {
-        writeLines(ctx.stderr, credentialProblem(load, ctx.colour, connectCmd));
-        return EXIT.notConnected;
-    }
-    const noCredential = setup.kind === "checked" ? setup.noCredential : load.kind === "absent";
-    if (noCredential || unauthorized) {
-        writeLines(ctx.stderr, renderErrorBlock({ kind: "warn", what: CONNECT.credentialNeededWhat, why: [CONNECT.credentialNeededWhy], fixLabel: CONNECT.coveredSignInFixLabel, fixes: [connectCmd] }, ctx.colour));
-        return EXIT.notConnected;
-    }
-    if (load.kind === "ok") {
-        const probe = await probeCredential(ctx, load.credential, deps.fetch);
-        if (probe.kind === "unauthorized") {
-            writeLines(ctx.stderr, rejectedCredentialBlock({ home: ctx.home, fingerprint: credentialFingerprint(load.credential), nowMs: ctx.now().getTime(), authCommand: connectCmd, source: load.credential.source, colour: ctx.colour, standing: false }));
-            return EXIT.notConnected;
-        }
-    }
-    return EXIT.ok;
+    // Here with a person too, when the output goes to a file: they can be asked, and the list of repositories can't be drawn.
+    const tools = toolsRun(ctx, options, deps);
+    if (tools !== null && !(await chooseTools(ctx, tools, "yes")))
+        return cancelled(ctx);
+    await applyTools(ctx, tools);
+    const run = startUnasked(options);
+    const got = await obtainCredential(ctx, deps, options, "repos", { renew: await renewalWanted(ctx, options, deps) });
+    noteSignIn(run, got);
+    if (run.signedInAs !== null && deps.account !== undefined)
+        await (await import("../grants_verb.js")).syncForVerb(ctx, false, deps.account, { unasked: true });
+    return endOn(ctx, got.kind === "exit" ? got.code : EXIT.ok, tools, canAsk(ctx) ? null : run, options);
 }
 /** Is the working folder the home directory? Realpaths, so a symlinked home still matches; any failure is "no". */
-function atHome(ctx) {
+export function atHome(ctx) {
     if (ctx.home === "")
         return false;
     try {
@@ -406,13 +429,17 @@ async function afterConsent(ctx, keys, options, deps,
 /** This run added the repo (the consent just written): only then may the test capture check it (ENG-4). */
 addedNow, 
 /** Codex rvprb #4: the transcript pinned before the consent question. Undefined (a repo already on) means "locate now". */
-pinned) {
+pinned, 
+/** Where a run nobody could be asked in keeps what it did, for the lines it ends on. */
+unasked = null, noticeShown = false, tools = null) {
     // ⛔ THE HOOKS BEFORE THE CREDENTIAL (ENG-24; plan §4.4a). The commit hook and the agent hooks are written before any sign-in
     // request, so a sign-in that fails leaves them in place, and a hook run then returns the `not_connected` notice.
     // T8b (4.2): the one beat, the commit row and the agent rows, in one report.
     setupBeatStart(ctx, true);
     agentHookBeat(ctx, connectRerunOf(ctx, options), installOneCommitHook(ctx, keys.worktree), true);
-    if (options.signIn === true) {
+    await applyTools(ctx, tools);
+    const renew = await renewalWanted(ctx, options, deps);
+    if (options.signIn === true && !renew) {
         // `G8a`: `verify` — a session file that loads but that the server refuses to renew is expired,
         // and "already signed in" over it was the bug.
         // 0.17.1 D1: the hooks are written, so a failed beat says what it left behind (`signInLeftBehind`), not "Nothing was changed".
@@ -429,7 +456,14 @@ pinned) {
             return code;
         }
     }
-    return await credentialBeat(ctx, keys, deps, options, addedNow, pinned);
+    const got = await obtainCredential(ctx, deps, options, undefined, { renew, noticeShown });
+    if (unasked !== null)
+        noteSignIn(unasked, got);
+    if (got.kind === "exit") {
+        writeLines(ctx.stdout, localSetupLines(ctx, connectRerunOf(ctx, options)));
+        return got.code;
+    }
+    return await captureBeat(ctx, keys, got.credential, got.unconfirmed, options, addedNow, pinned, tools);
 }
 /**
  * CR-PRB T9b-2b (4.4a): the `local:` path's ending says setup is unfinished when branch (a) holds after its sign-in failed. Empty
@@ -492,30 +526,30 @@ export function disclosure(ctx, picker) {
         // readable source and is not dressed up as it (D65 §DR7).
         `  ${CONNECT.consentBundleLabel.padEnd(gutter)}${paint(ctx.colour, "accent", URLS.pluginBundle)}`,
         "",
+        // The settled notice, after the text about what is uploaded and before the question.
+        ...noticeLines(ctx.colour),
+        "",
     ];
 }
 /**
- * The credential beat.
- *
- * `CR-025` replaces this with the real ending: capture the current session and
- * print the live `/app/commits/<sha>` URL. It also owns the PATH-clash check —
- * the npm package `vibecommit` (a different project) installs a bin of the same
- * name, and on npm >= 7 the clash surfaces as EEXIST during the first install of
- * exactly the population that installs commit tooling.
+ * Does this run make the sign-in again though the machine can upload? Yes when reading has ended or is about to, when the sign-in is from
+ * before machines were recorded, with `--sign-in`, and when `--github` names another account. Only where the server can renew it.
  */
-async function credentialBeat(ctx, keys, deps, options = {}, addedNow = false, pinned) {
-    const got = await obtainCredential(ctx, deps, options);
-    if (got.kind === "exit") {
-        writeLines(ctx.stdout, localSetupLines(ctx, connectRerunOf(ctx, options)));
-        return got.code;
-    }
-    return await captureBeat(ctx, keys, got.credential, got.unconfirmed, options, addedNow, pinned);
+export async function renewalWanted(ctx, options, deps) {
+    if (deps.browser === undefined || options.device === true || envTokenSet(ctx.env))
+        return false;
+    const { renewalDue } = await import("./renewal.js");
+    return await renewalDue(ctx, { github: options.github ?? null, asked: options.signIn === true, fetch: deps.fetch ?? fetch });
+}
+/** Does `--github` name an account this machine is not signed in to? */
+async function switches(ctx, options) {
+    return options.github != null && (await import("./renewal.js")).namesAnother(ctx.home, options.github);
 }
 /**
  * Get a credential this machine can send with — the beat both endings share (the 0.6.0 one and the picker's).
  * `scope: "repos"` is the picker path: the workspace question names the repos chosen, not the machine (D7 · 3A).
  */
-export async function obtainCredential(ctx, deps, options = {}, scope) {
+export async function obtainCredential(ctx, deps, options = {}, scope, given = {}) {
     const load = loadCredential({ env: ctx.env, home: ctx.home });
     if (load.kind === "ok") {
         // ⛔ ASK THE SERVER BEFORE SENDING — `R12` (D13 = A), G1. `connect` used to send whatever loaded
@@ -526,17 +560,17 @@ export async function obtainCredential(ctx, deps, options = {}, scope) {
         if (probe.kind === "unauthorized") {
             // T10 (plan 4.12, row 2): a 401'd FILE credential is replaced inline by a person at a terminal. An env token is never replaced
             // (VIBECOMMIT_TOKEN wins over everything), so it keeps today's block with today's `auth` fix.
-            const browser = inlineBrowser(ctx, deps);
-            if (!envTokenSet(ctx) && browser !== null) {
+            const browser = inlineBrowser(deps);
+            if (!envTokenSet(ctx.env) && browser !== null) {
                 writeLines(ctx.stderr, renderErrorBlock({ kind: "warn", what: CONNECT.noLongerAccepted, why: [] }, ctx.colour));
-                return await replaceInline(ctx, browser, options, scope);
+                return await replaceInline(ctx, browser, options, scope, given);
             }
             writeLines(ctx.stderr, rejectedCredentialBlock({
                 home: ctx.home,
                 fingerprint: credentialFingerprint(load.credential),
                 nowMs: ctx.now().getTime(),
                 // 0.17.5 (P6 ruling on 5b, closing the class): the file's fix is connect as typed, as :790's faulty file is; the env arm keeps A2's.
-                authCommand: envTokenSet(ctx) ? authCommandFor(ctx.env, ctx.selfPath) : connectRerunOf(ctx, options),
+                authCommand: envTokenSet(ctx.env) ? authCommandFor(ctx.env, ctx.selfPath) : connectRerunOf(ctx, options),
                 source: load.credential.source,
                 colour: ctx.colour,
                 standing: false,
@@ -546,23 +580,39 @@ export async function obtainCredential(ctx, deps, options = {}, scope) {
         // Only a 401 proves the credential dead. A 5xx, a 404 from a server that predates the route, a
         // timeout or a network error says nothing about it — and "a blip is not a failed install" is the
         // rule `captureBeat` already keeps for the send. So: today's ending, plus one muted line.
-        return { kind: "credential", credential: load.credential, unconfirmed: probe.kind === "unavailable" };
+        const current = { kind: "credential", credential: load.credential, unconfirmed: probe.kind === "unavailable" };
+        const switching = !envTokenSet(ctx.env) && (await switches(ctx, options));
+        // A switch is asked for by name, so a server that can't do it is asked anyway, and says so.
+        if ((given.renew !== true && !switching) || deps.browser === undefined)
+            return current;
+        const renewed = await deps.browser(ctx, "connect", {
+            ...(scope === undefined ? {} : { scope }),
+            ...signInOptions(options, given),
+            renewal: true,
+            connectPath: { rerun: connectRerunOf(ctx, options), replacing: false, grantsWritten: false },
+        });
+        if (renewed.kind === "saved")
+            return signedIn(renewed);
+        // The sign-in has said why it stopped. Uploads go on with the credential that still works, unless this run was about another account.
+        if (!switching)
+            return renewed.kind === "waiting" ? { ...current, waiting: "renewal" } : current;
+        if (renewed.kind === "waiting")
+            return { kind: "exit", code: EXIT.notConnected, waiting: "renewal" };
+        return { kind: "exit", code: renewed.kind === "declined" ? EXIT.failure : EXIT.notConnected };
     }
-    // ⛔ ONLY FOR `absent`, AND ONLY WITH A HUMAN AT THE TERMINAL (`CR-226`).
-    //   - `absent`: a credential that is present but wrong-class, unreadable or
-    //     insecure is a FAULT, named first. T10 (plan 4.12 row 3, reversing D206
-    //     §5) replaces a faulty FILE inline below, after its block; an insecure
-    //     file and an env token keep their fix.
-    //   - `stdinIsTty`: a wrapper or a CI job runs `connect` too, and a browser
-    //     opened there waits five minutes for nobody. The old warning is the
-    //     right answer for them, and it is what they still get.
-    if (load.kind === "absent" && ctx.stdinIsTty && deps.browser !== undefined) {
+    // ⛔ ONLY FOR `absent`: a credential that is present but wrong-class, unreadable or insecure is a FAULT, named first. T10 (plan 4.12 row 3,
+    // reversing D206 §5) replaces a faulty FILE inline below, after its block; an insecure file and an env token keep their fix. With nobody
+    // at a terminal the sign-in still runs: an SSH key needs nobody, and a browser is waited for in the background.
+    if (load.kind === "absent" && deps.browser !== undefined) {
         const minted = await deps.browser(ctx, "connect", {
             device: options.device === true,
             ...(scope === undefined ? {} : { scope }),
+            ...signInOptions(options, given),
             connectPath: { rerun: connectRerunOf(ctx, options), deviceRerun: connectRerunOf(ctx, { ...options, device: true }), replacing: false, grantsWritten: grantsWritten(ctx) },
         });
         if (minted.kind === "saved") {
+            if (minted.signedInAs !== undefined)
+                return signedIn(minted);
             savedBlock(ctx, minted.notes ?? []);
             // Already probed by the mint (`finishMint`), so no second probe here.
             return { kind: "credential", credential: minted.credential, unconfirmed: false };
@@ -570,6 +620,8 @@ export async function obtainCredential(ctx, deps, options = {}, scope) {
         // Declined at the replace confirmation: the reason is already on screen, and the user said NO.
         if (minted.kind === "declined")
             return { kind: "exit", code: EXIT.failure };
+        if (minted.kind === "waiting")
+            return stillWaiting(minted);
         // T10 (F-A3): a failed sign-in printed its own block on stderr (the SIGNIN error, or the mint's DX-7 block). Print nothing more.
         return { kind: "exit", code: EXIT.notConnected };
     }
@@ -578,16 +630,16 @@ export async function obtainCredential(ctx, deps, options = {}, scope) {
     // insecure file keep today's block (a `chmod` for the file, and for the env token the variable). 0.17.3 (P6 ruling): so does a file that
     // could not be READ (refused, not a file, a closed or unchecked folder, a failed read): it may hold a live credential a `chmod` restores.
     if (load.kind !== "absent") {
-        const browser = inlineBrowser(ctx, deps);
-        if (envTokenSet(ctx) || browser === null || !replaceableInline(load)) {
+        const browser = inlineBrowser(deps);
+        if (envTokenSet(ctx.env) || browser === null || !replaceableInline(load)) {
             // 0.17.5 (P6 ruling on 5b): connect's re-run as typed (`connectRerunOf`; the names were checked before any credential is read).
-            writeLines(ctx.stderr, credentialProblem(load, ctx.colour, envTokenSet(ctx) ? authCommandFor(ctx.env, ctx.selfPath) : connectRerunOf(ctx, options)));
+            writeLines(ctx.stderr, credentialProblem(load, ctx.colour, envTokenSet(ctx.env) ? authCommandFor(ctx.env, ctx.selfPath) : connectRerunOf(ctx, options)));
             return { kind: "exit", code: EXIT.notConnected };
         }
         const { fixLabel: _fixLabel, fixes: _fixes, ...faultWithoutFix } = credentialProblemBlock(load, connectCommandOf(ctx));
         writeLines(ctx.stderr, renderErrorBlock(faultWithoutFix, ctx.colour));
         writeLines(ctx.stderr, wrap(CONNECT.replacingIt, 2));
-        return await replaceInline(ctx, browser, options, scope);
+        return await replaceInline(ctx, browser, options, scope, given);
     }
     // A machine with no credential and no inline sign-in (no terminal, or no browser): nothing was tried, so the block names connect.
     signInFailedBlock(ctx, options);
@@ -599,7 +651,7 @@ export async function obtainCredential(ctx, deps, options = {}, scope) {
  */
 function connectPreflight(ctx, options) {
     const loaded = loadCredential({ env: ctx.env, home: ctx.home });
-    const queue = !envTokenSet(ctx) && (loaded.kind !== "ok" || options.signIn === true);
+    const queue = !envTokenSet(ctx.env) && (loaded.kind !== "ok" || options.signIn === true);
     const result = signInPreflight(ctx.home, {
         queue,
         fixCommand: connectCommandOf(ctx),
@@ -607,15 +659,18 @@ function connectPreflight(ctx, options) {
     });
     return result.kind === "refused" ? result.block : null;
 }
-/**
- * T10 (plan 4.12): `connect` signs in inline only with a person at a terminal and a browser. Without either, today's blocks print.
- */
-function inlineBrowser(ctx, deps) {
-    return ctx.stdinIsTty && deps.browser !== undefined ? deps.browser : null;
+/** `--github` and whether the notice was shown, as the sign-in takes them (exactOptionalPropertyTypes). */
+function signInOptions(options, given) {
+    return { ...(options.github == null ? {} : { github: options.github }), ...(given.noticeShown === true ? { noticeShown: true } : {}) };
 }
-/** T10: `VIBECOMMIT_TOKEN` is set. A sign-in cannot replace an environment variable, so connect never mints over it (4.12, P6). */
-function envTokenSet(ctx) {
-    return (ctx.env.VIBECOMMIT_TOKEN ?? "").trim() !== "";
+/** A sign-in through GitHub: it has printed its own confirmation, and the server has just answered for the credential. */
+function signedIn(saved) {
+    return { kind: "credential", credential: saved.credential, unconfirmed: false, ...(saved.signedInAs === undefined ? {} : { signedInAs: saved.signedInAs }) };
+}
+const stillWaiting = ({ firstTime }) => ({ kind: "exit", code: EXIT.notConnected, waiting: firstTime ? "first" : "renewal" });
+/** T10 (plan 4.12): `connect`'s own sign-in. Left out by a caller that has none (`ConnectDeps.browser`), today's blocks print. */
+function inlineBrowser(deps) {
+    return deps.browser ?? null;
 }
 /** T10: connect's own command through the channel (`finishMint`'s `rerun` and every re-run line on connect's path). */
 function connectCommandOf(ctx) {
@@ -623,7 +678,7 @@ function connectCommandOf(ctx) {
 }
 /**
  * 0.17.5 item 5b (P6 scope): the re-run a sign-in on connect's path prints, as typed: the names and every accepted argument
- * (`connectRetryCommand`, the CONSENT_NEEDS_TTY and names refusals' builder). It printed plain `connect`, which drops `--device` (on a
+ * (`connectRetryCommand`, the names refusals' builder). It printed plain `connect`, which drops `--device` (on a
  * desktop that takes the browser route, not the code sign-in that failed), the names and `--no-backfill`.
  */
 export function connectRerunOf(ctx, options) {
@@ -634,7 +689,7 @@ export function connectRerunOf(ctx, options) {
  * and the re-run line is connect's. `grantsWritten` is computed at the call (`grantsWritten`), and `writeAhead` records the new credential
  * for revoking the moment it is handed over (Amendment 1).
  */
-async function replaceInline(ctx, browser, options, scope) {
+async function replaceInline(ctx, browser, options, scope, given) {
     // Amendment 1 (T10): the fresh credential is written ahead for the whole question. The builder lives in connect_account.ts, which imports
     // this module, so it is a DYNAMIC import here: a static one would be a cycle and would put connect_account on every process's load path.
     const { writeAheadHold, printUnrecorded } = await import("./connect_account.js");
@@ -642,6 +697,7 @@ async function replaceInline(ctx, browser, options, scope) {
     const minted = await browser(ctx, "connect", {
         device: options.device === true,
         ...(scope === undefined ? {} : { scope }),
+        ...signInOptions(options, given),
         connectPath: {
             rerun: connectRerunOf(ctx, options),
             deviceRerun: connectRerunOf(ctx, { ...options, device: true }),
@@ -651,12 +707,16 @@ async function replaceInline(ctx, browser, options, scope) {
         },
     });
     if (minted.kind === "saved") {
+        if (minted.signedInAs !== undefined)
+            return signedIn(minted);
         savedBlock(ctx, minted.notes ?? []);
         return { kind: "credential", credential: minted.credential, unconfirmed: false };
     }
     // The No at the replace question: the reason (and the DX-7 line) is already on screen, and the user said NO.
     if (minted.kind === "declined")
         return { kind: "exit", code: EXIT.failure };
+    if (minted.kind === "waiting")
+        return stillWaiting(minted);
     // Amendment 1: the write-ahead row could not be written, so the new credential was revoked in memory and nothing was saved.
     if (minted.kind === "unrecorded") {
         printUnrecorded(ctx, written.refusal(), minted.revoked, { rerun: connectRerunOf(ctx, options), which: "replace" });
@@ -834,7 +894,7 @@ unconfirmed, options,
 /** This run added the repo; a repo already on is not re-checked (ENG-4). */
 addedNow, 
 /** The transcript pinned before the consent question (Codex rvprb #4). Undefined means "locate now" (a repo already on). */
-pre) {
+pre, tools = null) {
     // ⚠ EVERY USE BELOW BUT ONE IS THE TOPLEVEL ROLE — locating the transcript,
     // the `repoKey` binding, the slug, the hook install and the copy the user
     // reads. The exception is the redaction root set at `readSpan`, which takes
@@ -914,6 +974,8 @@ pre) {
     // index otherwise: a missing, malformed, stalled or `nothing-to-send` delivery all land on the index,
     // and never on `/conversations/undefined`. `conversationId` is only ever set on an `ok` attempt.
     const conversationId = delivery?.kind === "attempted" ? delivery.conversationId : undefined;
+    if (conversationId !== undefined)
+        tools?.uploaded.push({ agent: dialectFor(ctx.agentId).id, where: folderName(projectKey, ctx.home), atMs: ctx.now().getTime() });
     writeLines(ctx.stdout, [
         "",
         ...wrap(`${CONNECT.capturing} ${CONNECT.doneHeading}`, 2),

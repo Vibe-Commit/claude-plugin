@@ -12,9 +12,10 @@ import { isAffirmative } from "../consent.js";
 import { authCommandFor } from "../install.js";
 import { CONNECT, REPLACE, RETIRE, AUTH } from "../copy/index.js";
 import { loadedFingerprints, metaFor, recordCredentialMeta } from "../credential_meta.js";
-import { saveCredential } from "../credential.js";
+import { loadCredential, saveCredential } from "../credential.js";
 import { REVOKE_TIMEOUT_MS, retireCredential, selfRevokeCredential, selfRevokeOutcome } from "../oauth/retire.js";
 import { terminalSafe } from "../printable.js";
+import { recordUploadAccount } from "../upload_account.js";
 import { credentialFingerprint } from "../post.js";
 import { paint, labelled, renderErrorBlock, truncateMiddle, wrap, WRAP_COLUMNS, LABEL_GUTTER } from "../term.js";
 import { writeLines } from "./context.js";
@@ -135,6 +136,27 @@ function replacedWarnLines(ctx, was, now) {
         ? REPLACE.replacedUnknown(old)
         : REPLACE.replacedOther(old, `@${truncateMiddle(terminalSafe(now), HANDLE_MAX)}`);
     return renderErrorBlock({ kind: "warn", what, why: [] }, ctx.colour);
+}
+/**
+ * Save a credential for the account it belongs to: the account FIRST, so a running upload worker can never use the new credential for the
+ * old account's queue (`upload_account.ts`). `account: null` is a credential nobody could name: it gets a queue of its own, and what
+ * already waits for somebody else goes on waiting.
+ */
+export function saveForAccount(ctx, credential, account, prior) {
+    const replaced = loadCredential({ env: {}, home: ctx.home });
+    const previous = replaced.kind === "absent"
+        ? undefined
+        : replaced.kind === "ok"
+            ? ((prior?.who.kind === "ok" ? prior.who.account : null) ?? metaFor(ctx.home, credentialFingerprint(replaced.credential))?.account ?? null)
+            : null;
+    const putBack = recordUploadAccount(ctx.home, { account, fingerprint: credentialFingerprint(credential), previous });
+    try {
+        saveCredential(ctx.home, credential);
+    }
+    catch (error) {
+        putBack();
+        throw error;
+    }
 }
 /**
  * Everything between "the server minted a credential" and "this machine has it" — shared by the
@@ -282,15 +304,16 @@ export async function finishMint(ctx, input) {
         return { kind: "unrecorded", revoked: revoked.kind === "retired" || revoked.kind === "gone" };
     }
     // y — or no question was called for. A held credential (`g`) is NOT written here: the caller writes it after ITS yes.
+    const account = (fresh.kind === "ok" ? fresh.account : null) ?? facts.account;
     if (input.hold === undefined)
-        saveCredential(ctx.home, minted);
+        saveForAccount(ctx, minted, account, prior);
     // Kept: the row goes only AFTER the save (T10 B3). A save that throws leaves the row, so the credential stays recorded.
     input.writeAhead?.release(minted);
     recordCredentialMeta(ctx.home, credentialFingerprint(minted), {
         expires_at: fresh.kind === "ok" ? fresh.expiresAt ?? facts.expiresAt : facts.expiresAt,
         credential_id: fresh.kind === "ok" ? fresh.credentialId : facts.credentialId,
         org_id: fresh.kind === "ok" ? fresh.orgId : null,
-        account: fresh.kind === "ok" ? fresh.account ?? facts.account : facts.account,
+        account,
         seen_at: ctx.now().toISOString(),
     }, loadedFingerprints(ctx.home, ctx.env));
     const notes = [];

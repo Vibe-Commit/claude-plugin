@@ -34,11 +34,12 @@ export const ERROR_CODES = {
     NOT_CONNECTED: { summary: "This repository is not allowed to be captured." },
     NO_CREDENTIAL: { summary: "This machine has no ingest credential." },
     GRANTS_UNREADABLE: { summary: "The grants file exists but cannot be read, so capture is stopped." },
-    CONSENT_NEEDS_TTY: { summary: "Consent needs a person at a terminal." },
-    BACKFILL_NEEDS_TTY: { summary: "Backfill asks a question that needs a person at a terminal." },
+    // Both retired: where nobody can be asked, running the command is the yes (`terminal.ts`). Released versions still print them.
+    CONSENT_NEEDS_TTY: { summary: "Consent needs a person at a terminal.", retired: true },
+    BACKFILL_NEEDS_TTY: { summary: "Backfill asks a question that needs a person at a terminal.", retired: true },
     OFF_NEEDS_REPO: { summary: "`off` was run outside a repository." },
     // DRAFT copy (CLI UX PR-B, T15): the summary line is not verbatim in the plan.
-    OFF_OWNER_NEEDS_PICKER: { summary: "`off` was given a whole owner, which is removed in the picker." },
+    OFF_OWNER_NEEDS_PICKER: { summary: "`off` was given a whole owner, which is removed in the picker.", retired: true },
     // — credentials —
     CREDENTIAL_IN_ARGV: { summary: "A credential was passed as a command-line argument." },
     CREDENTIAL_EMPTY: { summary: "No credential was given to `auth`." },
@@ -59,7 +60,7 @@ export const ERROR_CODES = {
     WORKSPACE_UNCONFIRMED: { summary: "A new credential could not be confirmed with the server." },
     // — signing in —
     NOT_SIGNED_IN: { summary: "This machine has never signed in." },
-    SIGNIN_ENDED: { summary: "This machine's sign-in has ended." },
+    SIGNIN_ENDED: { summary: "This machine's sign-in has ended, or is too old for the command." },
     SIGNIN_BUSY: { summary: "Another command is renewing this machine's sign-in." },
     SIGNIN_SERVICE_NOT_FOUND: { summary: "The sign-in service could not be found." },
     SIGNIN_DENIED: { summary: "Sign-in was declined." },
@@ -73,12 +74,20 @@ export const ERROR_CODES = {
     SIGNIN_CODE_INVALID: { summary: "The service no longer recognises the sign-in code." },
     SIGNIN_CODE_DISABLED: { summary: "Sign-in by code is turned off for the account." },
     SIGNIN_RATE_LIMITED: { summary: "Too many sign-in attempts from this network." },
+    SIGNIN_NO_WAY_IN: { summary: "No SSH key matched, and this machine has no browser to sign in with." },
+    SIGNIN_WRONG_ACCOUNT: { summary: "GitHub signed in a different account than the one asked for." },
+    SIGNIN_ACCOUNT_UNSUPPORTED: { summary: "The server can't sign in an account that is named with `--github`." },
+    SIGNIN_ACCOUNT_DISABLED: { summary: "The account can't sign in to VibeCommit." },
     AUTH_FLAGS_CONFLICT: { summary: "Two `auth` flags that cannot be combined were given." },
-    CONNECT_ARGS_CONFLICT: { summary: "`connect` was given names and `--typed`, which cannot be combined." },
+    CONNECT_ARGS_CONFLICT: { summary: "`connect` was given arguments that cannot be combined." },
     // capture 0.17.6 (P6 ruled IN, P7 FINAL): sign-in by code raises it too, and the fresh-probe arm's credential was created and then refused.
     MINT_FAILED: { summary: "No usable credential was created." },
     // P7 ruling (2026-11-22): "organization", not the retired "workspace" (0.17.6: WORKSPACE_UNCONFIRMED's summary follows it too).
     MINT_NOT_A_MEMBER: { summary: "The signed-in account is not a member of the organization." },
+    MACHINE_REVOKED: { summary: "This machine was revoked: its uploads stopped at once, and its reading stops within 15 minutes." },
+    MACHINE_NOT_FOUND: { summary: "Nothing signed in to the account has that ID or name." },
+    MACHINE_AMBIGUOUS: { summary: "More than one machine has that name or short ID." },
+    MACHINE_OWN_KEY: { summary: "A machine asked to lift the block on its own SSH key." },
     MINT_RATE_LIMITED: { summary: "Too many credential requests; the service asked to wait." },
     // — the command on PATH —
     PATH_COMMAND_FOREIGN: { summary: "Another program owns the `vibecommit` command." },
@@ -91,6 +100,7 @@ export const ERROR_CODES = {
     FINALIZE_UNKNOWN_SESSION: { summary: "This repository has no captured session with that id." },
     FINALIZE_TRANSCRIPT_MISSING: { summary: "The transcript for the session could not be found." },
     FINALIZE_AMBIGUOUS_SESSION: { summary: "More than one Codex transcript has that session id." },
+    FINALIZE_OTHER_ACCOUNT: { summary: "The session was recorded under another account than the one signed in." },
     FINALIZE_STILL_WRITING: { summary: "The session's transcript changed a moment ago." },
     FINALIZE_REFUSED: { summary: "The server declined to close the session on this attempt." },
     DELIVERY_FAILED: { summary: "The session could not be delivered; nothing was closed." },
@@ -111,6 +121,10 @@ export const ERROR_CODES = {
     READ_NO_WORKSPACE: { summary: "`read` was run in the home folder outside a repository." },
     READ_FOLDER_IS_LINK: { summary: "The conversation folder is a link, or not a folder." },
     READ_FOLDER_NOT_IGNORED: { summary: "git would not ignore the conversation file." },
+    // — erase —
+    ERASE_NEEDS_CONVERSATION: { summary: "`erase` was given no conversation." },
+    ERASE_NOT_FOUND: { summary: "No session that this account can erase has that ID." },
+    ERASE_NOT_ALLOWED: { summary: "The session belongs to a team, and only its owners and admins can erase it." },
     // 0.18.0: retired. `why` reads `git log -L` now, so no path raises this; the code is never reused (the contract header).
     BLAME_FAILED: { summary: "`git blame` could not attribute the line.", retired: true },
     LINE_HISTORY_FAILED: { summary: "git could not read the history of the lines named." },

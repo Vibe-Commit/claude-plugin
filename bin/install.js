@@ -25,7 +25,8 @@
  * only fake by building a directory of shims.
  */
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { envTokenSet } from "./credential.js";
 import { gitProbe } from "./git.js";
 import { terminalSafe } from "./printable.js";
 /** The command name D55 kept. */
@@ -93,6 +94,29 @@ export function channelCommand(env, selfPath, command) {
  */
 export function connectCommandFor(env, selfPath) {
     return `${installChannel(env, selfPath).command} connect`;
+}
+const INSTALL_PACKAGE = "npm install -g @vibe-commit/capture";
+/** For a copy that will not stay where it is: the npm package first, then its `connect` for these agents. */
+export const installThenConnectAgents = (names) => `${INSTALL_PACKAGE} && ${BIN} connect --agents ${names}`;
+/**
+ * ⛔ The verb that signs this machine in to read. `connect` makes no sign-in while `VIBECOMMIT_TOKEN` is set, because it could not replace
+ * the variable, so an agent sent there would come back to the same answer for ever. `auth` signs in all the same.
+ */
+const signInVerb = (env) => (envTokenSet(env) ? AUTH_VERB : "connect");
+/** What signs this machine in to read, for THIS install. */
+export const signInCommandFor = (env, selfPath) => `${installChannel(env, selfPath).command} ${signInVerb(env)}`;
+/** The same, as a named account. `connect --github` is the circle above while the variable is set. */
+export const signInAsCommandFor = (env, selfPath, account) => `${signInCommandFor(env, selfPath)} --github ${account}`;
+/** The same for `why`, `read` and `report`: `--sign-in` also works on a server that has only the sign-in on its website. */
+export const readSignInCommandFor = (env, selfPath) => (envTokenSet(env) ? signInCommandFor(env, selfPath) : `${connectCommandFor(env, selfPath)} --sign-in`);
+/**
+ * The same, as `vibecommit mcp` tells an agent. Under `npx` it is the install first, because the hooks `connect` writes would point at npx's
+ * own copy, which npm deletes when it likes.
+ */
+export function setUpCommandFor(env, selfPath) {
+    return realpathOrNull(selfPath)?.split(sep).includes("_npx") === true
+        ? `${INSTALL_PACKAGE} && ${BIN} ${signInVerb(env)}`
+        : signInCommandFor(env, selfPath);
 }
 /**
  * 0.17.5 (A4, P6 scope): `auth --device`'s own rerun, for THIS install: `<channel command> auth --device`. Its failures printed

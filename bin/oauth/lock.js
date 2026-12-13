@@ -28,8 +28,7 @@
  * waiter acquires the lock the winner has already rotated and saved: the tail
  * the waiter loaded BEFORE waiting is now the parent of a live row, and
  * presenting it is precisely the replay this file exists to prevent. See
- * `signin.ts`'s `authorizedAccessToken`, which is the only caller and is written
- * in exactly that order.
+ * `authorized.ts`'s `rotateUnderLock`, which is written in exactly that order.
  *
  * ## The stale timeout is DERIVED, not guessed
  *
@@ -39,7 +38,7 @@
  * `setTimeout(..., 60)` that was a guess at boot duration, sitting between p50
  * and p90 and firing ~14% of the time idle and ~28% under load).
  *
- * The holder does exactly ONE thing while holding this lock: a single POST to
+ * A holder does at most ONE slow thing while holding this lock (numbering and saving a sign-in are file writes): a single POST to
  * the token endpoint, and that POST is bounded by an `AbortController` at
  * `REFRESH_REQUEST_TIMEOUT_MS`. So the longest a HEALTHY holder can hold the
  * lock is that timeout plus the file I/O either side of it, and `STALE_MS` is
@@ -259,7 +258,11 @@ export async function withRefreshLock(home, fn, now = Date.now) {
             raw = readFileSync(path, "utf8");
         }
         catch {
-            // Released between our failed acquire and this read. Go straight round.
+            // Released between our failed acquire and this read, or it could not be created at all (a folder this process may not write to).
+            // The two look the same from here, so this branch is bounded too: without the deadline the second one spun forever.
+            if (now() >= deadline)
+                return { kind: "timeout" };
+            await sleep(POLL_MS);
             mine = tryAcquire(path);
             continue;
         }
@@ -270,7 +273,10 @@ export async function withRefreshLock(home, fn, now = Date.now) {
         if (since === null || now() - since > STALE_MS) {
             reclaimIfUnchanged(path, raw);
             mine = tryAcquire(path);
-            continue;
+            if (mine !== null)
+                break;
+            // Somebody else took it first, or it can't be deleted: a folder this process may not write to keeps a dead lock. So this is bounded
+            // like the rest, and sleeps like the rest: with neither, nothing else in the process would ever run.
         }
         if (now() >= deadline)
             return { kind: "timeout" };

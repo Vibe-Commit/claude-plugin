@@ -40,6 +40,7 @@
  * @provenance vibecommit-mcp src/db/supabase.ts — the registered-client gate, retyped
  */
 import { AccessToken, RefreshToken, isAccessTokenShape, isRefreshTokenShape } from "../credential.js";
+import { isGithubLogin } from "../github_login.js";
 import { CHALLENGE_METHOD } from "./pkce.js";
 /** This CLI's OAuth client identity. ⚠ Not yet in the server's set — see above. */
 export const CLIENT_ID = "capture-cli";
@@ -55,12 +56,17 @@ export const SCOPE = "mcp:tools";
  * continuous use.
  */
 export const EXPIRY_SKEW_MS = 60_000;
+/** The token endpoint's `error_description` for a refresh on a machine its owner revoked. */
+const MACHINE_REVOKED = "machine_revoked";
 async function post(endpoint, form, deps) {
     const controller = new AbortController();
+    // ⛔ Armed until the BODY is read, not only the headers. A refresh runs under a lock that another process takes over after `STALE_MS`, and
+    // that process would then present the same refresh token, which the server answers by ending the sign-in everywhere.
     const timer = setTimeout(() => controller.abort(), deps.timeoutMs);
-    let res;
+    let status = 0;
+    let body;
     try {
-        res = await deps.fetch(endpoint, {
+        const res = await deps.fetch(endpoint, {
             method: "POST",
             headers: {
                 "content-type": "application/x-www-form-urlencoded",
@@ -75,23 +81,26 @@ async function post(endpoint, form, deps) {
             // lane for the same reason.
             redirect: "error",
         });
+        status = res.status;
+        if (status >= 500 || status === 429) {
+            void res.body?.cancel().catch(() => { });
+            return { kind: "unreachable", status };
+        }
+        body = (await res.json());
     }
     catch {
-        return { kind: "unreachable" };
+        return status === 0 || controller.signal.aborted ? { kind: "unreachable" } : { kind: "malformed" };
     }
     finally {
         clearTimeout(timer);
     }
-    let body;
-    try {
-        body = (await res.json());
-    }
-    catch {
-        return { kind: "malformed" };
-    }
-    if (!res.ok) {
-        const error = body.error;
-        return { kind: "denied", error: typeof error === "string" ? error : "invalid_request" };
+    if (status < 200 || status > 299) {
+        const { error, error_description } = (body ?? {});
+        return {
+            kind: "denied",
+            error: typeof error === "string" ? error : "invalid_request",
+            ...(error_description === MACHINE_REVOKED ? { machineRevoked: true } : {}),
+        };
     }
     return parseTokenResponse(body, deps.nowMs);
 }
@@ -126,7 +135,15 @@ export function parseTokenResponse(body, nowMs) {
             expiresAtMs: nowMs + doc.expires_in * 1000,
             scope: typeof doc.scope === "string" ? doc.scope : SCOPE,
         },
+        ...signedInAsOf(doc.vibecommit),
     };
+}
+function signedInAsOf(value) {
+    const { account, machine_id: machineId, new_account: newAccount } = (value ?? {});
+    // The account is printed, and compared with the one asked for, so it must be a GitHub name.
+    if (typeof account !== "string" || !isGithubLogin(account) || typeof machineId !== "string" || machineId === "")
+        return {};
+    return { signedInAs: { account, machineId, newAccount: newAccount === true } };
 }
 /**
  * `grant_type=authorization_code`.
@@ -183,6 +200,8 @@ export function buildAuthorizeUrl(authorizationEndpoint, input) {
     // not a UUID, and the membership check at authorize-complete is the server's.
     if (input.orgId !== undefined)
         url.searchParams.set("org_id", input.orgId);
+    for (const [name, value] of Object.entries(input.extra ?? {}))
+        url.searchParams.set(name, value);
     return url.toString();
 }
 //# sourceMappingURL=token.js.map

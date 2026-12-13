@@ -66,7 +66,7 @@ options = {}) {
         let disclosed = false;
         if (first) {
             // ⛔ A first sync that cannot say what it is saving waits.
-            if (!ctx.stdinIsTty || json)
+            if ((!ctx.stdinIsTty && options.unasked !== true) || json)
                 return { kind: "skipped" };
             const plan = planSync(grants, consented, true);
             const names = [

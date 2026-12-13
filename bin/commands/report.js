@@ -60,7 +60,7 @@ import { resolveProjectKey } from "../project.js";
 import { renderErrorBlock, wrap } from "../term.js";
 import { Writable } from "node:stream";
 import { notAGitRepoBlock, writeFailure, writeLines } from "./context.js";
-import { channelCommand } from "../install.js";
+import { channelCommand, readSignInCommandFor } from "../install.js";
 /** §10.3 indents the body two columns, the same as `why`'s screens. */
 const BODY_INDENT = 2;
 /** One read, one POST. Generous because it contains a server-side join. */
@@ -235,9 +235,9 @@ function absence(ctx, what, why, fixLabel, fixes) {
 function notAuthorized(ctx, json, authorized, rerun) {
     switch (authorized.kind) {
         case "no-session":
-            return fail(ctx, json, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, COMMANDS.signIn), EXIT.notConnected);
+            return fail(ctx, json, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, readSignInCommandFor(ctx.env, ctx.selfPath)), EXIT.notConnected);
         case "expired":
-            return fail(ctx, json, errorCopy("SIGNIN_ENDED", SIGNIN.expiredWhat, SIGNIN.expiredWhy, SIGNIN.expiredFix, COMMANDS.signIn), EXIT.notConnected);
+            return fail(ctx, json, errorCopy("SIGNIN_ENDED", SIGNIN.expiredWhat, SIGNIN.expiredWhy, SIGNIN.expiredFix, readSignInCommandFor(ctx.env, ctx.selfPath)), EXIT.notConnected);
         case "busy":
             return fail(ctx, json, errorCopy("SIGNIN_BUSY", SIGNIN.busyWhat, SIGNIN.busyWhy, SIGNIN.busyFix, rerun), EXIT.failure);
         case "unreachable":
@@ -412,7 +412,7 @@ function render(ctx, outcome, projectKey, ref, window, windowCommits, opts) {
         case "not-authorized":
             return notAuthorized(ctx, opts.json, outcome.authorized, opts.rerun);
         case "unauthorized":
-            return fail(ctx, opts.json, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, COMMANDS.signIn), EXIT.notConnected);
+            return fail(ctx, opts.json, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, readSignInCommandFor(ctx.env, ctx.selfPath)), EXIT.notConnected);
         case "unreachable":
             return fail(ctx, opts.json, errorCopy("RECORD_SERVICE_UNREACHABLE", WHY.unreachableWhat, WHY.unreachableWhy, WHY.readFix, opts.rerun), EXIT.failure);
         case "rpc-error":

@@ -37,8 +37,8 @@ import { basename, isAbsolute } from "node:path";
 import { classifyCodexRollout, codexThreadRows } from "../agents/codex_children.js";
 import { codexThreadIdOf } from "../agents/codex_cli.js";
 import { loadCodexThreadNotes, saveCodexThreadNotes } from "../codex_children_state.js";
-import { admitsTranscript, agentIsolatesRecords, DIALECTS } from "../agents/registry.js";
-import { BACKFILL, COMMANDS, CONNECT, REJECTED, SCAN, URLS, shortDate } from "../copy/index.js";
+import { admitsTranscript, agentIsolatesRecords, DIALECTS, runningAgent } from "../agents/registry.js";
+import { BACKFILL, COMMANDS, REJECTED, SCAN, URLS, shortDate } from "../copy/index.js";
 import { captureStanding, grantsUnreadable, hasAnyConsent, isCaptureAllowed } from "../consent.js";
 import { folderStandingOf } from "../folder_grants.js";
 import { envCredentialToken, loadCredential } from "../credential.js";
@@ -47,15 +47,19 @@ import { firstReflogSeconds, onceStrictRepoSlug } from "../git.js";
 import { FOLDER_REPOSITORY_FORBIDDEN } from "../policy.js";
 import { CAPTURE_NOT_APPROVED, ingestUrl } from "../post.js";
 import { isCodexFoldId } from "../paths.js";
+import { readAncestry } from "../process_ancestry.js";
 import { resolveProjectKeys } from "../project.js";
 import { TOP_LEVEL_CWD_ONLY, codexFoldSkipOf, findSubagentTranscriptsChecked, forgetCodexFoldSkips, groupKey, loadTargetRecord, scanTranscriptKeys, stopKeyOf, stopTarget } from "../session_targets.js";
 import { SESSION_LIVE_WINDOW_MS } from "../spool.js";
+import { forgetOffer } from "../machine_state.js";
 import { fileState, loadSessionState, sealIsCurrent } from "../state.js";
 import { glyph, paint, renderErrorBlock, tildePath, truncateMiddle, truncatePath, wrap, WRAP_COLUMNS } from "../term.js";
+import { canAsk } from "../terminal.js";
+import { recallStep } from "./agent_tools.js";
 import { writeLines } from "./context.js";
 import { credentialProblem } from "./credential_problem.js";
 import { authCommandFor, channelCommand, connectCommandFor } from "../install.js";
-import { identityDigest } from "../identity.js";
+import { uploadIdentity } from "../upload_account.js";
 import { closeSession, closeSpecOf } from "../close_session.js";
 import { ingestUrlUnavailableBlock, resolveSessionTargets } from "./finalize.js";
 import { scanMachine } from "./scan.js";
@@ -649,7 +653,7 @@ const CODEX_CHILD_SKIP_REASON = {
  */
 function replayConfigOf(run) {
     const { ctx } = run;
-    return { home: ctx.home, env: ctx.env, nodeVersion: ctx.nodeVersion, identity: identityDigest({ url: run.url, env: ctx.env }), url: run.url };
+    return { home: ctx.home, env: ctx.env, nodeVersion: ctx.nodeVersion, identity: uploadIdentity(ctx.home, { url: run.url, env: ctx.env }), url: run.url };
 }
 /** A replay that left a firing unconsumed: no close, so no seal over lines it still owes. A rejected credential is the run's `rejected`. */
 function replayStopped(step) {
@@ -916,11 +920,9 @@ function interruption(deps) {
  * Ask, then upload. Everything `backfill` and `connect` share. `connect` calls it AFTER its own grant y/N and its
  * "Capture is on" block (through `backfillForConnect`), and chooses its closing URL from `end`.
  */
-export async function runBackfill(ctx, deps = {}, 
-/** The global flags the run was given, as the retry line repeats them (N4, round prb2). `backfill` passes what its argv holds. */
-flags = {}) {
+export async function runBackfill(ctx, deps = {}) {
     const stop = (exit, end, uploaded = 0) => ({ exit, end, uploaded });
-    // Not connected is a fact about the machine, so it is answered first; then the terminal (nothing to ask on).
+    // Not connected is a fact about the machine, so it is answered first.
     const load = loadCredential({ env: ctx.env, home: ctx.home });
     if (load.kind === "absent") {
         writeLines(ctx.stderr, renderErrorBlock({
@@ -936,31 +938,6 @@ flags = {}) {
     if (load.kind !== "ok") {
         writeLines(ctx.stderr, credentialProblem(load, ctx.colour, authCommandFor(ctx.env, ctx.selfPath)));
         return stop(EXIT.notConnected, "refused");
-    }
-    // CLI UX PR-B round prb1 #1 (ENG-31; P6's scope ruling): a terminal stdin with a PIPED stdout refuses before the offer and its question,
-    // with the same predicate `connect` uses. Nothing is uploaded, and the fix is the command as typed, `--no-color` included (N4). A piped
-    // stdin keeps the BACKFILL_NEEDS_TTY refusal below, exactly as it was.
-    if (ctx.stdinIsTty && ctx.stdout.isTTY !== true) {
-        writeLines(ctx.stderr, renderErrorBlock({
-            kind: "bad",
-            code: "CONSENT_NEEDS_TTY",
-            what: CONNECT.outputNotTerminalWhat,
-            why: [CONNECT.outputNotTerminalWhy],
-            fixLabel: CONNECT.outputNotTerminalFix,
-            fixes: [channelCommand(ctx.env, ctx.selfPath, [COMMANDS.backfill, ...(flags.noColor === true ? ["--no-color"] : [])].join(" "))],
-        }, ctx.colour));
-        return stop(EXIT.usage, "refused");
-    }
-    if (!ctx.stdinIsTty) {
-        writeLines(ctx.stderr, renderErrorBlock({
-            kind: "bad",
-            code: "BACKFILL_NEEDS_TTY",
-            what: BACKFILL.nonInteractiveWhat,
-            why: [BACKFILL.nonInteractiveWhy],
-            fixLabel: BACKFILL.nonInteractiveFix,
-            fixes: [channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill)],
-        }, ctx.colour));
-        return stop(EXIT.usage, "refused");
     }
     const url = ingestUrl(ctx.env);
     if (url === null) {
@@ -996,6 +973,13 @@ flags = {}) {
     }));
     const { signal, dispose } = interruption(deps);
     try {
+        // Nobody to ask: running it is the yes, the list above says what goes, and this says how to take one back.
+        if (!canAsk(ctx)) {
+            const result = await upload(ctx, plan, { url, credential: load.credential }, deps, signal);
+            if (result.uploaded > 0)
+                writeLines(ctx.stdout, ["", ...wrap(BACKFILL.toErase(channelCommand(ctx.env, ctx.selfPath, COMMANDS.eraseShape)), 2)]);
+            return result;
+        }
         let answer;
         try {
             const question = deps.fromConnect === true ? BACKFILL.questionOptional(plan.total) : BACKFILL.question(plan.total);
@@ -1084,8 +1068,10 @@ async function uploadGroups(ctx, plan, run, deps, signal) {
                         : await uploadParent(run, candidate);
                 if (result.kind === "deferred")
                     continue;
-                if (result.kind === "uploaded")
+                if (result.kind === "uploaded") {
                     tally.uploaded += 1;
+                    deps.onUploaded?.({ agent: candidate.agent, where: "clone" in candidate ? candidate.slug : tildePath(candidate.dir, ctx.home), atMs: candidate.mtimeMs });
+                }
                 else if (result.kind === "skipped")
                     bump(tally.skipped, result.reason);
                 else if (result.kind === "failed")
@@ -1245,13 +1231,24 @@ export async function backfill(ctx, argv = [], deps = {}) {
     // T22 (CLI UX PR-B): `--no-color` is the global flag. capture 0.17.5 (item 8, P6): every OTHER argument is refused by main()'s shared
     // check before this verb runs (cli.ts checkArgs, args.ts FLAG_TABLE.backfill = [] and POSITIONALS.backfill = "refuse"), so the refusal this
     // verb used to print could not be reached from any command line; it and its two strings are gone (test/args-check.test.ts walks the tokens).
-    const result = await runBackfill(ctx, deps, { noColor: argv.includes("--no-color") });
+    const uploaded = [];
+    const result = await runBackfill(ctx, { onUploaded: (session) => void uploaded.push(session), ...deps });
+    // Answered, so no later `connect` asks about them again. A run that was stopped or interrupted leaves the question open.
+    if (["uploaded", "nothing", "declined"].includes(result.end))
+        forgetOffer(ctx.home);
     if (result.end === "uploaded" || result.end === "interrupted") {
         writeLines(ctx.stdout, ["", `  ${paint(ctx.colour, "accent", result.uploaded > 0 ? URLS.conversations : URLS.dashboard)}`]);
     }
     else if (result.end === "declined") {
         writeLines(ctx.stdout, ["", `  ${paint(ctx.colour, "accent", URLS.dashboard)}`]);
     }
+    // ⛔ Not after a run that failed: its last line is the way to go on with it.
+    if (result.exit !== EXIT.ok)
+        return result.exit;
+    // An agent given the tools a moment ago, by the `connect` that led here, loads them when a session starts.
+    const next = recallStep(ctx, uploaded, "all", () => runningAgent(ctx.env, deps.ancestry ?? readAncestry));
+    if (next !== null)
+        writeLines(ctx.stdout, ["", ...wrap(next, 2)]);
     return result.exit;
 }
 //# sourceMappingURL=backfill.js.map

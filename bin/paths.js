@@ -116,6 +116,18 @@ export function stateDir(home) {
 export function credentialMetaPath(home) {
     return join(stateDir(home), "credential-meta.json");
 }
+/** The number of the last sign-in that STARTED on this machine (`oauth/session.ts`, `beginSignIn`). */
+export function signInAttemptPath(home) {
+    return join(stateDir(home), "sign-in-attempt.json");
+}
+/** Which account this machine's queued uploads belong to (`upload_account.ts`). */
+export function uploadAccountPath(home) {
+    return join(stateDir(home), "upload-account.json");
+}
+/** Empty, and there once an agent here recorded its own session with `commit_conversation` (`mcp/caller_session.ts`). */
+export function agentRecordedPath(home) {
+    return join(stateDir(home), "agent-recorded");
+}
 /** The update nudge's 24-hour cache of what `GET /client/latest` said — `13A`. */
 export function updateCheckPath(home) {
     return join(stateDir(home), "update-check.json");

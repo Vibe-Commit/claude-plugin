@@ -54,9 +54,10 @@ import { claimPath, claimSessionWriter } from "./hooks/fire_lock.js";
 import { DRAIN_IDLE_MS } from "./policy.js";
 import { SESSION_END_EVENT } from "./hooks/session_end.js";
 import { sessionFileStem, uploaderDrainHourPath } from "./paths.js";
-import { REQUEST_TIMEOUT_MS, SESSION_BEAT_MS, SESSION_LOCK_STALE_MS, closeForSeal, sealGuardAllows, sealOutcome } from "./replay.js";
+import { REQUEST_TIMEOUT_MS, SESSION_BEAT_MS, SESSION_LOCK_STALE_MS, closeForSeal, sealGuardAllows, sealOutcome, servesThisAccount } from "./replay.js";
 import { dialectIsolates, listTargetRecords, loadTargetRecord, resolveTargets, stopKeyOf, LockLostError } from "./session_targets.js";
 import { fileState, loadSessionState, pruneDeliveredEndHold, sealIsCurrent } from "./state.js";
+import { queueAccount } from "./upload_account.js";
 /** Bytes the drain may send in one worker's life (plan §3.9). */
 export const DRAIN_CAP_BYTES = 64 * 1024 * 1024;
 /** Bytes the drain may send in any one hour, across worker lives, per identity. A starting value: raise it only on a prd measurement. */
@@ -266,7 +267,8 @@ function ours(cfg, sessionId) {
     if (last !== undefined)
         return last.id === cfg.identity;
     const token = cfg.env.VIBECOMMIT_TOKEN?.trim() ?? "";
-    return token === "";
+    // No firing says whose it was. Once this machine has switched accounts that could be the old one, so it is held.
+    return token === "" && queueAccount(cfg.home) === null;
 }
 /**
  * R8 · THE DRAIN SEAL'S PRECONDITIONS. A session the worker's own seal missed: it ended (the LAST firing is a `SessionEnd`, so no resume is known to the log),
@@ -431,7 +433,7 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
         beat.unref();
         try {
             const load = loadCredential({ env: cfg.env, home: cfg.home });
-            if (load.kind !== "ok")
+            if (load.kind !== "ok" || !servesThisAccount(cfg, load.credential))
                 return { kind: "fatal", elapsedMs: 0 };
             const heartbeat = () => claim.refresh();
             let resolution;

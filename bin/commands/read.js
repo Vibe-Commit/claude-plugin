@@ -36,9 +36,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "../atomic_write.js";
-import { COMMANDS, READ, SIGNIN, WHY } from "../copy/index.js";
+import { READ, SIGNIN, WHY } from "../copy/index.js";
 import { EXIT } from "../exit.js";
-import { channelCommand } from "../install.js";
+import { channelCommand, readSignInCommandFor } from "../install.js";
 import { mcpUrl } from "../oauth/discovery.js";
 import { stateDir } from "../paths.js";
 import { readWithSession } from "../oauth/signin.js";
@@ -128,9 +128,9 @@ function fail(ctx, copy, exit) {
 function notAuthorized(ctx, authorized, rerun) {
     switch (authorized.kind) {
         case "no-session":
-            return fail(ctx, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, [COMMANDS.signIn]), EXIT.notConnected);
+            return fail(ctx, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, [readSignInCommandFor(ctx.env, ctx.selfPath)]), EXIT.notConnected);
         case "expired":
-            return fail(ctx, errorCopy("SIGNIN_ENDED", SIGNIN.expiredWhat, SIGNIN.expiredWhy, SIGNIN.expiredFix, [COMMANDS.signIn]), EXIT.notConnected);
+            return fail(ctx, errorCopy("SIGNIN_ENDED", SIGNIN.expiredWhat, SIGNIN.expiredWhy, SIGNIN.expiredFix, [readSignInCommandFor(ctx.env, ctx.selfPath)]), EXIT.notConnected);
         case "busy":
             return fail(ctx, errorCopy("SIGNIN_BUSY", SIGNIN.busyWhat, SIGNIN.busyWhy, SIGNIN.busyFix, [rerun]), EXIT.failure);
         case "unreachable":
@@ -200,7 +200,7 @@ async function callPage(s, args) {
             case "not-authorized":
                 return { kind: "exit", code: notAuthorized(s.ctx, outcome.authorized, s.rerun) };
             case "unauthorized":
-                return { kind: "exit", code: fail(s.ctx, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, [COMMANDS.signIn]), EXIT.notConnected) };
+                return { kind: "exit", code: fail(s.ctx, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, [readSignInCommandFor(s.ctx.env, s.ctx.selfPath)]), EXIT.notConnected) };
             case "unreachable":
                 return { kind: "exit", code: fail(s.ctx, errorCopy("RECORD_SERVICE_UNREACHABLE", WHY.unreachableWhat, WHY.unreachableWhy, WHY.readFix, [s.rerun]), EXIT.failure) };
             case "rpc-error":

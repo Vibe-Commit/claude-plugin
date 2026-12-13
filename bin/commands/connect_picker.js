@@ -14,11 +14,14 @@
  * interleaved starts, so this is for the principle and for the SIGTERM cell's sake, not for a number.)
  * The helpers it shares with the 0.6.0 flow are exported from `connect.ts`; the import is circular only at call time.
  */
-import { AGENT_HOOKS, ARGS, COMMANDS, COMMIT_HOOK, CONNECT, PICKER, SCAN, URLS } from "../copy/index.js";
-import { EMPTY_GRANTS, GrantsUnreadableError, grantsUnreadable, isCaptureAllowed, isAffirmative, normalizeOwner, normalizeSlug, ownerOfSlug, readAccountState, readGrants, readPendingOffer, revokeProject, updateGrants, } from "../consent.js";
+import { realpathSync } from "node:fs";
+import { dialectFor } from "../agents/registry.js";
+import { AGENT_NAMES } from "../copy/history_tools.js";
+import { AGENT_HOOKS, COMMANDS, COMMIT_HOOK, CONNECT, PICKER, SCAN, URLS } from "../copy/index.js";
+import { EMPTY_GRANTS, GrantsUnreadableError, grantsUnreadable, isCaptureAllowed, isAffirmative, normalizeOwner, normalizeSlug, ownerOfSlug, readAccountState, readGrants, readPendingOffer, revokeProject, slugGrantedHere, updateGrants, } from "../consent.js";
 import { loadCredential } from "../credential.js";
 import { credentialFingerprint } from "../post.js";
-import { excludeFolder, excludedFolders, grantFolder, grantedFolders } from "../folder_grants.js";
+import { excludeFolder, excludedFolders, folderStandingOf, grantFolder, grantedFolders } from "../folder_grants.js";
 import { EXIT } from "../exit.js";
 import { mergePending } from "../grants_sync.js";
 import { readAccountView, syncForVerb } from "../grants_verb.js";
@@ -26,7 +29,7 @@ import { channelCommand, connectCommandFor, installCaptureHooks, installChannel 
 import { workingNames } from "../setup_report.js";
 import { agentHookVerdicts } from "../agent_install.js";
 import { commitFindingsFor, setupState } from "../setup_state.js";
-import { machineCapture, machineSummary, readPerClone } from "../machine_state.js";
+import { choiceSaved, forgetOffer, machineCapture, machineSummary, readPerClone } from "../machine_state.js";
 import { buildModel, folderCaptureAgents, grantQuestion, grantScopeLines, hasAdditions, isNoChange, NO_CHANGE, notUnderstoodLines, parseTyped, preChange, renderGrantBlock, renderTyped, } from "../picker.js";
 import { runChecklist } from "../picker_checklist.js";
 import { isHeldDelivery } from "../post.js";
@@ -35,9 +38,11 @@ import { paint, renderErrorBlock, tildePath, truncatePath, wrap } from "../term.
 import { terminalSafe } from "../printable.js";
 import { signInBeat } from "./browser_credential.js";
 import { accountChange, accountNoteLines, changeOps, commitG, joiningMachine, lastAccountState, mintForG, settleG, splitAccountExclusions, } from "./connect_account.js";
-import { agentHookBeat, printSetupReport, setupBeatStart, askOrCancel, cancelledLines, disclosure, grantsUnreadableLines, holdLines, holdTail, obtainCredential, pinTestTranscript, sendTestCapture, tail, connectRerunOf, signInLeftBehind, } from "./connect.js";
+import { agentHookBeat, atHome, HERE, printSetupReport, setupBeatStart, askOrCancel, cancelledLines, disclosure, grantsUnreadableLines, holdLines, holdTail, obtainCredential, pinTestTranscript, sendTestCapture, tail, connectRerunOf, renewalWanted, signInLeftBehind, toolsRun, } from "./connect.js";
+import { applyTools, chooseTools, nextStep, toolsExit, toolsToDo } from "./agent_tools.js";
 import { writeLines } from "./context.js";
-import { connectRetryCommand } from "./connect_retry.js";
+import { canAsk } from "../terminal.js";
+import { endUnasked, folderName, noteSignIn, nothingCaptured, startUnasked } from "./unasked.js";
 import { replaceableInline } from "./credential_problem.js";
 import { pickerNotListedLines, sawNoSession, scanMachine } from "./scan.js";
 /**
@@ -57,9 +62,12 @@ names = null) {
     // ⛔ ONE `finally` FOR `g` (VQ + VT, #88): whatever way a run that holds a credential `g` made ends without committing it — a no,
     // Ctrl+C, Enter, an empty account, a removals-only yes, a failed write, an unexpected throw — it makes one best-effort revoke and
     // clears its write-ahead row. Nothing else revokes: the branches below only SAY how the run ended (`g.end`).
-    const g = { credential: null, snapshot: null, origin: "", notes: [], committed: false, end: null };
+    const g = { credential: null, signIn: null, snapshot: null, origin: "", notes: [], committed: false, end: null };
+    const unasked = canAsk(ctx) ? null : startUnasked(options);
+    const tools = toolsRun(ctx, options, deps);
     try {
-        return await connectPickerRun(ctx, options, deps, here, keys, g, names);
+        const code = await connectPickerRun(ctx, options, deps, here, keys, g, names, unasked, tools);
+        return unasked === null ? toolsExit(code, tools) : endUnasked(ctx, unasked, true, code, tools);
     }
     finally {
         await settleG(ctx, deps, g, connectRerunOf(ctx, options));
@@ -76,32 +84,6 @@ export function connectEnding(facts) {
                 stdout: [],
                 stderr: grantsUnreadableLines(facts.colour, facts.connectCommand),
                 exit: EXIT.failure,
-            };
-        case "outputNotTerminal":
-            return {
-                stdout: [],
-                stderr: renderErrorBlock({
-                    kind: "bad",
-                    code: "CONSENT_NEEDS_TTY",
-                    what: CONNECT.outputNotTerminalWhat,
-                    why: [CONNECT.outputNotTerminalWhy, ARGS.nothingRead],
-                    fixLabel: CONNECT.outputNotTerminalFix,
-                    fixes: [facts.connectCommand],
-                }, facts.colour),
-                exit: EXIT.usage,
-            };
-        case "noTty":
-            return {
-                stdout: facts.disclosure,
-                stderr: renderErrorBlock({
-                    kind: "bad",
-                    code: "CONSENT_NEEDS_TTY",
-                    what: CONNECT.pickerNonInteractiveWhat,
-                    why: [CONNECT.pickerNonInteractiveWhy],
-                    fixLabel: facts.repoPath !== null ? CONNECT.nonInteractiveFix(facts.repoPath) : CONNECT.pickerNonInteractiveFix,
-                    fixes: [facts.connectCommand],
-                }, facts.colour),
-                exit: EXIT.usage,
             };
         case "mintExit":
             return { stdout: [], stderr: [], exit: facts.code };
@@ -160,6 +142,7 @@ export function connectEnding(facts) {
                     ...(facts.note != null ? [`  ${paint(facts.colour, "muted", facts.note)}`] : []),
                     ...(facts.next != null ? wrap(facts.next, 2) : []),
                     `  ${paint(facts.colour, "accent", facts.url)}`,
+                    ...(facts.last != null ? ["", ...wrap(facts.last, 2)] : []),
                 ],
                 stderr: [],
                 then: { tail: "tail", unconfirmed: facts.unconfirmed },
@@ -201,7 +184,9 @@ function removalsEnding(facts) {
         stdout: ["", ...wrap(line, 2), ...(facts.setupUnfinished ? ["", ...wrap(PICKER.endingUnfinished(facts.connectCommand), 2)] : [])],
     };
 }
-async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
+async function connectPickerRun(ctx, options, deps, here, keys, g, names, 
+/** Set where nobody can be asked: this run asks nothing, takes the narrowest choice, and keeps here what its last lines say. */
+unasked, tools) {
     /** Print an ending's lines: stdout, then stderr. */
     const print = (out) => {
         writeLines(ctx.stdout, out.stdout);
@@ -225,25 +210,6 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
     const rerun = connectRerunOf(ctx, options);
     if (grantsUnreadable(ctx.home))
         return end(connectEnding({ kind: "grantsUnreadable", colour: ctx.colour, connectCommand: rerun }));
-    // ENG-31 (CR-PRB T13b): a terminal stdin with a PIPED stdout refuses before the disclosure, the scan and any question (plan 4.5). The
-    // typed prompt is no longer the fallback for it. A piped stdin, whatever stdout is, keeps the stdin refusal below, as before.
-    if (ctx.stdinIsTty && ctx.stdout.isTTY !== true) {
-        return end(connectEnding({ kind: "outputNotTerminal", colour: ctx.colour, connectCommand: connectRetryCommand(ctx.env, ctx.selfPath, [], options) }));
-    }
-    // ⛔ THE NON-TTY REFUSAL COMES BEFORE THE SCAN (VQ + VT, PR 6 item 6): "Nothing was read and nothing was uploaded" stays
-    // literally true, and a CI job that pipes `connect` never walks the filesystem. The disclosure still prints first
-    // (CR-117), under the picker heading. It names the folder to run it in when `connect` runs INSIDE a repo (`here.kind === "repo"`,
-    // the folder `connectPicker` was already given, never one the scan found), cut from the left as the `local:` refusal does; from a
-    // folder that is not a repo, and from `$HOME` (a dotfiles repo there is `kind: "folder"` and the run is machine-level), it names none.
-    if (!ctx.stdinIsTty) {
-        return end(connectEnding({
-            kind: "noTty",
-            colour: ctx.colour,
-            disclosure: disclosure(ctx, true),
-            repoPath: here !== null && here.kind === "repo" ? truncatePath(terminalSafe(tildePath(here.toplevel, ctx.home)), 46) : null,
-            connectCommand: rerun,
-        }));
-    }
     // D17: one static beat line, overwritten once with `done` on a terminal. `ctx.colour` is false with no terminal and under
     // NO_COLOR, where it prints plainly with no overwrite. No spinner (§13.8): the bytes are the same at any speed.
     const beat = `  ${SCAN.beat}`;
@@ -269,7 +235,7 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
     let firstSyncSaid = false;
     let syncUnauthorized = false;
     if (account !== null && credentialAtStart) {
-        const first = await syncForVerb(ctx, false, account);
+        const first = await syncForVerb(ctx, false, account, { unasked: unasked !== null });
         firstSyncSaid = first.kind === "ran" && first.disclosed === true;
         // (e), 4.4a: the first sync answered 401, so the credential is not accepted and Enter finishes setup through the credential path.
         syncUnauthorized = first.kind === "ran" && first.result.kind === "unauthorized";
@@ -277,7 +243,10 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
     // ⛔ ONE PREDICATE RESULT PER RUN (ENG-29, ENG-38; 4.4a): computed here, once, after the first sync (so (e) is known) and before the
     // picker opens. It checks the commit hook of every clone of a repo that is on, and of this repo when it is on, and nothing else.
     const setup = pickerSetup(ctx, deps, hookProbes, syncUnauthorized);
-    const finishes = setupNeedsRun(setup);
+    // A sign-in to be made again is work for Enter too, and on a machine that is set up it is the whole run: no repository is asked about.
+    const renew = credentialAtStart && (await renewalWanted(ctx, options, deps));
+    const onlyRenews = renew && names === null && machineCapture(ctx.home).kind === "on";
+    const finishes = setupNeedsRun(setup) || renew || (unasked !== null && !credentialAtStart);
     const read = readGrants(ctx.home);
     const grants = read.kind === "ok" ? read.grants : EMPTY_GRANTS;
     const perClone = readPerClone(ctx.home);
@@ -308,12 +277,18 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
     const shown = { header: false };
     // 4.5: the switch to the typed prompt explains itself, once, when the checklist declined on its own.
     // CR-PRB T12 (4.11): with names there is no checklist and no typed prompt to switch to.
-    if (names === null) {
+    if (names === null && unasked === null && !onlyRenews) {
         const choice = checklistChoice(ctx, options, model);
         if (choice.kind === "typed" && choice.why !== null)
             writeLines(ctx.stdout, switchLines(ctx, choice.why, rerun));
     }
-    let pick = names !== null ? pickFromNames(ctx, model, names) : await choose(ctx, options, deps, model, offerAccount, shown, finishes);
+    let pick = names !== null
+        ? pickFromNames(ctx, model, names)
+        : unasked !== null
+            ? pickUnasked(ctx, model, here, keys, unasked)
+            : onlyRenews
+                ? { kind: "none" }
+                : await choose(ctx, options, deps, model, offerAccount, shown, finishes);
     /** The grant block's heading and the repos `g` named, when the list is the account's own. */
     let accountList = null;
     if (pick.kind === "account" && account !== null) {
@@ -321,6 +296,7 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
         if (minted.kind === "exit")
             return end(connectEnding({ kind: "mintExit", code: minted.code }));
         g.credential = minted.credential;
+        g.signIn = minted.signIn;
         g.notes = minted.notes;
         g.snapshot = minted.snapshot;
         g.origin = minted.origin;
@@ -360,10 +336,21 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
     // the SAME tail as a yes (the hooks, the sign-in, the sync after a mint, the joining question, the joined pass, the offer, then
     // "Capture is on"), with no change of its own. Elsewhere it is today's ending.
     const finishing = pick.kind === "none" || isNoChange(pick.change);
+    // Which agents get the history tools, before the text about what is uploaded and the one yes that covers both. Not asked when a new
+    // machine is left as it was: there is nothing to set up.
+    const adding = pick.kind === "change" && hasAdditions(pick.change);
+    if (tools !== null && (tools.setUp || adding || unasked !== null)) {
+        const asks = onlyRenews ? "unless-some-have" : names !== null && tools.setUp ? "no" : "yes";
+        if (!(await chooseTools(ctx, tools, asks)))
+            return end(connectEnding({ kind: "cancelled", holdsCredential: g.credential !== null }));
+    }
     // ⛔ #5 (ENG-26, the crash window): an offer this run still owes is read BEFORE the early return below. A credential saved, then a crash
     // before the offer, leaves its keys in `pending_offer` with complete hooks; the run that reaches here must offer them, not say "No changes".
     const owedOffer = pendingStillGranted(ctx, model, readPendingOffer(ctx.home));
-    if (finishing && !finishes && owedOffer.length === 0 && !hereHookMissing(setup, here) && !faultyFile) {
+    if (finishing && !finishes && !toolsToDo(ctx, tools) && (owedOffer.length === 0 || unasked !== null) && !hereHookMissing(setup, here) && !faultyFile) {
+        // Nothing to do, and the lines this run ends on say what was found. An offer it owes is the person's to take, with `backfill`.
+        if (unasked !== null && machineCapture(ctx.home).kind !== "on")
+            return EXIT.ok;
         // Enter is "change nothing" (D5): no grant, no credential, and a completed consent flow (§13.7).
         const on = machineCapture(ctx.home);
         return end(connectEnding({
@@ -396,48 +383,56 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
         // turn-on), and `--no-backfill` skips it. The send after the yes uses exactly this file, up to the size pinned here.
         // ⛔ Codex rvprb3 F1: on the `g` path the account's exclusions are in the HELD snapshot until `commitG` writes them after the yes.
         // The snapshot's list is passed in, not written early, so the question names no check for a repo the account excludes.
-        pinned = pinForAdditions(ctx, options, keys, here, change, g.snapshot?.excluded ?? []);
-        writeLines(ctx.stdout, hasAdditions(change) ? ["", ...disclosure(ctx, true)] : [""]);
-        writeLines(ctx.stdout, renderGrantBlock(change, facts, ctx.colour, accountList === null ? PICKER.chose : PICKER.accountGrants));
-        const check = pinned?.pin.fresh && pinned.pin.age !== null ? { agent: pinned.pin.agent, activity: PICKER.activeAgo(pinned.pin.age) } : null;
-        writeLines(ctx.stdout, grantScopeLines(change, check));
-        const answer = await askOrCancel(ctx, grantQuestion(change, ctx.colour, CONNECT.consentAnswers, folderLabels(model)));
-        if (answer === null)
-            return end(connectEnding({ kind: "cancelled", holdsCredential: g.credential !== null }));
-        if (!isAffirmative(answer)) {
-            // A No on a folder is a decision about it: it is turned off and stops being "undecided" in `status`. (A repo you leave unticked
-            // is left as it was: only what the person was ASKED about and refused is recorded.)
-            for (const path of change.addFolders ?? [])
-                excludeFolder(ctx.home, path, ctx.now());
-            if (!hasStops(change)) {
-                return end(connectEnding({
-                    kind: "declined",
+        // ⛔ NEVER WHERE NOBODY CAN BE ASKED: the newest transcript may be an earlier session, or another agent's, and those wait for a yes.
+        pinned = unasked !== null ? null : pinForAdditions(ctx, options, keys, here, change, g.snapshot?.excluded ?? []);
+        if (unasked !== null) {
+            // Running it was the yes, and `printUnasked` shows what it said yes to once it is done.
+            const byName = [...change.addOwners.map((owner) => `${owner}/`), ...change.addRepos, ...change.turnOn].map((name) => ({ name, off: name }));
+            unasked.added.push(...byName, ...(change.addFolders ?? []).map((path) => ({ name: folderName(path, ctx.home), off: "" })));
+        }
+        else {
+            writeLines(ctx.stdout, hasAdditions(change) ? ["", ...disclosure(ctx, true)] : [""]);
+            writeLines(ctx.stdout, renderGrantBlock(change, facts, ctx.colour, accountList === null ? PICKER.chose : PICKER.accountGrants));
+            const check = pinned?.pin.fresh && pinned.pin.age !== null ? { agent: pinned.pin.agent, activity: PICKER.activeAgo(pinned.pin.age) } : null;
+            writeLines(ctx.stdout, grantScopeLines(change, check));
+            const answer = await askOrCancel(ctx, grantQuestion(change, ctx.colour, CONNECT.consentAnswers, folderLabels(model)));
+            if (answer === null)
+                return end(connectEnding({ kind: "cancelled", holdsCredential: g.credential !== null }));
+            if (!isAffirmative(answer)) {
+                // A No on a folder is a decision about it: it is turned off and stops being "undecided" in `status`. (A repo you leave unticked
+                // is left as it was: only what the person was ASKED about and refused is recorded.)
+                for (const path of change.addFolders ?? [])
+                    excludeFolder(ctx.home, path, ctx.now());
+                if (!hasStops(change)) {
+                    return end(connectEnding({
+                        kind: "declined",
+                        holdsCredential: g.credential !== null,
+                        setupUnfinished: setupNote(setup) === "unfinished",
+                        connectCommand: rerun,
+                    }));
+                }
+                // ⛔ 3E (plan 4.8): a No still writes the STOPS, and writes none of the adds. A stop is a decision the person made, and it is
+                // queued for the account in the same write, like a removals-only yes.
+                try {
+                    applyChange(ctx, model, stopsOnly(change), queueOps);
+                }
+                catch (error) {
+                    if (!(error instanceof GrantsUnreadableError))
+                        throw error;
+                    return end(connectEnding({ kind: "grantsUnreadable", colour: ctx.colour, connectCommand: rerun }));
+                }
+                const out = stoppedOnEnding({
+                    kind: "stoppedOnNo",
+                    names: stopNames(change, folderLabels(model)),
                     holdsCredential: g.credential !== null,
                     setupUnfinished: setupNote(setup) === "unfinished",
                     connectCommand: rerun,
-                }));
+                });
+                print(out);
+                if (queueOps && credentialAtStart)
+                    await syncForVerb(ctx, false, account, { quietFirst: firstSyncSaid });
+                return settle(out);
             }
-            // ⛔ 3E (plan 4.8): a No still writes the STOPS, and writes none of the adds. A stop is a decision the person made, and it is
-            // queued for the account in the same write, like a removals-only yes.
-            try {
-                applyChange(ctx, model, stopsOnly(change), queueOps);
-            }
-            catch (error) {
-                if (!(error instanceof GrantsUnreadableError))
-                    throw error;
-                return end(connectEnding({ kind: "grantsUnreadable", colour: ctx.colour, connectCommand: rerun }));
-            }
-            const out = stoppedOnEnding({
-                kind: "stoppedOnNo",
-                names: stopNames(change, folderLabels(model)),
-                holdsCredential: g.credential !== null,
-                setupUnfinished: setupNote(setup) === "unfinished",
-                connectCommand: rerun,
-            });
-            print(out);
-            if (queueOps && credentialAtStart)
-                await syncForVerb(ctx, false, account, { quietFirst: firstSyncSaid });
-            return settle(out);
         }
         // The ops the account is to hear about go into the SAME write as the grants: one `updateGrants`, so a crash cannot leave one
         // without the other. The account's own list (`g`) is already on the account and needs none.
@@ -462,6 +457,7 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
                 connectCommand: rerun,
             });
             print(out);
+            await applyTools(ctx, tools);
             // Removals reach the account too; nothing more to say about it.
             if (queueOps && credentialAtStart)
                 await syncForVerb(ctx, false, account, { quietFirst: firstSyncSaid });
@@ -507,7 +503,11 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
         const commit = clones.length > 0 ? installCommitHooksForReport(ctx, clones, rerun) : null;
         working = agentHookBeat(ctx, rerun, commit, work);
     }
-    if (options.signIn === true) {
+    // With the hooks, and before the sign-in: the tools read it from disk when they are called, so one that takes longer is enough.
+    await applyTools(ctx, tools);
+    // A server with the CLI's own sign-in makes both credentials at once, in `obtainCredential` below. This is the website's.
+    const serverSignsIn = renew || (options.signIn === true && (await renewalWanted(ctx, options, deps)));
+    if (options.signIn === true && !serverSignsIn && unasked === null) {
         // 0.17.1 D1: the grants and hooks are written, so a failed beat says what it left behind (`signInLeftBehind`): the signInFailed ending
         // prints nothing after the block, so the block is the only place the user learns that this run's writes stand.
         const code = await signInBeat(ctx, {
@@ -522,13 +522,22 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
             return end(connectEnding({ kind: "signInFailed", code }));
     }
     // ⛔ THE COMMIT, in this order: the grants (written above), then `credentials.json`, then the write-ahead row's deletion.
-    const committed = g.credential === null ? "committed" : commitG(ctx, g);
+    const committed = g.credential === null ? "committed" : await commitG(ctx, g);
     if (committed !== "committed") {
         // The row was settled by another command, or a concurrent mint holds credentials.json: nothing is saved, the finally revokes the
         // token held in memory, the grants already written stay, and the exit is 1 — never the exit-3 "connected over a dead credential".
         return end(connectEnding({ kind: "notCommitted", outcome: committed }));
     }
-    const got = await obtainCredential(ctx, deps, options, "repos");
+    const sessionsOwed = () => {
+        const { repos, folders } = toOffer(ctx, model, scanned, change, readPendingOffer(ctx.home));
+        return repos.length + folders.length > 0;
+    };
+    // ⛔ Before the sign-in, which may outlast this run: what came before is still owed, and a later run asks about it from this record.
+    if (unasked !== null && (options.noBackfill === true || !sessionsOwed()))
+        forgetOffer(ctx.home);
+    const got = await obtainCredential(ctx, deps, options, "repos", { renew, noticeShown: hasAdditions(change) });
+    if (unasked !== null)
+        noteSignIn(unasked, got);
     if (got.kind === "exit")
         return end(connectEnding({ kind: "obtainFailed", code: got.code }));
     // The credential exists now. A machine that had none was just minted one (by the beat above, or by `g`): its first sync is the
@@ -546,7 +555,7 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
         if (credentialChanged || queueOps) {
             // ONE bounded sync after the writes and before "Capture is on" (VQ, on VT's question): a repo granted or re-included in this
             // run is admitted in this run, not at the next verb. Silent on failure; `pending` is kept and the line below says so.
-            const after = await syncForVerb(ctx, false, account, { quietFirst: firstSyncSaid });
+            const after = await syncForVerb(ctx, false, account, { quietFirst: firstSyncSaid, unasked: unasked !== null });
             accountSync = after;
             if (after.kind === "ran" && after.disclosed === true)
                 firstSyncSaid = true;
@@ -554,7 +563,8 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
         // ⛔ SCREEN 2 — only for a machine that did NOT know the account when it showed the picker, after its own y/N, the credential
         // and the first sync, and BEFORE the hooks step so the hooks cover every clone named. A machine that already had a credential
         // saw the account's grants in the picker's "on your account" group and chose among them there.
-        if (minted && g.credential === null) {
+        // With nobody to ask, what the account has elsewhere stays there, and `status` lists it.
+        if (minted && g.credential === null && unasked === null) {
             const join = await joiningMachine(ctx, account, CONNECT.consentAnswers, firstSyncSaid);
             joined = join.names;
             askedNoMore = join.cancelled;
@@ -584,6 +594,9 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
             ? { delivery: null, withheld: false }
             : await sendTestCapture(ctx, pinned.keys, got.credential, found);
         probe = { hasLocator: pinned.pin.hasLocator, found, delivery, withheld };
+        if (delivery?.kind === "attempted" && delivery.conversationId !== undefined && here !== null) {
+            tools?.uploaded.push({ agent: dialectFor(ctx.agentId).id, where: here.slug, atMs: ctx.now().getTime() });
+        }
         if (isHeldDelivery(delivery)) {
             // A HOLD (A78): an older server's approval 403 for THIS repo. The generic hold line, never "Capture is on" over it and
             // no offer to upload more into it; the hooks were installed above, and the exit is `tail`'s (0).
@@ -618,38 +631,20 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
     // The backfill offer. Left out (`deps.backfill`), no offer is made and the ending is the one after a no. The URL follows
     // what LANDED (D19): the conversations list once at least one session was uploaded, whether the run finished or stopped.
     let url = probeUrl(probe);
-    // D-TEMP (T5): the offer leaves out the temporary folders the picker collapsed, unless the person granted them (a granted one is not in
-    // `model.temporaryFolders`). The same classifier as the picker, so the offer and the rows cannot disagree.
-    // The grants are read again here, because a temporary folder granted in THIS run is no longer collapsed.
-    const temporaryPaths = new Set(model.temporaryFolders.map((folder) => folder.path));
-    const grantedAtOffer = new Set(grantedFolders(ctx.home));
-    const parentFolders = (scanned.folders ?? []).filter((folder) => !temporaryPaths.has(folder.path) || grantedAtOffer.has(folder.path));
     // ⛔ THE OFFER'S INPUTS (4.4a, ENG-26): this run's additions and the joined repos, plus the `pending_offer` keys still granted. The
     // pending key is cleared here, by the run that reaches the offer step, whatever the person answers (or is not asked).
     const pending = readPendingOffer(ctx.home);
-    if (pending.length > 0) {
-        try {
-            updateGrants(ctx.home, (g) => g, { pending_offer: null });
-        }
-        catch (error) {
-            if (!(error instanceof GrantsUnreadableError))
-                throw error;
-        }
-    }
-    const offerEntries = [...additionEntries(change), ...joinedEntries(joined), ...pending];
-    // ⛔ #6 (4.13): `onRepos` was read BEFORE the joining question, so a joined repo was not in it. The offer reads the grants as they are NOW.
-    const onAfterJoin = onSlugs(ctx, model, change);
-    const offerRepos = scanned.repos.filter((repo) => onAfterJoin(normalizeSlug(repo.slug)) && offerEntries.some((entry) => entryNamesRepo(entry, repo.slug)));
-    // T7 (4.9, B5): the folders are this run's grants plus `pending_offer`'s folders still granted, never every scanned parent folder. A folder
-    // granted earlier is not offered again. The temporary-folder rule above (D-TEMP, T5) still applies to what is left.
-    const offeredFolderPaths = new Set([...(change.addFolders ?? []), ...pending.filter((entry) => entry.kind === "folder").map((entry) => entry.value)].filter((path) => grantedAtOffer.has(path)));
-    const offerFolders = parentFolders.filter((folder) => offeredFolderPaths.has(folder.path));
+    if (unasked === null)
+        forgetOffer(ctx.home);
+    const { repos: offerRepos, folders: offerFolders } = toOffer(ctx, model, scanned, change, [...additionEntries(change), ...joinedEntries(joined), ...pending]);
     // T7 (4.9, B3): `--no-backfill` makes no offer, asks nothing, and the clear above has already emptied `pending_offer`. (Its test-capture
     // skip is `pinForAdditions`'s: no pin, no send.)
     const noBackfill = options.noBackfill === true;
     let uploaded = 0;
-    if (deps.backfill !== undefined && !noBackfill && (offerRepos.length > 0 || offerFolders.length > 0) && !askedNoMore) {
-        const outcome = await deps.backfill(ctx, offerRepos, offerFolders);
+    // ⛔ NOT UPLOADED WHERE NOBODY CAN BE ASKED. What came before is the person's to send, so the offer stays owed and the last line asks
+    // (`printUnasked`).
+    if (unasked === null && deps.backfill !== undefined && !noBackfill && (offerRepos.length > 0 || offerFolders.length > 0) && !askedNoMore) {
+        const outcome = await deps.backfill(ctx, offerRepos, offerFolders, { onUploaded: (session) => tools?.uploaded.push(session) });
         uploaded = outcome.kind === "declined" ? 0 : outcome.uploaded;
         if (outcome.kind !== "declined" && outcome.uploaded > 0)
             url = URLS.conversations;
@@ -660,9 +655,10 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
     const recap = capture.kind === "on" ? CONNECT.recap(machineSummary(capture)) : null;
     // Codex rvprb #3: a check withheld at send time says why nothing was sent (the muted note), and the ending is the sent-nothing one.
     const withheld = probe?.withheld === true;
-    // ⛔ P6's T20 ruling (2026-11-22): on a withheld run the Next line prints only when capture is still on after the send-time re-check (the
-    // recap's own guard). Its "one of them" is then the recap's repos, which no longer include the withheld one; with nothing on, it is dropped.
-    const next = url === URLS.dashboard && uploaded === 0 && (!withheld || capture.kind === "on")
+    // ⛔ The Next line prints only when capture is on, the recap's own guard: its "one of them" is the recap's repos. With nothing on (a check
+    // withheld at send time, or a run that added none), a session started anywhere would never arrive.
+    const last = unasked === null ? (nextStep(ctx, tools) ?? nothingCaptured(ctx, null)) : null;
+    const next = last === null && url === URLS.dashboard && uploaded === 0 && capture.kind === "on"
         ? CONNECT.nextStep(channelCommand(ctx.env, ctx.selfPath, COMMANDS.status))
         : null;
     return end(connectEnding({
@@ -673,6 +669,7 @@ async function connectPickerRun(ctx, options, deps, here, keys, g, names) {
         recap,
         note: withheld ? CONNECT.checkWithheld : noBackfill ? CONNECT.noBackfillRecap : null,
         next,
+        last,
     }));
 }
 /**
@@ -741,10 +738,11 @@ function probeUrl(probe) {
     return id === undefined ? URLS.commits : URLS.conversation(id);
 }
 function checklistChoice(ctx, options, model) {
-    if (options.typed === true || !ctx.stdinIsTty)
-        return { kind: "typed", why: null };
-    // (A piped stdout never reaches here: `connectPickerRun` refuses it first, ENG-31.)
     const out = ctx.stdout;
+    // ⛔ Output in a file is no place to draw a list: the person would see nothing and the command would wait for keys. The typed prompt is
+    // shown to them on the error stream (`terminal.ts`).
+    if (options.typed === true || !ctx.stdinIsTty || out.isTTY !== true)
+        return { kind: "typed", why: null };
     // FA5: nothing to list means no list on any terminal, so no switch line may promise one (checked before TERM and the width).
     // A folder counts (4.5), a temporary one too (T5c): a machine whose sessions are all in folders outside a repo gets the checklist.
     const listed = model.onNow.length + model.owners.length + model.account.length + model.turnedOff.length + model.folders.length + model.temporaryFolders.length;
@@ -843,6 +841,34 @@ async function typedPick(ctx, model, nowMs, offerAccount, shown) {
         }
     }
 }
+/**
+ * The choice where nobody can be asked and nothing was named: the repository the command runs in, on a machine that captures nothing yet.
+ * A machine that is set up gains nothing by itself, and a repository the person turned off stays off until somebody names it.
+ */
+function pickUnasked(ctx, model, here, keys, run) {
+    const { home } = ctx;
+    const repo = here !== null && here.kind === "repo" ? normalizeSlug(here.slug) : null;
+    if (choiceSaved(home)) {
+        if (repo !== null && !slugGrantedHere(home, repo))
+            run.leftOut = { name: repo, add: repo, turnedOff: leftOffAfter(home, repo, NO_CHANGE, []) };
+        if (keys === null && !atHome(ctx)) {
+            const folder = realpathSync(ctx.cwd);
+            const standing = folderStandingOf(home, folder);
+            if (standing !== "granted")
+                run.leftOut = { name: folderName(folder, home), add: HERE, turnedOff: standing === "denied" };
+        }
+        return { kind: "none" };
+    }
+    if (repo === null) {
+        run.found = model.owners.flatMap((group) => group.repos.map((one) => one.slug));
+        return { kind: "none" };
+    }
+    if (leftOffAfter(home, repo, NO_CHANGE, [])) {
+        run.leftOut = { name: repo, add: repo, turnedOff: true };
+        return { kind: "none" };
+    }
+    return { kind: "change", change: { ...NO_CHANGE, addRepos: [repo] }, noClone: new Set() };
+}
 /** How many repos an owner row covers HERE: the same count the owner row printed (`a1  all 2 repos here`), so they agree. */
 function reposByOwner(model) {
     return new Map(model.owners.map((group) => [normalizeOwner(group.owner), group.repos.length]));
@@ -862,10 +888,17 @@ function pickFromNames(ctx, model, names) {
     const addOwners = new Set();
     const addRepos = new Set();
     const turnOn = new Set();
+    const addFolders = new Set();
     const noClone = new Set();
     const alreadyOn = [];
     for (const name of names) {
-        if (name.kind === "owner") {
+        if (name.kind === "folder") {
+            if (folderStandingOf(ctx.home, name.key) === "granted")
+                alreadyOn.push(name.token);
+            else
+                addFolders.add(name.key);
+        }
+        else if (name.kind === "owner") {
             if (grants.owners.includes(name.key) || model.onNow.some((r) => r.kind === "owner" && r.key === name.key)) {
                 alreadyOn.push(name.token);
                 continue;
@@ -895,6 +928,7 @@ function pickFromNames(ctx, model, names) {
         stopOwners: [],
         stopRepos: [],
         stopClones: [],
+        ...(addFolders.size > 0 ? { addFolders: [...addFolders] } : {}),
     };
     if (!hasAdditions(change))
         return { kind: "none" };
@@ -977,6 +1011,22 @@ function pickerSetup(ctx, deps, probes, syncUnauthorized) {
         commitHooks: probes.findings,
     }, deps.setup);
 }
+/**
+ * The sessions from before that `entries` name and this machine may upload: the repositories the scan found sessions in, and the folders.
+ * Read after the grants are written, because they decide what is on.
+ */
+function toOffer(ctx, model, scanned, change, entries) {
+    // ⛔ #6 (4.13): the joining question may have added a repo since the hooks were written. The grants are read as they are NOW.
+    const on = onSlugs(ctx, model, change);
+    // D-TEMP (T5): a temporary folder is offered only when the person granted it, so being granted is the whole test.
+    const granted = new Set(grantedFolders(ctx.home));
+    // T7 (4.9, B5): only the folders the entries name, never every scanned parent folder. One granted earlier is not offered again.
+    const named = new Set(entries.filter((entry) => entry.kind === "folder").map((entry) => entry.value));
+    return {
+        repos: scanned.repos.filter((repo) => on(normalizeSlug(repo.slug)) && entries.some((entry) => entryNamesRepo(entry, repo.slug))),
+        folders: (scanned.folders ?? []).filter(({ path }) => named.has(path) && granted.has(path)),
+    };
+}
 /** What this run added, as `pending_offer` entries: owners, repos (including a re-include), and folders. */
 function additionEntries(change) {
     return [
@@ -1046,6 +1096,10 @@ function applyChange(ctx, model, change, queueOps) {
     // A removal is a decision, not a forgetting: the folder is turned OFF (and offered again), so `status` does not call it undecided.
     for (const path of change.stopFolders ?? [])
         excludeFolder(ctx.home, path, ctx.now());
+}
+/** `off acme/`: the owner's grant goes, as unticking it here does it. `tell`: queue it for the account in the same write. */
+export function stopOwner(ctx, owner, tell) {
+    applyChange(ctx, { onNow: [] }, { ...NO_CHANGE, stopOwners: [owner] }, tell);
 }
 /** Does the change stop anything? */
 function hasStops(change) {
@@ -1180,10 +1234,6 @@ cloneDenied = false) {
 function proofWhy(working) {
     if (working.length === 0)
         return [];
-    return [AGENT_HOOKS.proof(workingNames(working.map(agentProofLabel)), working.includes("claude-code"))];
-}
-/** The agent's name in the proof sentence ("Claude Code, Codex or Cursor"). */
-function agentProofLabel(id) {
-    return id === "claude-code" ? "Claude Code" : id === "codex-cli" ? "Codex" : "Cursor";
+    return [AGENT_HOOKS.proof(workingNames(working.map((id) => AGENT_NAMES[id])), working.includes("claude-code"))];
 }
 //# sourceMappingURL=connect_picker.js.map

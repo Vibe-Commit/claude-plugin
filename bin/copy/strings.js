@@ -40,6 +40,8 @@ export const HELP = {
         read: "Write a recorded conversation to a file you can search.",
         report: "Show this repository's capture coverage.",
         off: "Stop capturing a repository: this one, or one you name.",
+        erase: "Erase a recorded session, or cancel an erase that is waiting.",
+        machines: "List what is signed in to your account, and end a sign-in.",
         finalize: "Close a finished session so its last commits can be recorded.",
     },
     /** The top-level help's two channel lines (CEO-13): the command is passed through `channelCommand`, so a plugin install prints its own. */
@@ -61,7 +63,7 @@ export const HELP = {
         // `-wal`/`-shm` journal files beside it, as any SQLite reader does, so the line claims only what is true.
         scan: "List the repositories coding agents have been used in on this machine. Uploads nothing and changes no setting.",
         // `D14`/`D15`. Offered by `connect` too. Asks first (default N) and says what it will not do.
-        backfill: "Upload earlier coding-agent sessions still on this machine, for the repositories you chose. Asks first; no commit links.",
+        backfill: "Upload earlier coding-agent sessions still on this machine, for the repositories you chose. Asks first in a terminal; no commit links.",
         status: "Show whether capture is on for this repo, or for this machine outside a repo, and when it last succeeded.",
         // 4.15 (T15): the approved help line, verbatim. The same sentence as `HELP.short.off`.
         off: "Stop capturing a repository: this one, or one you name.",
@@ -72,6 +74,8 @@ export const HELP = {
         read: "Write a recorded conversation to a file in this workspace, so an agent can search it and read one turn at a time. The folder is never committed.",
         // FB4 (review finding 7, plan 4.3): the approved text. The coverage is the whole repository, so no window is named (4.16).
         report: "Show this repository's capture coverage.",
+        erase: "Erase a recorded session: its text and its title. In a terminal it asks first and deletes at once. Run by an agent, or with no terminal, it hides the session at once and deletes it 24 hours later, and until then it can be cancelled. The copy of the session on this computer is not touched.",
+        machines: "List the machines and agents signed in to your account: what each can do, when it signed in and with which key. `revoke` ends a sign-in and blocks its SSH key. `allow` lets that key sign in again.",
         // `TODOS[146]`. Typed by a person or a script AFTER a one-shot run, so it is in the list.
         finalize: "Close a finished session's last turn so commits made in it can be recorded.",
     },
@@ -86,27 +90,30 @@ export const HELP = {
      */
     verbs: {
         connect: {
-            usage: "vibecommit connect [owner/repo | owner/]... [--device] [--sign-in] [--no-backfill] [--typed]",
+            usage: "vibecommit connect [owner/repo | owner/ | .]... [--agents <list>] [--github <account>] [--device] [--sign-in] [--no-backfill] [--typed]",
             options: [
+                ["--agents", "The agents that get VibeCommit's history tools: claude-code, codex, cursor, or several with commas. They can read every session you can read."],
+                ["--github", "The GitHub account to sign in as. A machine signed in as another one switches to it."],
                 ["--device", "Sign in with a code approved on another device, for a machine with no browser."],
                 // T7 (4.9, DX-12 as amended by ENG-16): the amended line. DX-12's own "Send nothing written before this run" overclaimed (a session
                 // open before the run can upload from its first byte after a restart), so this one says only what the run does.
                 ["--no-backfill", "This run sends no check and offers no earlier sessions."],
                 // 0.17.1 D3 (P7's words, on Alexander's veto list): the beat runs AFTER the grants and hooks are written, not before connecting.
-                ["--sign-in", "Sign in through the browser after your choices are saved."],
+                ["--sign-in", "Make this machine's sign-in again, after your choices are saved."],
                 ["--typed", "Use the typed prompt even on a terminal, for a screen reader."],
             ],
             exits: [
                 // 0.17.5 (P7 FINAL): every connect run starts with the verb-start retry, so the row makes no claim about changes.
                 ["0", "Done, or stopped at q, Esc, an empty typed answer, or a No."],
-                ["1", "Failed, cancelled with Ctrl+C, or a replacement credential was declined."],
-                ["2", "Bad arguments, or no person at a terminal to answer the consent question."],
-                ["3", "No credential could be saved, or this machine's credential is not accepted."],
+                ["1", "Failed, cancelled with Ctrl+C, a replacement credential was declined, or an agent named with --agents did not get the tools."],
+                ["2", "Bad arguments, or --device without a terminal."],
+                ["3", "No credential could be saved, this machine's credential is not accepted, or the sign-in still waits for approval on GitHub."],
             ],
         },
         auth: {
-            usage: "vibecommit auth [--stdin | --paste | --device]",
+            usage: "vibecommit auth [--github <account>] [--stdin | --paste | --device]",
             options: [
+                ["--github", "The GitHub account to sign in as. A machine signed in as another one switches to it."],
                 ["--stdin", "Read the credential from standard input and stop after saving it."],
                 ["--paste", "Skip the browser and paste a credential made in Settings."],
                 ["--device", "Sign in with a code approved on another device."],
@@ -114,8 +121,8 @@ export const HELP = {
             exits: [
                 ["0", "Credential saved."],
                 // 0.17.2 (P7): on the browser path the sign-in may have written session.json, so the row names the credential.
-                ["1", "No credential was saved."],
-                ["2", "Bad arguments, such as a credential passed as an argument."],
+                ["1", "No credential was saved, or the sign-in still waits for approval on GitHub."],
+                ["2", "Bad arguments, such as a credential passed as an argument, or --device without a terminal."],
             ],
         },
         scan: {
@@ -135,7 +142,7 @@ export const HELP = {
             exits: [
                 ["0", "Done, declined at the question, or interrupted with Ctrl+C."],
                 ["1", "The server stopped the run, could not be reached or refused this machine's credential, or it could not run. Nothing already sent is lost; run it again to resume."],
-                ["2", "No terminal, or an argument it does not take."],
+                ["2", "An argument it does not take."],
                 ["3", "Not connected."],
                 ["4", "Nothing to upload."],
             ],
@@ -152,14 +159,36 @@ export const HELP = {
         },
         // T15 (CLI UX PR-B), D-OFFHELP: the shared screen. Row wording is DRAFT; the usage line and the one-name rule are the plan's.
         off: {
-            usage: "vibecommit off [owner/repo]",
+            usage: "vibecommit off [owner/repo | owner/]",
             options: [],
             // DRAFT copy (CLI UX PR-B, T15): 4.15's "takes exactly one name", said where the options would be; the usage line shows the name is optional inside a repo.
-            noOptions: "None. Its one argument is a repository, as owner/repo; inside a repo it can be left out.",
+            noOptions: "None. Its one argument is a repository, as owner/repo, or a whole owner, as owner/. Inside a repo it can be left out.",
             exits: [
                 ["0", "Stopped, or nothing to do."], // DRAFT copy (CLI UX PR-B, T15): the row wording.
                 ["1", "Failed."], // DRAFT copy (CLI UX PR-B, T15): the row wording.
-                ["2", "Bad arguments, including owner/ (use the picker)."], // DRAFT copy (CLI UX PR-B, T15): the row wording.
+                ["2", "Bad arguments."],
+            ],
+        },
+        erase: {
+            usage: "vibecommit erase [--cancel] <conversation>",
+            note: "The conversation is an ID, from your agent's answer.",
+            options: [["--cancel", "Cancel an erase that is still waiting. The session can be read again."]],
+            exits: [
+                ["0", "Erased, hidden until it is deleted, cancelled, or declined at the question."],
+                ["1", "Failed, or the session is not yours to erase."],
+                ["2", "Bad arguments."],
+                ["3", "Not signed in, or this machine was revoked."],
+            ],
+        },
+        machines: {
+            usage: "vibecommit machines [revoke <machine> | allow <machine>]",
+            options: [],
+            noOptions: "None. A machine is named by its ID, short or full, or by its name.",
+            exits: [
+                ["0", "Listed, revoked, allowed, or declined at the question."],
+                ["1", "Failed, or no machine has that ID or name."],
+                ["2", "Bad arguments, or more than one machine matches."],
+                ["3", "Not signed in, or this machine was revoked."],
             ],
         },
         // DRAFT copy (PR-a, plan section 2.6 and D8).
@@ -808,24 +837,10 @@ export const CONNECT = {
     // --- Mechanism copy (CR-016). ---
     /** The `[y/N]` suffix. The capital is the default and the default is NO. */
     consentAnswers: "[y/N]",
-    /**
-     * Non-TTY refusal — DESIGN.md §13.7 exit 2, D65 §DR7. PR 6 item 6: written for an AGENT that hit it, which is who reaches
-     * this branch. It says who must answer ("a person"), that an agent cannot, and what to relay, and it carries the code
-     * `CONSENT_NEEDS_TTY` for a wrapper to key on — PR 7 registered it and renders it on the block's own code line, so it is not
-     * repeated in the sentence. No `--yes`: that would bypass consent (D65 §DR7). The `what` line has no "you" (§13.6).
-     */
-    nonInteractiveWhat: "Consent needs a person at a terminal.",
-    nonInteractiveWhy: "An agent cannot answer it, and standard input is not a terminal. Nothing was read and nothing was uploaded.",
-    /** A repo with no remote has a folder to name; the label is the fix and the command follows it. */
-    nonInteractiveFix: (folder) => `Ask the user to run this in ${folder}:`,
-    /**
-     * The picker path's refusal (VQ + VT, PR 6 item 6 fit): it names no folder (the picker is not about one repo), has no
-     * "you" in the `what` line, and is reached BEFORE the scan beat, so "Nothing was read and nothing was uploaded" stays
-     * literally true.
-     */
-    pickerNonInteractiveWhat: "Choosing repositories needs a person at a terminal.",
     /** CR-PRB T12 (4.11, DX-2): what a name may be. Verbatim from the plan. */
-    nameWhy: "Name a repository as owner/repo, or every repository of an owner as owner/.",
+    nameWhy: "Name a repository as owner/repo, every repository of an owner as owner/, or the folder you're in as a dot.",
+    hereIsHome: "A dot is the folder you're in, and that is your home folder. Run it in a project's folder.",
+    hereGoesAlone: "The folder you're in has no remote, so it is added on its own. Run it again with nothing but the dot.",
     /**
      * CR-PRB T12 (4.11, DX-5): names with `--typed`. DRAFT copy (CLI UX PR-B): the plan gives the rule and the fix, not the words.
      */
@@ -836,28 +851,11 @@ export const CONNECT = {
     // DRAFT copy (CLI UX PR-B):
     argsConflictFix: "Run it without `--typed`:",
     /**
-     * CR-PRB ENG-31 (plan 4.5, the piped-output paragraph): stdout is not a terminal, so the consent question cannot be shown. The what
-     * line is the plan's own sentence (verbatim).
-     */
-    outputNotTerminalWhat: "This output isn't a terminal, so the consent question can't be shown.",
-    // DRAFT copy (CLI UX PR-B): the plan gives the what line and the fix's rule, not the why or the label.
-    outputNotTerminalWhy: "The question would be written where nobody can read it.",
-    // DRAFT copy (CLI UX PR-B):
-    outputNotTerminalFix: "Ask the user to run this in a terminal, without redirecting the output:",
-    pickerNonInteractiveWhy: "An agent cannot answer it, and standard input is not a terminal, so no repository can be chosen and consent cannot be asked. Nothing was read and nothing was uploaded.",
-    pickerNonInteractiveFix: "Ask the user to run this in a terminal:",
-    /**
      * CR-PRB T11 (plan §4.10, C1 = 3F): the covered repo's line, with its slug. Verbatim from the plan.
      */
     alreadyConnected: (slug) => `Capture is already on for ${slug} (this repo).`,
     /** The local: repo's covered line (no slug to name): today's words, kept on the local: path only. */
     alreadyConnectedLocal: "Capture is already on for this repository.",
-    /**
-     * CR-PRB T11 (ENG-30): the fix label of the question-free block a non-terminal covered repo prints when a sign-in is needed.
-     * DRAFT copy (CLI UX PR-B): the plan names the command and not the words around it.
-     */
-    // DRAFT copy (CLI UX PR-B):
-    coveredSignInFixLabel: "Finish setup in a terminal:",
     /**
      * 0.7.0. `grants.json` is present and unreadable, which denies this repository whatever consent it has (see
      * `consent.ts`'s `isCaptureAllowed`). Answering the consent prompt could not change that, so `connect` stops
@@ -1126,6 +1124,8 @@ export const SIGNIN = {
     malformedFix: "Report this, with the command you ran:",
     /** A session already exists, so sign-in is a no-op. The standalone `connect --sign-in` says this (it is the whole step there). */
     alreadySignedIn: "Already signed in on this machine.",
+    /** Two sign-ins ran at once and the later one was saved first. */
+    superseded: "A newer sign-in on this machine finished first, so this one was not saved.",
     /**
      * P7 ruling (2026-11-22): the same reused session as the first half of a MINT (`browserCredential`, on connect's path and on auth's).
      * There "Already signed in" lands right after connect's "…Signing in again." and reads as a contradiction; this says what happens.
@@ -1254,6 +1254,8 @@ export const SCAN = {
  * `folder not recorded` is a transcript that records none.
  */
 export const BACKFILL = {
+    /** After a run where nobody could be asked: how to take one session back. */
+    toErase: (command) => `To erase one of them: ${command}`,
     /** T7 (4.9): the offer inside `connect`. The standalone `vibecommit backfill` keeps its own words (`offerHeading`, `question`, `declined`). */
     offerHeadingOptional: "Optional: upload earlier sessions too",
     /** T7 (4.9): the note inside `connect`: it says that answering No changes nothing about capture. */
@@ -1381,10 +1383,6 @@ export const BACKFILL = {
     grantsUnreadableWhat: "Backfill can't run: ~/.vibecommit/grants.json can't be read.",
     grantsUnreadableWhy: "Capture is stopped on this machine for every repository that has a remote until the file is readable. Nothing was read and nothing was uploaded.",
     grantsUnreadableFixLabel: "Fix the file or move it aside, then run:",
-    /** Exit 2. A prompt that proceeds when nobody can answer it is not a prompt. */
-    nonInteractiveWhat: "`backfill` needs an interactive terminal.",
-    nonInteractiveWhy: "Standard input is not a terminal, so the question before uploading cannot be answered. Nothing was read and nothing was uploaded.",
-    nonInteractiveFix: "Run this in a terminal:",
     /** The credential was rejected mid-run (a 401): the same block `finalize` shows, in this verb's words. */
     credentialStoppedWhat: "Upload stopped: this machine's credential is no longer accepted.",
     credentialStoppedWhy: "Nothing already sent is lost, and a re-run offers the sessions not yet uploaded.",
@@ -1649,6 +1647,7 @@ export const PICKER = {
 /** `vibecommit off`. */
 export const OFF = {
     done: "Capture is off for this repository.",
+    doneFolder: "Capture is off for this folder.",
     /**
      * 0.7.0, a claims-register row. A repo with a remote is turned off BY SLUG, which reaches every clone of it on this
      * machine. Slice 2 extends the sentence to the other machines once they sync; until then it says only what is true.
@@ -1656,7 +1655,7 @@ export const OFF = {
     doneSlug: (slug) => `Turned off ${slug} for every clone on this machine.`,
     /** D31: bare `off` outside a repository. The picker is where an owner or another repo is unticked. */
     outsideRepoWhat: "`off` turns off the repository you're in.",
-    outsideRepoFixLabel: "To stop capturing an owner or another repo, untick it in the picker:",
+    outsideRepoFixLabel: "To stop capturing something else, name it with `off`, or untick it in the picker:",
     /** `grants.json` is unreadable, so the exclusion could not be recorded. The clone's own consent was still withdrawn. */
     grantsUnreadableWhat: "The turn-off could not be recorded: ~/.vibecommit/grants.json can't be read.",
     grantsUnreadableWhy: "Capture is already stopped for this repository while the file can't be read, and this clone's own consent was withdrawn.",
@@ -1684,22 +1683,22 @@ export const OFF = {
     note: "Sessions already recorded are unaffected.",
     /** D-OFFBACK (3G, 4.15): the way back, after every success. `command` is `vibecommit connect <owner/repo>`, through `channelCommand`. */
     wayBack: (command) => `To turn it back on: ${command}`,
-    /** D-OFFBACK: a `local:` clone has no repository name to give, so the way back runs inside it. `command` is `vibecommit connect`. */
+    /** D-OFFBACK: a `local:` clone has no repository name to give, so the way back runs inside it. `command` is `vibecommit connect .`. */
     wayBackLocal: (command) => `To turn it back on, run inside it: ${command}`,
     // `TODOS[184]`. `off` used to ignore `argv` entirely and always run — a stray
     // argument, including `--help`'s own flag landing here by a bug, must never
     // silently revoke consent. Same shape as `AUTH.argvWhat`/`argvWhy`.
     unrecognizedArgWhat: "That is not something `vibecommit off` understands.",
     /** 4.15 / DX-10 (T15): the why line for a refused name, verbatim from the plan. Not on owner/, which has its own why. */
-    unrecognizedArgWhy: "`off` takes at most one repository, as owner/repo.",
+    unrecognizedArgWhy: "`off` takes at most one name: a repository, as owner/repo, or an owner, as owner/.",
     /**
      * Every `off` refusal says it turned nothing off: a refused argument never removes a grant (TODOS[184]). 0.17.4 (P7 FINAL): it was
      * "Nothing was changed.", which the verb-start revoke retry (cli.ts) can falsify: it runs first and can revoke a credential.
      */
     nothingChanged: "Nothing was turned off.",
-    /** 4.15 Owners (T15): `off owner/` names a whole owner, which is removed in the picker. The `what` line names the token (DX-2). DRAFT copy. */
-    ownerWhat: (token) => `\`${token}\` is a whole owner; \`off\` turns off one repository.`,
-    ownerFixLabel: "To stop a whole owner, untick it in the picker:",
+    /** `off owner/`: what stays on because it was chosen by itself. `command` turns off the first of them. */
+    stillOn: (names, command) => `Still on, because they were chosen by name: ${names}. To turn one off: ${command}`,
+    ownerGrantsUnreadableWhy: "Nothing that is granted by name is captured while the file can't be read.",
     /** A fix line for `off` on a repository: `vibecommit off <target>`. Printed through `channelCommand` at the call (DX-14). */
     offCommand: (target) => `vibecommit off ${target}`,
     /** The placeholder the outside-a-repo why line names: a pattern, not a fix line. Printed through `channelCommand` (DX-14). */
@@ -2242,6 +2241,10 @@ export const FINALIZE = {
     cancelled: "Cancelled. Nothing was closed.",
     unknownSession: (id) => `This repository has no captured session ${id}.`,
     transcriptMissing: (id) => `Could not find the transcript for session ${id}.`,
+    /** The session waits for another account this machine was signed in to. `account` is `""` when nobody can name it. */
+    otherAccount: (id, account) => account === "" ? `Session ${id} was recorded under another account.` : `Session ${id} was recorded under @${account}.`,
+    otherAccountWhy: (now) => `This machine is signed in as ${now === null ? "somebody else" : `@${now}`} now, so it was not sent. Nothing was closed.`,
+    otherAccountFix: "To upload waiting sessions to the account signed in now, run:",
     ambiguousSession: (id, count) => `${count} Codex transcripts have the session id ${id}.`,
     // 0.17.8 (P11): never "nothing was sent": the session's recorded firings may already have been replayed before the lookup.
     ambiguousSessionWhy: "finalize closes one transcript and does not choose between them. Nothing was closed.",
@@ -2439,6 +2442,8 @@ export const DEVICE = {
     conflictWhat: "--device and --paste cannot be used together.",
     conflictWhy: "One waits for an approval elsewhere; the other asks for a credential here.",
     conflictFix: "Pick one:",
+    githubConflictWhat: "--device and --github cannot be used together.",
+    githubConflictWhy: "A code signs in the account that approves it on the website, whichever was named here.",
     /**
      * The ticket could not be redeemed (expired, spent, or the service refused the mint). A base sentence: the path adds its tail
      * (`withMintTail`), as for `AUTH`'s mint whys (0.17.1).
@@ -2778,6 +2783,9 @@ export const SYSTEM_MESSAGE = {
     credentialEndingFallback: (date) => `VibeCommit: this machine's credential ends ${date}. Renew it: vibecommit.ai/install`,
     /** capture 0.17.6 A2 (P7 FINAL): state 5 for a VIBECOMMIT_TOKEN credential. No path, so no fallback. */
     credentialEndingEnv: (date) => `VibeCommit: VIBECOMMIT_TOKEN ends ${date}. Replace its value before then.`,
+    /** From a week before the sign-in stops reading. Uploads have their own credential and go on, so this says only what ends. */
+    readingEnding: (date, connectCommand) => `VibeCommit: agents can read your history until ${date}. Run \`${connectCommand}\` to renew it.`,
+    readingEndingFallback: (date) => `VibeCommit: agents can read your history until ${date}. To renew it, sign in to VibeCommit again.`,
     /** Templated on both versions — style guide §10.1 state 3. */
     unsupportedRuntime: (floor, running) => `VibeCommit needs Node ${floor} or newer; hooks are running on Node ${running}. Nothing is being captured.`,
     /**
@@ -2862,6 +2870,8 @@ export const COMMANDS = {
      * no-terminal sign-in block, and by `--device` without a terminal. Always through channelCommand.
      */
     connectDevice: "vibecommit connect --device",
+    /** The folder it runs in: the way to name one that has no `owner/repo`. */
+    connectHere: "vibecommit connect .",
     /** `D33 · 27A`. */
     scan: "vibecommit scan",
     /** `D14`/`D15`. */
@@ -2879,6 +2889,15 @@ export const COMMANDS = {
     unsetToken: "unset VIBECOMMIT_TOKEN",
     /** `CR-084d`. A FLAG, not a verb — `--help`'s verb list and its golden file do not move. */
     signIn: "vibecommit connect --sign-in",
+    connectGithub: (login) => `vibecommit connect --github ${login}`,
+    /** What stands for the account where none is known yet (`signInAsCommandFor`). */
+    accountShape: "<account>",
+    machines: "vibecommit machines",
+    machinesRevoke: (id) => `vibecommit machines revoke ${id}`,
+    machinesAllow: (id) => `vibecommit machines allow ${id}`,
+    eraseShape: "vibecommit erase <conversation>",
+    erase: (id) => `vibecommit erase ${id}`,
+    eraseCancel: (id) => `vibecommit erase --cancel ${id}`,
     status: "vibecommit status",
     /** `TODOS[146]`. */
     finalize: "vibecommit finalize",
@@ -2992,6 +3011,10 @@ export const URLS = {
     pluginBundle: "https://github.com/Vibe-Commit/claude-plugin",
     /** The reconnect page `SYSTEM_MESSAGE.credentialRejectedFallback` points at. */
     install: "https://vibecommit.ai/install",
+    terms: "https://www.vibecommit.ai/terms",
+    privacy: "https://www.vibecommit.ai/privacy",
+    /** Where a person adds a public SSH key to their GitHub account. */
+    githubKeys: "https://github.com/settings/keys",
 };
 /**
  * PR-A T22a: the refusal block for the shared argument check (`src/args.ts`, plan 4.11 DX-2, D-ARGS).

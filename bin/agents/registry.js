@@ -307,4 +307,24 @@ export function committingSession(env, ancestry) {
         return { kind: "walk_failed" };
     }
 }
+/**
+ * Which agent is running this command, for a person's or an agent's own command line rather than a commit: the one whose evidence is in the
+ * environment, else the nearest one in the process tree. `null`: none is. `"unknown"`: the process tree could not be read, so nobody can say.
+ */
+export function runningAgent(env, ancestry) {
+    const found = committingSession(env, ancestry);
+    if (found.kind === "walk_failed")
+        return "unknown";
+    if (found.agent !== null)
+        return found.agent;
+    const names = ancestry();
+    if (names === null)
+        return "unknown";
+    for (const name of names.map(executableName)) {
+        const claimed = DIALECTS.find((dialect) => dialect.claimsProcess(name));
+        if (claimed !== undefined)
+            return claimed.id;
+    }
+    return null;
+}
 //# sourceMappingURL=registry.js.map
