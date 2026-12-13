@@ -86,6 +86,12 @@ All notable changes to this plugin will be documented here.
 
 ### Changed
 
+- **The history tools start from the bundled client.** `.mcp.json` runs
+  `node ${CLAUDE_PLUGIN_ROOT}/bin/index.js mcp --agent=claude-code` in place of the server's
+  address. The address needed a sign-in of its own, which Claude Code could not complete against
+  the server. The bundled client uses the sign-in that `connect` makes, and answers with the
+  command to run when there is none. It needs a bundle of capture 0.19.0 or later: an earlier one
+  has no `mcp` command.
 - **The rules text teaches the new read tools (MCP PR2).** The read section names `explain_code`,
   `find_conversations` and `read_conversation` in place of the three read tools the server retired,
   keeps `commit_coverage` and `diff_conversation`, and adds: the edit-time sentence ("Before changing

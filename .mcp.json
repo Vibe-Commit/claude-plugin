@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "vibecommit": {
-      "type": "http",
-      "url": "https://api.vibecommit.ai/mcp"
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/index.js", "mcp", "--agent=claude-code"]
     }
   }
 }

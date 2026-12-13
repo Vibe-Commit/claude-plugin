@@ -16,8 +16,9 @@ That's it. Claude Code now:
 - Fires Claude Code hooks on `Stop`, `PreCompact`, and `SessionEnd` that invoke
   the bundled capture client directly — capture that does not depend on the
   agent calling a tool
-- Connects the VibeCommit MCP server, so your agent can explain code from the
-  sessions behind it and find, read and diff your captured history
+- Starts VibeCommit's history tools from the same bundled client, so your agent
+  can explain code from the sessions behind it and find, read and diff your
+  captured history, once this machine is signed in
   (`explain_code`, `find_conversations`, `read_conversation`,
   `commit_coverage`, `diff_conversation`)
 
@@ -35,7 +36,7 @@ and until then a session shows *"VibeCommit is installed but not connected."* Th
   vibecommit connect
   ```
 
-  Run `vibecommit connect` from any folder and choose what to capture: whole owners, including repositories you clone later, or single repositories. On a machine with no credential it opens your browser to sign in and saves the credential for you; there is nothing to copy or paste.
+  Run `vibecommit connect` from any folder and choose what to capture: whole owners, including repositories you clone later, or single repositories. It signs you in with your GitHub account, with an SSH key that GitHub lists for it or in the browser, and there is nothing to copy or paste. One sign-in serves the hooks and the history tools. It can give the history tools to Codex and Cursor too, and it adds no second entry to Claude Code, because the plugin brings its own.
 - **Run the bundled client.** Without npm, run the plugin's own client with Node:
   `node <the plugin's bin/index.js> connect`. The path is inside Claude Code's plugin directory; when
   anything needs reconnecting, the message names the exact command for your install (when that would make the line too long, it points to `vibecommit.ai/install` instead).
@@ -52,7 +53,7 @@ The plugin installs hooks and the MCP server config:
 |---|---|
 | `hooks/hooks.json` | `Stop`, `PreCompact` and `SessionEnd` hooks that run the bundled capture client |
 | `bin/` | The vendored capture client those hooks invoke |
-| `.mcp.json` | MCP server config pointing at `https://api.vibecommit.ai/mcp` |
+| `.mcp.json` | MCP server config that starts the bundled client's `mcp` command, which uses this machine's sign-in |
 
 **The rules files are not installed by the plugin.** `AGENTS.md`, `CLAUDE.md` and
 `.claude/skills/vibecommit/SKILL.md` in this repository are the canonical rules text,
@@ -64,10 +65,9 @@ server's `setup` tool, which writes them into your repository as a managed secti
 
 ## Cross-vendor users
 
-Using Codex or Cursor? Install the CLI above: `vibecommit connect` adds capture for them too. For other agents, and for the MCP server and rules files in any agent (Claude Code included), use the VibeCommit setup tool: https://www.vibecommit.ai/install
+Using Codex or Cursor? Install the CLI above: `vibecommit connect` adds capture and the history tools for them too. For other agents, see https://www.vibecommit.ai/install
 
-The install page has one-liner MCP blocks for every supported agent. The `setup`
-MCP tool is how the rules files reach ANY project, Claude Code included: its content is
+The `setup` MCP tool is how the rules files reach ANY project, Claude Code included: its content is
 the canonical text kept in this repository, and the plugin install does not deliver it.
 
 ## How it works
@@ -79,8 +79,9 @@ cooperatively by your agent when it has the rules text (delivered by `setup`, no
 by this plugin install). Re-capturing the same conversation through either path is
 a free no-op, so the two never double-record.
 
-VibeCommit's MCP server is at `https://api.vibecommit.ai/mcp`. The tools the
-cooperative flow relies on:
+The history tools come from VibeCommit's server at
+`https://api.vibecommit.ai/mcp`. The bundled client passes each call on to it with
+this machine's sign-in. The tools the cooperative flow relies on:
 
 - **`setup`** — returns the rules files for your agent (idempotent; skip-if-current
   on the common path)
@@ -93,8 +94,9 @@ The server also exposes read tools to explain code and to find, read and diff
 your captured history (`explain_code`, `find_conversations`,
 `read_conversation`, `commit_coverage`, `diff_conversation`).
 
-First call triggers OAuth in your browser (GitHub login). After that, every
-`commit_conversation` call is silent.
+Until this machine is signed in, every tool answers with the command that signs it
+in (see [Connect this machine](#connect-this-machine-once)). Once it is, the next
+call works, with no restart.
 
 ## Optional: capture on every commit (compliance tier)
 
