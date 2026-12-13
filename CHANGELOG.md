@@ -2,7 +2,10 @@
 
 All notable changes to this plugin will be documented here.
 
-## [Unreleased]
+## [1.1.0]
+
+The first new version since 1.0.0. Claude Code updates an installed plugin only when this number
+changes, so this one brings everything below, and the bundled client, to installs made before it.
 
 ### Added
 
