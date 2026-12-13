@@ -16,6 +16,10 @@ changes, so this one brings everything below, and the bundled client, to install
   empty stderr, at most one `systemMessage` on stdout) over interactive CLI
   semantics. `.mcp.json` is untouched; the cooperative and deterministic paths
   coexist during the refactor.
+- **A `PreToolUse` hook for the two search tools.** It runs the bundled client's `stamp`, which adds
+  the session's id to `explain_code` and `find_conversations` calls, under this plugin's server and
+  under one named `vibecommit`. The server leaves that session out of its answer. Without an id it
+  leaves out every session of yours, so a search on a machine with only the plugin found none of them.
 - **`bin/` — the capture binary, vendored and committed.** The emitted `.js`
   tree of `vibecommit-capture`, built with that repo's own
   `npm ci && npm run build` at the commit recorded in `capture-bundle.json`

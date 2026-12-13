@@ -21,6 +21,9 @@ That's it. Claude Code now:
   captured history, once this machine is signed in
   (`explain_code`, `find_conversations`, `read_conversation`,
   `commit_coverage`, `diff_conversation`)
+- Adds the session's id to each `explain_code` and `find_conversations` call, so
+  a search leaves out the session that runs it and finds your others. That hook
+  changes nothing else and decides no permission
 
 ## Connect this machine (once)
 
@@ -51,7 +54,7 @@ The plugin installs hooks and the MCP server config:
 
 | Component | Purpose |
 |---|---|
-| `hooks/hooks.json` | `Stop`, `PreCompact` and `SessionEnd` hooks that run the bundled capture client |
+| `hooks/hooks.json` | `Stop`, `PreCompact` and `SessionEnd` hooks that run the bundled capture client, and a `PreToolUse` hook that adds the session's id to `explain_code` and `find_conversations` calls |
 | `bin/` | The vendored capture client those hooks invoke |
 | `.mcp.json` | MCP server config that starts the bundled client's `mcp` command, which uses this machine's sign-in |
 
