@@ -2,6 +2,20 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.2]
+
+### Changed
+
+- **The bundled client is capture 0.19.3.** A session saved with `commit_conversation` now keeps its id
+  also where the plugin's copy is your `vibecommit` command (made executable, and linked on your PATH) and
+  you never chose what to capture. Before, it was saved without one there, and left out of every search by
+  your own agents.
+
+### Fixed
+
+- **The 1.1.1 entry gave the hook's limit as 1 MiB.** It is 64 KiB more, for the fields around the
+  session. The entry below is corrected.
+
 ## [1.1.1]
 
 ### Added
@@ -9,7 +23,7 @@ All notable changes to this plugin will be documented here.
 - **The `PreToolUse` hook covers `commit_conversation`.** A session the agent records with that tool now
   carries its id, so a search leaves it out for itself and still finds it from your other sessions. One
   recorded without an id is left out of every search by your own agents. The hook takes a call of up
-  to 1 MiB, as much as the server does. A larger one goes out as it is, and the server refuses it.
+  to 1 MiB plus 64 KiB. A larger one goes out as it is. The server refuses any call over 1 MiB.
 
 ### Changed
 

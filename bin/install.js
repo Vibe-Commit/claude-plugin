@@ -56,13 +56,21 @@ export function classifyInstall(env, selfPath) {
 }
 /** The file the plugin repo pins its vendored bundle with, next to `bin/` (`claude-plugin`). */
 const PLUGIN_BUNDLE_PIN = "capture-bundle.json";
+/**
+ * Is this the plugin's copy? Also where somebody put a link to it on PATH. `installChannel` answers `npm` there, which is right for the
+ * command it gives, but such a copy still brings the plugin's hooks.
+ */
+export function isPluginCopy(selfPath) {
+    const self = realpathOrNull(selfPath);
+    return self !== null && existsSync(join(dirname(dirname(self)), PLUGIN_BUNDLE_PIN));
+}
 export function installChannel(env, selfPath) {
     const self = realpathOrNull(selfPath);
     if (self === null)
         return { kind: "unknown", command: BIN };
     if (classifyInstall(env, selfPath).kind === "ours")
         return { kind: "npm", command: BIN };
-    if (existsSync(join(dirname(dirname(self)), PLUGIN_BUNDLE_PIN))) {
+    if (isPluginCopy(selfPath)) {
         // F4 (CR-PRB3): this command is only ever DISPLAYED (every consumer prints it; the hook and config writers take the raw selfPath, and
         // nothing spawns it), so the path is cleaned here, once, BEFORE the quoting decision and the escape: removing a control character
         // must not leave a quote or a backslash unbalanced. Quoted only when it has to be: a plugin cache path can hold a space.

@@ -249,8 +249,8 @@ binaryExists = () => true) {
         }
         hooks[registration.event] = entries;
     }
-    // Counted per EVENT, against every registration of that event: the four stamp entries share `PreToolUse`, and counting per
-    // registration would report each one's three siblings as foreign.
+    // Counted per EVENT, against every registration of that event: the six stamp entries share `PreToolUse`, and counting per
+    // registration would report each one's five siblings as foreign.
     let foreign = 0;
     for (const event of new Set(registrations.map((registration) => registration.event))) {
         const own = registrations.filter((registration) => registration.event === event);
@@ -273,10 +273,10 @@ binaryExists = () => true) {
  *      someone EDITED it, and refreshing it would silently delete their edit.
  *   2. **Its command is ours** — see `commandIsOurs`.
  *
- * ⛔ **THE MATCHER IS COMPARED FIRST, ON THE MARKER PATH TOO.** The four stamp
+ * ⛔ **THE MATCHER IS COMPARED FIRST, ON THE MARKER PATH TOO.** The six stamp
  * registrations share one `PreToolUse` array and one command, and differ only in
- * their matcher. Without it each would claim the other three as its own copies,
- * and the converge loop in `mergeHookDocument` would delete three of them.
+ * their matcher. Without it each would claim the other five as its own copies,
+ * and the converge loop in `mergeHookDocument` would delete five of them.
  *
  * ⚠ **THE FAILURE DIRECTION IS DELIBERATE.** A false "not ours" costs one
  * duplicate entry, which the worker's no-op replay of a duplicate firing (U6) already turns into a

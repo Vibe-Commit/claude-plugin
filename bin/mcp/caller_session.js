@@ -18,9 +18,10 @@
  * reason a save keeps the id it came with only where our stamp hook can have put it there: in Claude Code, once somebody chose on this
  * machine what is captured, or from the plugin, which brings the hook. Anywhere else the model made it up.
  */
+import { readGrants } from "../consent.js";
 import { isMainChat, takeCaller } from "../cursor_calls.js";
 import { CALLER_SESSION_ARG, SAVE_TOOL, SEARCH_TOOLS, SESSION_ID } from "../hooks/stamp.js";
-import { installChannel } from "../install.js";
+import { isPluginCopy } from "../install.js";
 import { choiceSaved } from "../machine_state.js";
 /** What Claude Code calls itself at the handshake. ⛔ Not the `--agent=` flag: another agent started from its shell inherits the variable. */
 const CLAUDE_CODE = "claude-code";
@@ -40,7 +41,8 @@ export function callerSession(m) {
         return id === null ? args : { ...args, [CALLER_SESSION_ARG]: id };
     };
 }
-const stampCanRun = (m) => choiceSaved(m.home) || installChannel(m.env, m.selfPath).kind === "plugin";
+/** ⛔ `choiceSaved` also says yes where `grants.json` is there and can't be read. For a save that is no proof, and without an id it is safe. */
+const stampCanRun = (m) => isPluginCopy(m.selfPath) || (choiceSaved(m.home) && readGrants(m.home).kind !== "unreadable");
 function cursorChat(m, tool, given) {
     const chat = takeCaller(m.home, m.startedBy, tool, given, m.nowMs());
     return chat !== null && isMainChat(m.home, chat) ? chat : null;
