@@ -36,7 +36,7 @@ and until then a session shows *"VibeCommit is installed but not connected."* Th
   vibecommit connect
   ```
 
-  Run `vibecommit connect` from any folder and choose what to capture: whole owners, including repositories you clone later, or single repositories. It signs you in with your GitHub account, with an SSH key that GitHub lists for it or in the browser, and there is nothing to copy or paste. One sign-in serves the hooks and the history tools. It can give the history tools to Codex and Cursor too, and it adds no second entry to Claude Code, because the plugin brings its own.
+  Run `vibecommit connect` from any folder and choose what to capture: whole owners, including repositories you clone later, or single repositories. It signs you in with your GitHub account, with an SSH key that GitHub lists for it or in the browser, and there is nothing to copy or paste. One sign-in serves the hooks and the history tools. It can give the history tools to Codex and Cursor too. When the plugin is installed for your user and switched on, it adds no second entry to Claude Code.
 - **Run the bundled client.** Without npm, run the plugin's own client with Node:
   `node <the plugin's bin/index.js> connect`. The path is inside Claude Code's plugin directory; when
   anything needs reconnecting, the message names the exact command for your install (when that would make the line too long, it points to `vibecommit.ai/install` instead).
@@ -115,8 +115,8 @@ next boundary, can opt into one of two additional local hooks. Recipes live in
   capture on its own; it just keeps `recent_git_log` warm for the agent's next
   cooperative capture.
 
-**Security note.** The PostToolUse hook reuses the OAuth token already stored on
-disk by the cooperative flow, so any process that can trigger it can capture on
+**Security note.** The PostToolUse hook reuses the sign-in that `vibecommit connect`
+saves on this machine, so any process that can trigger it can capture on
 your behalf. Enable it only in trusted developer or CI environments.
 
 Enabling capture-volume-increasing hooks is a deliberate change and, in
