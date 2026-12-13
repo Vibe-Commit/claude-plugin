@@ -226,7 +226,9 @@ export async function browserCredential(ctx, retry, deps = {}, options = {}) {
     // ⛔ T10 (B4, plan 4.12) and prc1 S1/S8: the state a new credential would be saved into must be sound BEFORE the session, the
     // browser or the device code. Every caller, auth included: a credential the server creates and this machine cannot save is a live
     // credential nobody holds. The same check `connect` makes at its top (`signInPreflight`).
-    const fixCommand = options.connectPath?.rerun ?? authCommandFor(ctx.env, ctx.selfPath);
+    // With the account when one was named: without it, the run after this one could sign in another.
+    const auth = authCommandFor(ctx.env, ctx.selfPath);
+    const fixCommand = options.connectPath?.rerun ?? (options.github === undefined ? auth : `${auth} --github ${options.github}`);
     const stateDir = stateDirPreflight(ctx.home);
     if (stateDir.kind === "refused") {
         writeLines(ctx.stderr, ["", ...renderErrorBlock(stateDir.block, ctx.colour)]);
@@ -236,7 +238,7 @@ export async function browserCredential(ctx, retry, deps = {}, options = {}) {
     // cannot come from two different servers.
     const endpoint = mcpUrl(ctx.env);
     if (endpoint === null) {
-        writeLines(ctx.stderr, signInError(ctx, retry, "SIGNIN_SERVICE_NOT_FOUND", SIGNIN.noServerWhat, SIGNIN.noServerRefusedWhy, undefined, options.connectPath?.grantsWritten === true, null, options.connectPath !== undefined, null, options.connectPath === undefined ? null : connectPathFixes(options.connectPath)));
+        writeLines(ctx.stderr, signInError(ctx, retry, "SIGNIN_SERVICE_NOT_FOUND", SIGNIN.noServerWhat, SIGNIN.noServerRefusedWhy, undefined, options.connectPath?.grantsWritten === true, null, options.connectPath !== undefined, null, options.connectPath !== undefined ? connectPathFixes(options.connectPath) : options.github === undefined ? null : [fixCommand]));
         return { kind: "failed" };
     }
     const fetchImpl = deps.fetch ?? fetch;
@@ -274,7 +276,7 @@ export async function browserCredential(ctx, retry, deps = {}, options = {}) {
                 server,
                 endpoint,
                 prior,
-                rerun: options.connectPath?.rerun ?? authCommandFor(ctx.env, ctx.selfPath),
+                rerun: fixCommand,
                 github: options.github,
                 noticeShown: options.noticeShown,
                 connectPath: options.connectPath,
@@ -289,7 +291,7 @@ export async function browserCredential(ctx, retry, deps = {}, options = {}) {
         if (options.renewal === true && options.github === undefined)
             return { kind: "unsupported" };
         if (!canAsk(ctx) || options.github !== undefined)
-            return noServerFailure(ctx, found, endpoint, options);
+            return noServerFailure(ctx, found, endpoint, options, fixCommand);
     }
     // ⛔ DEVICE MODE (`CR-234d`, plan item 7). By request (`--device`), or because this machine has no browser
     // of its own: an SSH session, or a Linux box with no display. The loopback sign-in would open a browser
@@ -395,9 +397,7 @@ function noNamedAccount(ctx, login, options) {
  * The server could not be reached, or it is one that needs a person at a terminal and there is none. An agent's sandbox is the usual reason
  * for the first where nobody can be asked, and only the agent can do something about it.
  */
-function noServerFailure(ctx, found, endpoint, options) {
-    const auth = authCommandFor(ctx.env, ctx.selfPath);
-    const rerun = options.connectPath?.rerun ?? (options.github === undefined ? auth : `${auth} --github ${options.github}`);
+function noServerFailure(ctx, found, endpoint, options, rerun) {
     const block = found.kind === "ok"
         ? { kind: "bad", code: "SIGNIN_CODE_NEEDS_TTY", what: GITHUB_SIGNIN.needsNewerServer, why: [], fixLabel: GITHUB_SIGNIN.needsNewerServerFix, fixes: [rerun] }
         : {

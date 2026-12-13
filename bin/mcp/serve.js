@@ -10,6 +10,7 @@ export function serveMcp(argv, env, home) {
         env,
         selfPath: process.argv[1] ?? "",
         agentFlag: argv.find((arg) => arg.startsWith(AGENT_FLAG))?.slice(AGENT_FLAG.length) ?? null,
+        startedBy: process.ppid,
         endpoint: mcpUrl(env),
         fetch: globalThis.fetch,
         nowMs: Date.now,

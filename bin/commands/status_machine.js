@@ -29,6 +29,7 @@ import { uploaderJson, uploaderRows, uploaderView } from "../uploader_view.js";
 import { LABEL_GUTTER, WRAP_COLUMNS, glyph, labelled, paint, tildePath, truncatePath, wrap } from "../term.js";
 import { writeFailure, writeLines } from "./context.js";
 import { readAccountView } from "../grants_verb.js";
+import { revokeThisMachine } from "./status_account.js";
 import { setupState } from "../setup_state.js";
 import { agentConfigWarnLines, codexHooksHere, hookStateLines, setupUnfinished, setupUnfinishedJson, setupUnfinishedLines } from "./status_hooks.js";
 /** §10.3 indents the gutter rows four columns under the state line. */
@@ -229,7 +230,7 @@ export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, accou
     const pairs = [
         [STATUS.changeLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)],
         ...(capture.kind === "on" ? [[STATUS.turnOffInside, channelCommand(ctx.env, ctx.selfPath, COMMANDS.off)]] : []),
-        [STATUS.revokeLabel, URLS.settings],
+        revokeThisMachine(ctx),
     ];
     const width = Math.max(...pairs.map(([label]) => label.length));
     lines.push("", ...pairs.map(([label, value]) => {

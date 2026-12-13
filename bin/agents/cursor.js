@@ -199,8 +199,8 @@ export const CURSOR = {
     // error, a `false` — so a Cursor session took no settle on its final turn and
     // lost it permanently. That is the whole of the bug.
     //
-    // ⛔ **`sessionStart` is STATIC, NOT OBSERVED** (Open Question 1, 2026-10-24).
-    // `cursor-agent` was not logged in, so no session ran; the spelling and the
+    // `sessionStart`: seen to fire on 2026-12-13 for a new main chat, with `conversation_id`, no transcript yet, and never for a sub-agent.
+    // The rest is STATIC (Open Question 1, 2026-10-24): `cursor-agent` was not logged in then, so no session ran; the spelling and the
     // payload (`conversation_id`, `generation_id`, `model`, `is_background_agent`,
     // `composer_mode`) come from the CLI bundle 2026.08.11-e8db854, which runs it
     // for a NEW chat before the first turn. It reads `env` and `additional_context`

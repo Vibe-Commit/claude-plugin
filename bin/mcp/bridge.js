@@ -131,7 +131,7 @@ export function createBridge(deps) {
         const late = AbortSignal.timeout(limitMs);
         inFlight.set(id, cancel);
         try {
-            const answer = await ask(deps.endpoint, { method: "tools/call", name, arguments: withCallerSession(agent.clientInfo.name, name, given.arguments ?? {}), sessionId }, AbortSignal.any([cancel.signal, late]));
+            const answer = await ask(deps.endpoint, { method: "tools/call", name, arguments: withCallerSession(agent, name, given.arguments ?? {}), sessionId }, AbortSignal.any([cancel.signal, late]));
             // The protocol's rule for a cancelled request: no answer at all.
             if (cancel.signal.aborted)
                 return;

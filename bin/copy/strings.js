@@ -675,6 +675,8 @@ export const STATUS = {
     /** §10.3's two trailing actions, rendered as an aligned pair. */
     turnOffLabel: "Turn capture off for this repo",
     revokeLabel: "Revoke this machine's credential",
+    /** With the command, which ends its read sign-in too. */
+    revokeMachineLabel: "Revoke this machine",
 };
 /**
  * `vibecommit connect` (CR-025 owns the live-capture ending).

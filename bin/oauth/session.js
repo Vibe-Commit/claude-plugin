@@ -84,6 +84,7 @@ export function loadSession(home) {
             ...(isAttempt(doc.attempt) ? { attempt: doc.attempt } : {}),
             ...(typeof doc.account === "string" && isGithubLogin(doc.account) ? { account: doc.account } : {}),
             ...(typeof doc.machine_id === "string" && doc.machine_id !== "" ? { machineId: doc.machine_id } : {}),
+            ...(typeof doc.upload_credential === "string" ? { uploadCredential: doc.upload_credential } : {}),
             ...(typeof doc.signed_in_at_ms === "number" && Number.isFinite(doc.signed_in_at_ms) ? { signedInAtMs: doc.signed_in_at_ms } : {}),
         },
     };
@@ -117,6 +118,7 @@ export function saveSession(home, session) {
         attempt: session.attempt,
         account: session.account,
         machine_id: session.machineId,
+        upload_credential: session.uploadCredential,
         signed_in_at_ms: session.signedInAtMs,
     };
     writeFileAtomic(path, `${JSON.stringify(body, null, 2)}\n`, 0o600);

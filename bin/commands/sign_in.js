@@ -278,6 +278,7 @@ async function finish(ctx, job, approved, show, input, deps) {
         attempt: job.attempt,
         account: approved.account,
         machineId: approved.machineId,
+        uploadCredential: credentialFingerprint(credential),
         signedInAtMs: net.nowMs(),
     };
     const meta = () => void recordCredentialMeta(ctx.home, credentialFingerprint(credential), { expires_at: facts.expiresAt, credential_id: facts.credentialId, org_id: null, account: approved.account, seen_at: ctx.now().toISOString() }, loadedFingerprints(ctx.home, ctx.env));

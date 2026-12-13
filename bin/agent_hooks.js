@@ -127,16 +127,16 @@ function quote(value) {
 const HOOK_COMMAND = /^"((?:[^"\\$`]|\\["\\$`])*)" hook --agent=([a-z][a-z0-9-]*)$/;
 /**
  * The command Claude Code's `PreToolUse` stamp entries run (`hooks/stamp.ts`): the hidden `stamp` verb, which `index.ts` dispatches
- * before the `hook` branch. No `--agent=` flag, because the stamp is registered for Claude Code alone.
+ * before the `hook` branch. No `--agent=` flag there, as it was before Cursor had a stamp of its own (`hooks/cursor_stamp.ts`).
  */
-export function stampCommand(binPath) {
-    return `${quote(binPath)} stamp`;
+export function stampCommand(binPath, agent = "claude-code") {
+    return `${quote(binPath)} stamp${agent === "cursor" ? " --agent=cursor" : ""}`;
 }
 /** `stampCommand`'s output, recognised, anchored at both ends for the same reason as `HOOK_COMMAND`. */
-const STAMP_COMMAND = /^"((?:[^"\\$`]|\\["\\$`])*)" stamp$/;
+const STAMP_COMMAND = /^"((?:[^"\\$`]|\\["\\$`])*)" (stamp(?: --agent=cursor)?)$/;
 /**
  * `hookCommand` or `stampCommand`, inverted. `null` for anything neither could have produced. `verb` is everything after the binary
- * (`hook --agent=<id>` or `stamp`), so two commands run the same thing exactly when their verbs are equal.
+ * (`hook --agent=<id>`, `stamp` or `stamp --agent=cursor`), so two commands run the same thing exactly when their verbs are equal.
  */
 function parseOurCommand(command) {
     const hook = HOOK_COMMAND.exec(command);
@@ -144,7 +144,7 @@ function parseOurCommand(command) {
         return { binPath: unquote(hook[1]), verb: `hook --agent=${hook[2]}` };
     const stamp = STAMP_COMMAND.exec(command);
     if (stamp !== null)
-        return { binPath: unquote(stamp[1]), verb: "stamp" };
+        return { binPath: unquote(stamp[1]), verb: stamp[2] };
     return null;
 }
 function unquote(quoted) {
@@ -291,7 +291,7 @@ function isOurs(entry, shape, registration, binaryExists) {
     if (entry[MARKER_KEY] === AGENT_HOOK_MARKER)
         return true;
     if (shape === "cursor") {
-        return (hasOnlyKeys(entry, ["command", "timeout"]) &&
+        return (hasOnlyKeys(entry, registration.matcher === undefined ? ["command", "timeout"] : ["matcher", "command", "timeout"]) &&
             typeof entry.command === "string" &&
             commandIsOurs(entry.command, registration.command, binaryExists));
     }
@@ -430,6 +430,7 @@ function entryFor(shape, registration) {
         // is rejected outright for having none.
         return {
             [MARKER_KEY]: AGENT_HOOK_MARKER,
+            ...(registration.matcher === undefined ? {} : { matcher: registration.matcher }),
             command: registration.command,
             timeout: registration.timeoutSec,
         };

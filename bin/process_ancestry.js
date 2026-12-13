@@ -12,7 +12,8 @@
  * macOS: ONE `ps -A -o pid=,ppid=,comm=` spawn, parsed in memory. Linux: `/proc/<pid>/stat` for the parent and `/proc/<pid>/exe` for the name (the `stat` name when the
  * link is unreadable). Any other platform: `null`.
  *
- * ⛔ **ONLY NAMES AND PIDS ARE READ.** No argv, no other process's environment, nothing stored: the result is a list of strings that lives for one hook run.
+ * ⛔ **ONLY NAMES AND PIDS ARE READ.** No argv and no other process's environment. The names live for one hook run; the numbers are kept in the note a Cursor call leaves
+ * (`cursor_calls.ts`), which `readAncestors` is for.
  *
  * `null` means "could not tell" (a spawn failure, a timeout, an oversize listing, an unreadable tree, an unsupported platform). An empty list is not returned: a
  * walk that found no parent at all is `null` too, because the caller treats both the same (no claimed ancestor: `walk_failed`).
@@ -24,6 +25,10 @@ export const ANCESTRY_MAX_MS = 1_000;
 export const ANCESTRY_MAX_BYTES = 1024 * 1024;
 /** The ancestors' executable names (as `ps` prints them: a path on macOS), nearest first, or null. */
 export function readAncestry(seams = {}) {
+    return readAncestors(seams)?.map((one) => one.comm) ?? null;
+}
+/** The ancestors themselves, nearest first, or null. */
+export function readAncestors(seams = {}) {
     try {
         const platform = seams.platform ?? process.platform;
         const now = seams.now ?? Date.now;
@@ -92,7 +97,7 @@ function walkListing(rows, start, self, now, deadline) {
         if (row === undefined)
             break;
         seen.add(pid);
-        out.push(row.comm);
+        out.push({ pid, comm: row.comm });
         pid = row.ppid;
     }
     return out.length === 0 ? null : out;
@@ -135,7 +140,7 @@ function walkProc(stat, exe, start, now, deadline) {
         if (parsed === null)
             return null;
         seen.add(pid);
-        out.push(exe(pid) ?? parsed.comm);
+        out.push({ pid, comm: exe(pid) ?? parsed.comm });
         pid = parsed.ppid;
     }
     return out.length === 0 ? null : out;
