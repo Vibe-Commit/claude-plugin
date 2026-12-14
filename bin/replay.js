@@ -35,6 +35,7 @@ import { closeSync, openSync, readSync } from "node:fs";
 import { SESSION_END_EVENT, settleDelayMs, settledSize } from "./hooks/session_end.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint } from "./post.js";
 import { sessionFileStem } from "./paths.js";
+import { promptBegins } from "./pending_bound.js";
 import { LockLostError, resolveTargets } from "./session_targets.js";
 import { fileState, loadSessionState } from "./state.js";
 import { gitToplevel } from "./project.js";
@@ -191,13 +192,21 @@ async function deliverOne(cfg, read, heartbeat, isLastLine, sealStem) {
     // (`--continue`): settling it to the file's real size and resolving in `end` mode with no scan limit sent the resumed turns under the ENDING, and
     // the resumed Stop then replayed as a no-op (no promotion, no commit lines) yet was recorded as delivered. Such an ending covers what the hook
     // saw (`f.eof`, scan-limited like a Stop); the later firings carry the rest.
-    const settle = isSessionEnd && isLastLine;
+    //
+    // ⛔ THE LOG ALONE CANNOT SAY THAT. `SessionStart` records no firing, so until the resumed turn's first `Stop` this SessionEnd is still the last line, and
+    // a resume can write its prompt within a second of the ending. Delivered here, that prompt is gone from the unsent span when the `Stop` looks for its turn
+    // start, and the commits waiting on it are dropped (`pending_before_turn`). So the transcript is asked too: if what it gained holds a prompt, the session was
+    // resumed and the ending covers what its hook saw, as above. Anything else it gained is this process's own late writes (the last reply), which still go.
+    let settle = isSessionEnd && isLastLine;
     let eof = f.eof;
     if (settle) {
         const settled = await settledSize(() => fileSize(f.transcript), wait, settleDelayMs(cfg.env, DEFAULT_HOOK_BUDGET_MS));
         if (settled === null)
             return { kind: "threw", class: "transcript-unreadable" };
-        eof = Math.max(eof, settled);
+        if (promptBegins(f.transcript, f.eof, settled))
+            settle = false;
+        else
+            eof = Math.max(eof, settled);
     }
     // The credential is read EVERY round and never kept: `auth` takes effect at once, and a revoked file stops the worker.
     const load = loadCredential({ env: cfg.env, home: cfg.home });

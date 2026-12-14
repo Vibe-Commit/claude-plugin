@@ -701,12 +701,37 @@ export async function deliverFiring(opts) {
             ...(opts.keepEndMark === true ? { keepEndMark: true } : {}),
             ...(opts.heartbeat === undefined ? {} : { heartbeat: opts.heartbeat }),
             ...(budget === undefined ? {} : { mayContinue: budget }),
+            ...(opts.pin === undefined ? {} : { pin: opts.pin }),
+            ...(opts.holdAllows === undefined ? {} : { holdAllows: opts.holdAllows }),
+            ...(opts.eofIsCeiling === true ? { eofIsCeiling: true } : {}),
+            ...(opts.subCap === undefined ? {} : { subCap: opts.subCap }),
         });
         results.push(result);
         if (result.reason.kind === "lock-lost")
             break;
     }
     return results;
+}
+/**
+ * A file's ceiling raised to what a SessionEnd hold on that file still claims (`state.endHold.eof`). `allows` (the main stream only: a resumed prompt is
+ * written to the main transcript) is asked before the ceiling goes past `base`: a hold recorded by a SessionEnd that settled after a resume began can claim
+ * bytes that include the resumed prompt, and delivering through it would consume the prompt its own turn's firing needs. Absent: always raised.
+ */
+export function withEndHold(session, fileKey, base, allows) {
+    const claim = session.endHold?.eof[fileKey] ?? 0;
+    if (claim <= base)
+        return base;
+    return fileKey === "main" && allows !== undefined && !allows(claim) ? base : claim;
+}
+/** The sub-agent ceilings of one target: each recorded size raised to what that target's end hold still claims for the file. */
+function subCapWithEndHold(cap, session) {
+    if (session?.endHold == null)
+        return cap;
+    const out = { ...cap };
+    for (const [fileKey, claimed] of Object.entries(session.endHold.eof))
+        if (fileKey !== "main")
+            out[fileKey] = Math.max(out[fileKey] ?? 0, claimed);
+    return out;
 }
 /**
  * Targets in the order they are served: the one that sent LEAST recently first (A2). `lastSentAt` is the latest successful send
@@ -759,7 +784,11 @@ async function deliverTarget(opts) {
     }
     // U10: the worker (the only caller that passes `selfPath`) gives this repo its git hooks before the first send, the same once-per-clone plain write
     // the hook's own `installOnce` makes. A commit made before it is missed either way; the next one is seen.
-    installForWorkerTarget({ env: ctx.env, home: ctx.home, selfPath: ctx.selfPath ?? "" }, target);
+    installForWorkerTarget({ env: ctx.env, home: ctx.home, selfPath: ctx.selfPath ?? "" }, target, heartbeat);
+    // The install's probes are synchronous spawns no timer can beat through: if the lock went stale meanwhile, a successor may hold it. Write nothing more.
+    if (heartbeat !== undefined && !heartbeat()) {
+        return { target, delivery: { kind: "nothing-to-send", why: "lock-lost" }, subagents: { files: [], held: false, deliveries: [] }, stopped: false, reason: { kind: "lock-lost" } };
+    }
     // The hook's clock, when it has one. The worker has none: `undefined` all the way down, and a fixed timeout in its place.
     const hookClock = pace.kind === "hook" ? pace : null;
     const deadlineAtMs = hookClock === null ? undefined : hookClock.settleStart + hookClock.sendBudget;
@@ -771,11 +800,16 @@ async function deliverTarget(opts) {
     // cwd, the path rule, the always-withheld types); the two facts the checkpoint cannot hold are learned IN-SPAN, in order (`pastCursorOf`).
     const folderCap = target.kind === "folder" ? (opts.scanned ?? {}) : undefined;
     let eof = folderCap === undefined ? opts.eof : Math.min(opts.eof, folderCap.main ?? 0);
+    // ⛔ A CEILING THE CALLER CHOSE never cuts into what a SessionEnd's hold still claims: the hold's snapshot can lie past the firing's own EOF (a settled
+    // SessionEnd delivers past it), and capping below it would leave the hold standing for ever and the session selected on every pass.
+    const ledgerAtStart = opts.eofIsCeiling === true ? loadSessionState(ctx.home, { repoKey: target.ledgerKey, sessionId: input.sessionId }) : null;
+    if (ledgerAtStart !== null)
+        eof = withEndHold(ledgerAtStart, "main", eof, opts.holdAllows);
     // ⛔ U4, TRAP 1 — A REPLAYED FIRING NEVER GOES TO `nextSpan` WITH AN `eof` BEHIND `sentOffset`: that reads as "the file was replaced" and
     // resyncs the whole session from byte 0. Compare with the file's REAL size first (`replayDecision`): a rotation delivers to the real size,
     // an already-delivered firing (a duplicate, or one older than a `finalize`) is a no-op.
     let replayNoop = false;
-    if (asOf !== undefined) {
+    if (asOf !== undefined || opts.eofIsCeiling === true) {
         const real = fileSize(input.transcriptPath);
         if (real === null) {
             return { target, delivery: { kind: "nothing-to-send", why: "read-failed" }, subagents: { files: [], held: false, deliveries: [] }, stopped: false, reason: { kind: "not-progressed", why: "read-failed" } };
@@ -803,13 +837,15 @@ async function deliverTarget(opts) {
     for (const projectKey of sourceKeys) {
         const spoolKey = { repoKey: projectKey, sessionId: input.sessionId };
         // U4: a NO-OP firing (already delivered, or a duplicate) promotes nothing: its pending lines are judged by the firing that carries them.
+        // The idle drain's step for a session WITH a firing log carries `pin` and promotes as that firing's replay would have: only the lines observed at or
+        // before it. Its step for a session with NO log (legacy) is main's, unpinned, as it always was.
         if (!replayNoop) {
             // A replay judges the session's liveness as the HOOK saw it before it stamped (`firing.prior`), not by the state file the worker
             // may have since written: stamping first would flip `stale-own` to `first-turn` and keep a lingering-id line (P2 point 4).
-            const pendingMode = asOf === undefined ? pendingModeFor(ctx.home, spoolKey) : modeFromPrior(ctx.home, spoolKey, asOf);
+            const pendingMode = asOf !== undefined ? modeFromPrior(ctx.home, spoolKey, asOf) : opts.pin !== undefined ? modeFromPrior(ctx.home, spoolKey, opts.pin) : pendingModeFor(ctx.home, spoolKey);
             // The skew guard stays on `Date.now()`: on `firing.at`, a prompt written after the firing would read as `future` and keep any line.
             const bound = promotionBound(ctx.home, spoolKey, input.transcriptPath, Date.now());
-            promotePending(ctx.home, spoolKey, "this-session-is-running", bound, pendingMode, asOf?.at);
+            promotePending(ctx.home, spoolKey, "this-session-is-running", bound, pendingMode, asOf?.at ?? opts.pin?.at);
         }
         if (event === "Stop" || isSessionEnd) {
             pruneOrphanPending(ctx.home, projectKey, Date.now());
@@ -825,7 +861,7 @@ async function deliverTarget(opts) {
         // ⛔ THE UNION, acknowledged per source (O7): commits, rewrites and inferred squashes of every work tree of this repo for this
         // session. A single-worktree target reads exactly the three calls the hook always made.
         // U4: a replay carries only the commits that existed when its hook fired (the pin). A no-op firing carries none.
-        const union = readSpoolUnion(ctx.home, sessionId, ledgerKey, target.worktrees, asOf?.at);
+        const union = readSpoolUnion(ctx.home, sessionId, ledgerKey, target.worktrees, asOf?.at ?? opts.pin?.at);
         // ⛔ THE ONE NEW SPAWN `CR-170` ADDED, for REF MOVES, not commits: a direct look at `HEAD` is the only record of a `pull`,
         // `checkout` or `reset --hard`. Null on an empty repository. A FOLDER has no HEAD: no spawn.
         const head = target.kind === "repo" ? headRef(ledgerKey) : null;
@@ -868,7 +904,7 @@ async function deliverTarget(opts) {
             spoolSources: union.sources,
             // Commit-edge: between the requests of one delivery, read the spool as the request just settled it (`DeliveryContext.reloadCommits`).
             reloadCommits: () => {
-                const fresh = readSpoolUnion(ctx.home, sessionId, ledgerKey, target.worktrees, asOf?.at);
+                const fresh = readSpoolUnion(ctx.home, sessionId, ledgerKey, target.worktrees, asOf?.at ?? opts.pin?.at);
                 return { commits: fresh.commits, spoolSources: fresh.sources };
             },
         }, eof, 
@@ -901,7 +937,7 @@ async function deliverTarget(opts) {
             // F2d: one request at a time per machine. The main delta just went; the first sub-agent request waits the floor.
             ...(hookClock === null && delivery.kind === "attempted" ? { pauseFirstMs: scaledMs(UNBOUNDED_PACE_FLOOR_MS) } : {}),
             ...(folderCap === undefined ? {} : { sizeCap: folderCap }),
-            ...(asOf?.subCap === undefined ? {} : { firingCap: asOf.subCap }),
+            ...(asOf?.subCap !== undefined ? { firingCap: asOf.subCap } : opts.subCap === undefined ? {} : { firingCap: subCapWithEndHold(opts.subCap, ledgerAtStart) }),
             ...(opts.mayContinue === undefined ? {} : { mayContinue: opts.mayContinue }),
             isolation,
         });

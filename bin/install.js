@@ -316,10 +316,10 @@ export function installCaptureHooks(toplevel, binPath, options) {
         }
         return {
             commit: commitNow === null
-                ? writeHook(hooksDir, "post-commit", hookScript(binPath, "post-commit", false))
+                ? writeHookIntoEmptySlot(hooksDir, "post-commit", hookScript(binPath, "post-commit", false))
                 : { kind: "already", path: commitPath },
             rewrite: rewriteNow === null
-                ? writeHook(hooksDir, "post-rewrite", hookScript(binPath, "post-rewrite", true))
+                ? writeHookIntoEmptySlot(hooksDir, "post-rewrite", hookScript(binPath, "post-rewrite", true))
                 : { kind: "already", path: rewritePath },
         };
     }
@@ -327,6 +327,25 @@ export function installCaptureHooks(toplevel, binPath, options) {
         commit: writeHook(hooksDir, "post-commit", hookScript(binPath, "post-commit", false)),
         rewrite: writeHook(hooksDir, "post-rewrite", hookScript(binPath, "post-rewrite", true)),
     };
+}
+/**
+ * Write one hook into a slot that was EMPTY when the caller looked, and only if it still is: an exclusive create (`wx`). Two workers that both saw
+ * the slot empty (two deliveries for two targets of one clone, two machines' worth of agents on one disk) cannot both write it, and neither can
+ * overwrite a hook that appeared between the read and the write. A file that is there by now is the existing outcome for a filled slot, `already`.
+ */
+function writeHookIntoEmptySlot(hooksDir, hookName, script) {
+    const hookPath = join(hooksDir, hookName);
+    try {
+        mkdirSync(hooksDir, { recursive: true });
+        writeFileSync(hookPath, script, { mode: 0o755, flag: "wx" });
+        chmodSync(hookPath, 0o755);
+        return { kind: "installed", path: hookPath };
+    }
+    catch (error) {
+        if (error.code === "EEXIST")
+            return { kind: "already", path: hookPath };
+        return { kind: "failed", why: error instanceof Error ? error.message : "write failed" };
+    }
 }
 /** Write one hook into an empty slot, over ours, or in front of theirs. */
 function writeHook(hooksDir, hookName, script) {

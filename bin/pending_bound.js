@@ -53,7 +53,11 @@ export const SCAN_MAX_BYTES = 8 * 1024 * 1024;
 /** …and considers at most this many complete records. */
 export const SCAN_MAX_RECORDS = 64;
 const NONE = { kind: "none" };
-function isPromptLike(rec) {
+/**
+ * Does this record BEGIN a turn? The one definition, shared by the promotion bound (`turnStart`), by the replay of a `SessionEnd` (`promptBegins`) and by
+ * Claude Code's seal guard (`claudeGrowthAllowsSeal`): whatever delivers past such a record takes the turn start away from the commits of its turn.
+ */
+export function isPromptLike(rec) {
     if (rec.type === "queue-operation")
         return rec.operation === "enqueue";
     if (rec.type !== "user" || rec.isMeta === true)
@@ -74,6 +78,33 @@ function isPromptLike(rec) {
  */
 const LOCAL_RECORD = /^\s*<(?:command-name>|command-message>|local-command|bash-)/;
 /**
+ * Every complete line of the open file `fd` from byte `offset` on, with the byte it starts at, read `SCAN_CHUNK_BYTES` at a time and `SCAN_MAX_BYTES` in all.
+ * An unterminated tail is not a line.
+ */
+function* completeLines(fd, offset) {
+    const buf = Buffer.alloc(SCAN_CHUNK_BYTES);
+    // A record that crosses a chunk boundary is carried in `partial` as BYTES (never decoded early: a multi-byte character
+    // may be cut by the boundary) and decoded only once its newline arrives.
+    let partial = [];
+    let lineStart = offset;
+    let read = 0;
+    while (read < SCAN_MAX_BYTES) {
+        const got = readSync(fd, buf, 0, SCAN_CHUNK_BYTES, offset + read);
+        if (got <= 0)
+            return;
+        let start = 0;
+        for (let nl = buf.indexOf(0x0a, 0); nl !== -1 && nl < got; nl = buf.indexOf(0x0a, start)) {
+            const text = Buffer.concat([...partial, buf.subarray(start, nl)]).toString("utf8");
+            partial = [];
+            start = nl + 1;
+            yield { text, start: lineStart };
+            lineStart = offset + read + start;
+        }
+        partial.push(Buffer.from(buf.subarray(start, got))); // copy: `buf` is reused by the next read
+        read += got;
+    }
+}
+/**
  * The turn start of the unsent span of `path` beginning at byte `offset`, as the timestamp of the first prompt-like
  * record with a valid timestamp (see the header). `nowMs` is the hook's own clock (the skew guard).
  */
@@ -83,30 +114,14 @@ export function turnStart(path, offset, nowMs) {
     let fd = null;
     try {
         fd = openSync(path, "r");
-        const buf = Buffer.alloc(SCAN_CHUNK_BYTES);
-        // A record that crosses a chunk boundary is carried in `partial` as BYTES (never decoded early: a multi-byte character
-        // may be cut by the boundary) and decoded only once its newline arrives.
-        let partial = [];
         let records = 0;
-        let read = 0;
-        while (read < SCAN_MAX_BYTES) {
-            const got = readSync(fd, buf, 0, SCAN_CHUNK_BYTES, offset + read);
-            if (got <= 0)
-                break;
-            read += got;
-            let start = 0;
-            for (let nl = buf.indexOf(0x0a, 0); nl !== -1 && nl < got; nl = buf.indexOf(0x0a, start)) {
-                const text = Buffer.concat([...partial, buf.subarray(start, nl)]).toString("utf8");
-                partial = [];
-                start = nl + 1;
-                records += 1;
-                if (records > SCAN_MAX_RECORDS)
-                    return NONE;
-                const found = promptStart(text, nowMs);
-                if (found !== null)
-                    return found;
-            }
-            partial.push(Buffer.from(buf.subarray(start, got))); // copy: `buf` is reused by the next read
+        for (const { text } of completeLines(fd, offset)) {
+            records += 1;
+            if (records > SCAN_MAX_RECORDS)
+                return NONE;
+            const found = promptStart(text, nowMs);
+            if (found !== null)
+                return found;
         }
         return NONE;
     }
@@ -114,18 +129,50 @@ export function turnStart(path, offset, nowMs) {
         return NONE;
     }
     finally {
-        if (fd !== null) {
-            try {
-                closeSync(fd);
-            }
-            catch {
-                /* nothing to do */
-            }
-        }
+        closeQuietly(fd);
     }
 }
-/** One complete record: its turn-start answer if it is a prompt-like record with a valid timestamp, else null. */
-function promptStart(line, nowMs) {
+/**
+ * Did a new turn begin in what `path` gained between `from` and `to`: does a prompt-like record START in `[from, to)`? The replay of a `SessionEnd` asks it
+ * before it delivers past the size its hook saw (`replay.ts`). No record cap: the question is whether the prompt is in there at all.
+ *
+ * Whatever cannot be judged is `true`, which keeps the caller at `from`: a file that cannot be read, and more than `SCAN_MAX_BYTES` with no answer, which
+ * is far more than the last records of a dying session.
+ */
+export function promptBegins(path, from, to) {
+    if (to <= from)
+        return false;
+    let fd = null;
+    try {
+        fd = openSync(path, "r");
+        for (const { text, start } of completeLines(fd, from)) {
+            if (start >= to)
+                return false;
+            const rec = recordOf(text);
+            if (rec !== null && isPromptLike(rec))
+                return true;
+        }
+        return to - from > SCAN_MAX_BYTES;
+    }
+    catch {
+        return true;
+    }
+    finally {
+        closeQuietly(fd);
+    }
+}
+function closeQuietly(fd) {
+    if (fd === null)
+        return;
+    try {
+        closeSync(fd);
+    }
+    catch {
+        /* nothing to do */
+    }
+}
+/** One complete line as a record, or null when it is not a JSON object. */
+function recordOf(line) {
     let rec;
     try {
         rec = JSON.parse(line);
@@ -133,10 +180,12 @@ function promptStart(line, nowMs) {
     catch {
         return null;
     }
-    if (rec === null || typeof rec !== "object" || Array.isArray(rec))
-        return null;
-    const r = rec;
-    if (!isPromptLike(r) || typeof r.timestamp !== "string")
+    return rec === null || typeof rec !== "object" || Array.isArray(rec) ? null : rec;
+}
+/** One complete record: its turn-start answer if it is a prompt-like record with a valid timestamp, else null. */
+function promptStart(line, nowMs) {
+    const r = recordOf(line);
+    if (r === null || !isPromptLike(r) || typeof r.timestamp !== "string")
         return null;
     const ms = Date.parse(r.timestamp);
     if (!Number.isFinite(ms))
