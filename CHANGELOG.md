@@ -2,6 +2,23 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.3]
+
+### Changed
+
+- **The bundled client is capture 0.19.4, and it says when to search.** Its instructions and tool
+  descriptions now tell your agent to look in earlier sessions when an answer depends on one and its own
+  notes lack some or all of it.
+- **What a session writes after its last hook now waits for the next one.** Before, the background upload
+  sent it after 10 minutes. If a session is killed outright in the middle of a turn, the part after its
+  last hook stays on your machine until you resume it.
+
+### Fixed
+
+- **Two ways a commit could lose its conversation:** one made late in a long turn, and one made after a
+  session was resumed. Commits are seen only where `vibecommit connect` added its commit hooks; this plugin
+  adds none.
+
 ## [1.1.2]
 
 ### Changed
