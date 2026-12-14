@@ -2,6 +2,37 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.4]
+
+### Changed
+
+- **The bundled client is capture 0.20.0.**
+- **A session that touched several repositories sends its name with every copy**, to a team as to your
+  Personal organization. The name is what `/rename` set or what Claude Code wrote. It goes in a request
+  header of its own, with the first upload that contains it. Anyone who can read a repository's copy of the
+  session can read its name, even when the session was mostly about another repository. A name over 500
+  characters is not sent. Nothing else changes: the agent's name, the last prompt, summaries of earlier
+  turns and pull request links stay withheld from such a copy.
+- **New command: `vibecommit integrations`** sets up what GitHub Copilot or CodeRabbit would need to read the
+  record of a repository while it reviews a pull request. It isn't available to every organization yet. For
+  Copilot it needs `gh` 2.93.0 or later. No live review by either bot has used it, and nothing was tried
+  behind a real CodeRabbit key, so nothing here says that either bot works with it.
+
+### Fixed
+
+- **`vibecommit connect` sends its check only when it is certain of it.** The check is cut like a hook's
+  copy, covers only the repositories the session's own records name, and is skipped otherwise. It no longer
+  takes the folder you typed `connect` in as proof that the session touched that repository, and it no longer
+  sends another repository's session, whose folder name looks alike, to the one you connect.
+- **A commit made while the background process moves a session's waiting commits is no longer lost in the
+  usual case.** Either side waits up to one second for the other; after that it goes ahead, so a loss is
+  still possible in that rare case.
+- **An end hold that claims more than its file holds is cleared** once the file has been quiet for 10
+  minutes. What the file can't hold is counted once as skipped; the bytes that are really there are still
+  sent.
+- **A long turn keeps up to 512 waiting commits, not the newest 16.** Each upload names at most 32 of them
+  and the rest wait for a later one.
+
 ## [1.1.3]
 
 ### Changed
