@@ -47,6 +47,8 @@ import { credentialsPath, rootDir } from "./paths.js";
  * put a credential of the wrong class on the ingest lane.
  */
 export const INGEST_TOKEN_PREFIX = "vcik_";
+/** The review token a GitHub Copilot or CodeRabbit connection holds (`vcrb_`), retyped from the server like the ingest prefix. */
+export const REVIEW_TOKEN_PREFIX = "vcrb_";
 /** What a redacted credential renders as. Contains no bytes of the secret. */
 export const REDACTED = `${INGEST_TOKEN_PREFIX}…redacted`;
 /**

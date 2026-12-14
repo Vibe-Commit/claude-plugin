@@ -590,10 +590,10 @@ unasked, tools) {
     if (pinned !== null) {
         // The pinned file, and only it (ENG-4). Stale or missing: nothing is sent, and the ending has no session link.
         const found = pinned.pin.fresh;
-        const { delivery, withheld } = pinned.pin.hasLocator && found === null
-            ? { delivery: null, withheld: false }
+        const { delivery, withheld, skipped, partial } = pinned.pin.hasLocator && found === null
+            ? { delivery: null, withheld: false, skipped: false, partial: false }
             : await sendTestCapture(ctx, pinned.keys, got.credential, found);
-        probe = { hasLocator: pinned.pin.hasLocator, found, delivery, withheld };
+        probe = { hasLocator: pinned.pin.hasLocator, found, delivery, withheld, skipped, partial: partial === true };
         if (delivery?.kind === "attempted" && delivery.conversationId !== undefined && here !== null) {
             tools?.uploaded.push({ agent: dialectFor(ctx.agentId).id, where: here.slug, atMs: ctx.now().getTime() });
         }
@@ -667,7 +667,7 @@ unasked, tools) {
         url,
         unconfirmed: got.unconfirmed,
         recap,
-        note: withheld ? CONNECT.checkWithheld : noBackfill ? CONNECT.noBackfillRecap : null,
+        note: withheld ? (probe?.partial === true ? CONNECT.checkWithheldAfterSend : CONNECT.checkWithheld) : probe?.skipped === true ? CONNECT.checkSkipped : noBackfill ? CONNECT.noBackfillRecap : null,
         next,
         last,
     }));
@@ -730,7 +730,7 @@ function leftOffAfter(home, slug, change, heldExcluded) {
 function probeUrl(probe) {
     if (probe === null)
         return URLS.dashboard;
-    if (probe.withheld)
+    if (probe.withheld || probe.skipped)
         return URLS.dashboard;
     if (probe.hasLocator && probe.found === null)
         return URLS.dashboard;

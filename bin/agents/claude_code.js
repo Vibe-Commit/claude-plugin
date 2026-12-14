@@ -350,6 +350,7 @@ export const CLAUDE_CODE = {
     //   - mode, permission-mode, atis-latch, bridge-session, cost-state, tools-used, fork-context-ref, launched: kept in a multi-repo copy within their
     //     measured keys;
     //   - everything else (titles, agent-name, pr-link, a type Claude Code adds next year): withheld from a multi-repo copy, kept in a single-repo one.
+    //     A withheld `custom-title` / `ai-title` still reports its name (`RedactionScope.withheldName`): it goes in `X-Session-Name`, never in the body.
     // "Multi-repo" is `Target.multi`: the session named a work tree other than the target's (see `resolveTargets`). A record that carries a folder is
     // decided by that folder (R17). What stays is stated in the README.
     isolatesContentRecords: true,

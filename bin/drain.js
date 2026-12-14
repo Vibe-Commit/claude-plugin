@@ -56,7 +56,7 @@ import { SESSION_END_EVENT } from "./hooks/session_end.js";
 import { sessionFileStem, sessionFiringsPath, uploaderDrainHourPath } from "./paths.js";
 import { REQUEST_TIMEOUT_MS, SESSION_BEAT_MS, SESSION_LOCK_STALE_MS, closeForSeal, sealGuardAllows, sealOutcome, servesThisAccount } from "./replay.js";
 import { dialectIsolates, listTargetRecords, loadTargetRecord, resolveTargets, stopKeyOf, LockLostError } from "./session_targets.js";
-import { fileState, loadSessionState, pruneDeliveredEndHold, sealIsCurrent } from "./state.js";
+import { fileState, loadSessionState, pruneDeliveredEndHold, sealIsCurrent, trimEndHold } from "./state.js";
 import { queueAccount } from "./upload_account.js";
 /** Bytes the drain may send in one worker's life (plan §3.9). */
 export const DRAIN_CAP_BYTES = 64 * 1024 * 1024;
@@ -312,6 +312,22 @@ function sameFile(a, b) {
         return false;
     }
 }
+/**
+ * The sizes an end hold may be cut down to (`trimEndHold`): only of files QUIET for `DRAIN_IDLE_MS`. A file written inside that may be in the middle of a
+ * rewrite, short for a moment, and what is written off is never put back; its session is simply examined again.
+ */
+function quietSizes(transcript, subs, nowMs) {
+    const sizes = new Map(subs.filter((file) => nowMs - file.mtimeMs >= DRAIN_IDLE_MS).map((file) => [file.fileKey, file.size]));
+    try {
+        const main = statSync(transcript);
+        if (nowMs - main.mtimeMs >= DRAIN_IDLE_MS)
+            sizes.set("main", main.size);
+    }
+    catch {
+        // Gone since the checks above: `writeOffOwed` has it on the next pass.
+    }
+    return sizes;
+}
 /** One sub-agent file's ceiling under the cap: the recorded size when the firing recorded a map (a file absent from it sends nothing), else its own; raised to what the end hold claims. */
 function cappedSubSize(cap, ledger, file) {
     if (cap.kind !== "capped" || cap.sub === undefined)
@@ -535,6 +551,12 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             }
             const input = { sessionId: record.sessionId, transcriptPath: transcript, cwd: "", eventName: "Stop" };
             const subs = findSubagentFiles(ctx, transcript);
+            // What a hold claims past the end of its file can never be sent: written off here, ahead of the seal and the ordinary step alike.
+            if (heartbeat()) {
+                const sizes = quietSizes(transcript, subs, now);
+                for (const target of resolution.targets)
+                    trimEndHold(cfg.home, { repoKey: target.ledgerKey, sessionId: record.sessionId }, sizes);
+            }
             const before = sentBytes(cfg, resolution.targets, record.sessionId, subs);
             // Both caps, counting what this step has moved so far (recorded once the step ends): asked before each target and delegated file and between
             // deltas, in a seal and in an ordinary step alike, and sticky beneath (`stickyBudget`). So a step crosses a cap by at most one delta.

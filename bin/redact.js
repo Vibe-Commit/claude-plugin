@@ -583,6 +583,8 @@ span) {
             // C27: a record whose origin the record cannot tell, in a copy of a session that named another work tree: withheld (or, for a KEEP type,
             // withheld outside its measured keys). A length mismatch below withholds the whole line.
             withheldWhole = true;
+            if (scope?.withheldName !== undefined)
+                reportWithheldName(parsed, scope.withheldName);
             if (aggregate.kind === "withhold")
                 isolate(parsed, counts, false);
             else
@@ -612,6 +614,13 @@ span) {
     }
     return { line: out, redacted: counts.redacted, skipped: counts.skipped };
 }
+/** Session names: the string of a session-name record that a multi-repository copy is about to withhold, handed to `RedactionScope.withheldName`. */
+function reportWithheldName(record, report) {
+    if (record.type === "custom-title" && typeof record.customTitle === "string")
+        report("custom", record.customTitle);
+    else if (record.type === "ai-title" && typeof record.aiTitle === "string")
+        report("ai", record.aiTitle);
+}
 /** C48 (11): does the record's call name a file (see `RedactionScope.namedFiles`) that is outside this copy's tree or inside a hole? */
 function namesFileOutOfTree(record, projectRoots, resolver, scope) {
     const files = scope?.namedFiles?.(record);
@@ -628,8 +637,12 @@ function mustWithholdWhole(parsed, projectRoots, rules, resolver, scope, span) {
         return true;
     if ((rules.alwaysWithheld?.(parsed) ?? null) !== null)
         return true;
-    if (scope?.multi === true && (rules.aggregate?.(parsed) ?? null) !== null)
+    if (scope?.multi === true && (rules.aggregate?.(parsed) ?? null) !== null) {
+        // The multi-repository rule is the reason this line is withheld whole (it does not re-serialise exactly): its name is still reported.
+        if (scope.withheldName !== undefined)
+            reportWithheldName(parsed, scope.withheldName);
         return true;
+    }
     // Would the path rule (with a folder target's exclusion roots, when there is one) have redacted anything here? Walk a COPY.
     let copy;
     try {

@@ -9,10 +9,10 @@
  * ⛔ NOT CHECKED, ON PURPOSE: the hidden verbs `hook`, `post-commit`, `post-rewrite` and `__upload-worker`, which `index.ts`
  * dispatches before `cli.ts` is loaded.
  */
-import { INGEST_TOKEN_PREFIX } from "./credential.js";
+import { INGEST_TOKEN_PREFIX, REVIEW_TOKEN_PREFIX } from "./credential.js";
 import { isGithubLogin } from "./github_login.js";
 /** The user verbs this check governs: PR-A's six, and PR-B's `status`, `off` and `backfill` (T22). */
-export const CHECKED_VERBS = ["connect", "auth", "scan", "why", "read", "finalize", "report", "status", "off", "backfill", "erase", "machines"];
+export const CHECKED_VERBS = ["connect", "auth", "scan", "why", "read", "finalize", "report", "status", "off", "backfill", "erase", "machines", "integrations"];
 export function isCheckedVerb(value) {
     return value !== undefined && CHECKED_VERBS.includes(value);
 }
@@ -60,6 +60,12 @@ export const FLAG_TABLE = {
     backfill: [],
     erase: [{ name: "--cancel", value: false }],
     machines: [],
+    // `--repo` is given once for Copilot and may repeat for CodeRabbit; the verb reads the repeats itself.
+    integrations: [
+        { name: "--repo", value: true },
+        { name: "--renew", value: false },
+        { name: "--scope-removed", value: false },
+    ],
 };
 /**
  * What a bare (non-flag) token means to each verb:
@@ -80,6 +86,7 @@ export const POSITIONALS = {
     backfill: "refuse",
     erase: "target",
     machines: "target",
+    integrations: "target",
 };
 /** The longest token the refusal names; longer ones are cut with an ellipsis (`unknownCommandWhat`'s rule). */
 export const SHOWN_LENGTH = 40;
@@ -144,11 +151,12 @@ export function nearestFlag(name, candidates) {
 /**
  * FB1 (review finding 2, ENG-32): the prefix and everything after it, up to a separator (whitespace, a quote, or `>`), is never
  * printed. `vcik_<secret>` becomes `vcik_…`, and `acme/my_vcik_tool` becomes `acme/my_vcik_…`. The prefix comes from
- * `INGEST_TOKEN_PREFIX`, never a literal. Every echo of an argv token goes through here.
+ * `INGEST_TOKEN_PREFIX` and `REVIEW_TOKEN_PREFIX`, never a literal. Every echo of an argv token goes through here.
  */
-const CREDENTIAL_RUN = new RegExp(`${INGEST_TOKEN_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^\\s"'\`“”‘’«»>]*`, "g");
+const CREDENTIAL_PREFIXES = [INGEST_TOKEN_PREFIX, REVIEW_TOKEN_PREFIX];
+const CREDENTIAL_RUN = new RegExp(`(${CREDENTIAL_PREFIXES.map((prefix) => prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})[^\\s"'\`“”‘’«»>]*`, "g");
 export function redactCredential(text) {
-    return text.replace(CREDENTIAL_RUN, `${INGEST_TOKEN_PREFIX}…`);
+    return text.replace(CREDENTIAL_RUN, "$1…");
 }
 /**
  * FD3(b): a token a suggested command may print unquoted. Anything else (whitespace, a quote, `$`, `;`, `|`, `&`, `>`, a backtick,

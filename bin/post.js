@@ -28,6 +28,7 @@ import { headerSafe, sessionIdSafe } from "./header_safety.js";
 import { recordInferredSkipped } from "./inferred_tally.js";
 import { COMMIT_FILES_HEADER, planTrailer } from "./commit_files.js";
 import { MAX_DELTA_FRAME_BYTES, MAX_DELTA_RAW_BYTES, REPOSITORY_EXCLUDED, classify, markDelivered, markHeld, markSkipped, nextSpan, planChunk, resolveCaps, splitPoint, } from "./policy.js";
+import { sessionNameHeader } from "./session_name.js";
 import { fileState, isStopped, loadSessionState, saveSessionState, withFileState, } from "./state.js";
 import { INFERRED_SET_ASIDE_AFTER, dropInferredGroups, dropRewrites, settleSpooledLines, dropSpooled, isFullSha, recordInferredAttempt, setAsideInferredGroup, settleSpooled, } from "./spool.js";
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from "./version.js";
@@ -138,6 +139,8 @@ export function buildIngestHeaders(credential, delta) {
     // Omitted, never sent as `0`: the server reads the exact token `1` and nothing else.
     if (delta.final === true)
         headers["x-session-final"] = "1";
+    if (delta.sessionName !== undefined)
+        headers["x-session-name"] = delta.sessionName;
     // ⚠ OMITTED, never sent empty. A blank header is a value the server has to
     // have an opinion about; an absent one is unambiguously "nothing to say", and
     // an empty repository genuinely has nothing to say here.
@@ -232,6 +235,7 @@ export function buildIngestHeaders(credential, delta) {
  * `buildIngestHeaders`'s full output, never by eyeballing an allow-list.
  */
 export const LEAN_OMIT_HEADERS = new Set([
+    "x-session-name",
     "x-head-branch",
     "x-commits",
     "x-commit-attributions",
@@ -595,6 +599,8 @@ carry) {
         rewrites: isLast ? ctx.rewrites : undefined,
         inferredRewrites: isLast ? ctx.inferredRewrites : undefined,
         commitFilesLength,
+        // Session names: the name of a title record this request's span withheld (main transcript only), with no saved permission to ask for.
+        sessionName: sessionNameHeader(body),
     });
     const headers = lean ? leanHeaders(full) : full;
     const badHeader = firstUnsafeHeader(headers);
@@ -821,6 +827,8 @@ async function deliverChunk(ctx, eof, readBody, cutter) {
     // ⛔ U1 (SC-2): WRITE `seq` AHEAD OF THE SEND, after the beat above so a lost lock writes nothing. Fail closed: if the state cannot
     // be written, the request is not made, because a send whose `seq` is not on disk is the silent-loss shape. The 431 retry and
     // every 413 half below reuse this `seq` (the server applied none of them), so once is enough.
+    if (ctx.maySend !== undefined && !ctx.maySend())
+        return { kind: "nothing-to-send", why: "declined" };
     if (!saveSessionState(ctx.home, key, { ...session, seq }))
         return { kind: "nothing-to-send", why: "unwritable" };
     let attempt = await attemptSend(withinBudget(ctx), agent, seq, span, body, lean, isLast, limits.frameBytes, resynced, chosen.carry);
@@ -854,6 +862,8 @@ async function deliverChunk(ctx, eof, readBody, cutter) {
         // the span is simply unsent and whoever holds the session now resends it.
         if (ctx.beforeRequest !== undefined && !ctx.beforeRequest())
             return { kind: "nothing-to-send", why: "lock-lost" };
+        if (ctx.maySend !== undefined && !ctx.maySend())
+            return { kind: "nothing-to-send", why: "declined" };
         attempt = await attemptSend(withinBudget(ctx), agent, seq, span, body, lean, isLast, undefined, resynced, chosen.carry);
         if (attempt.kind === "unsafe") {
             // Unreachable in practice — every lean header is already proven safe, or
@@ -899,6 +909,8 @@ async function deliverChunk(ctx, eof, readBody, cutter) {
         chosen = carryFor(span, false, half);
         if (ctx.beforeRequest !== undefined && !ctx.beforeRequest())
             return { kind: "nothing-to-send", why: "lock-lost" };
+        if (ctx.maySend !== undefined && !ctx.maySend())
+            return { kind: "nothing-to-send", why: "declined" };
         attempt = await attemptSend(withinBudget(ctx), agent, seq, span, half, lean, false, undefined, resynced, chosen.carry);
         if (attempt.kind === "unsafe") {
             return refuse(ctx, key, session, current, span, caps, attempt.header === "authorization" ? "fatal" : "never", lean);
