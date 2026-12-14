@@ -10,6 +10,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { claudeConfigPath, claudeSettingsPath, isInside, isTranscriptFile, transcriptRoot, } from "../paths.js";
+import { isPromptLike } from "../pending_bound.js";
 import { readEntries, sessionFile, subdirectories } from "./session_listing.js";
 import { SEAL_GROWTH_MAX_BYTES, TEST_CAPTURE_RECENT_MS, topLevelTimestampMs } from "./types.js";
 /**
@@ -221,7 +222,8 @@ function recordedProjectPaths(home, env) {
 /**
  * Last-turn seal (D2 · D7 · SC-2 · C3): allow a seal only when what arrived after the `SessionEnd` hook is trailing METADATA. Measured on 2.1.318: a
  * 581-byte `cost-state` lands after the hook on `/clear`; a resume's first conversational record is a prompt. So: at most `SEAL_GROWTH_MAX_BYTES`, every
- * line complete (ends in a newline) and valid JSON with a string `type`, and no record whose `type` is `user` or `assistant`. A malformed line, a
+ * line complete (ends in a newline) and valid JSON with a string `type`, and no record whose `type` is `user` or `assistant` or that the promotion bound
+ * reads as a prompt (`isPromptLike`: a headless resume writes a `queue-operation` enqueue before its first `user` record). A malformed line, a
  * record with no clear type, an empty line and a partial last line all mean NO seal; zero growth is the common case and allows it.
  */
 function claudeGrowthAllowsSeal(growth) {
@@ -243,7 +245,7 @@ function claudeGrowthAllowsSeal(growth) {
         if (typeof record !== "object" || record === null || Array.isArray(record))
             return false;
         const type = record.type;
-        if (typeof type !== "string" || type === "user" || type === "assistant")
+        if (typeof type !== "string" || type === "user" || type === "assistant" || isPromptLike(record))
             return false;
     }
     return true;

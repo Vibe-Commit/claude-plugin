@@ -43,17 +43,17 @@
  * every idle session it touched, which kept a finished session live for a window it did not earn; that was a defect and is not carried.
  */
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { admitsTranscript, canonicalHookEvent, dialectFor } from "./agents/registry.js";
 import { loadCredential } from "./credential.js";
 import { forgetFirings, readCursor, readFirings } from "./firing.js";
 import { CAPTURE_NOT_APPROVED } from "./post.js";
-import { DRAIN_EXAMINE_MAX, DRAIN_FORGET_MS, deliverFiring, fileSize, findSubagentFiles, wait, writeOffOwed, } from "./hooks/entry.js";
+import { DRAIN_EXAMINE_MAX, DRAIN_FORGET_MS, deliverFiring, fileSize, findSubagentFiles, wait, withEndHold, writeOffOwed, } from "./hooks/entry.js";
 import { claimPath, claimSessionWriter } from "./hooks/fire_lock.js";
 import { DRAIN_IDLE_MS } from "./policy.js";
 import { SESSION_END_EVENT } from "./hooks/session_end.js";
-import { sessionFileStem, uploaderDrainHourPath } from "./paths.js";
+import { sessionFileStem, sessionFiringsPath, uploaderDrainHourPath } from "./paths.js";
 import { REQUEST_TIMEOUT_MS, SESSION_BEAT_MS, SESSION_LOCK_STALE_MS, closeForSeal, sealGuardAllows, sealOutcome, servesThisAccount } from "./replay.js";
 import { dialectIsolates, listTargetRecords, loadTargetRecord, resolveTargets, stopKeyOf, LockLostError } from "./session_targets.js";
 import { fileState, loadSessionState, pruneDeliveredEndHold, sealIsCurrent } from "./state.js";
@@ -270,6 +270,54 @@ function ours(cfg, sessionId) {
     // No firing says whose it was. Once this machine has switched accounts that could be the old one, so it is held.
     return token === "" && queueAccount(cfg.home) === null;
 }
+export function openCap(cfg, record, transcript) {
+    const stem = sessionFileStem(record.sessionId);
+    // ⛔ THE LAST CONSUMED FIRING, never the last one in the log. The drain serves a session only while it has no unconsumed firing (`hasFiring`), but a
+    // firing the hook appends after that check is unconsumed too, and a cap taken from it would let the drain send that firing's bytes unpinned and without
+    // promotion; its replay would then be a no-op that promotes nothing, and the lines of its turn would be judged at the NEXT firing against the next prompt
+    // (dropped). A firing is consumed when it ends at or before the cursor; the cursor is read BEFORE the log, so one the replay consumes in between only
+    // makes the cap older, never newer. `sealCandidate` takes its SessionEnd from this same read.
+    const consumedTo = readCursor(cfg.home, stem).offset;
+    // Only a MISSING log is legacy. `readFirings` answers "none" for a log it could not read as well as for one that does not exist, so absence is asked of the file system.
+    try {
+        statSync(sessionFiringsPath(cfg.home, stem));
+    }
+    catch (error) {
+        return error.code === "ENOENT" ? { kind: "legacy" } : { kind: "defer" };
+    }
+    const all = readFirings(cfg.home, stem, 0).firings;
+    if (all.length === 0)
+        return { kind: "defer" }; // a log that exists but yields no firing (unreadable, or nothing parseable) proves nothing
+    const last = all.filter((f) => f.end <= consumedTo).at(-1)?.firing;
+    if (last === undefined || last.id !== cfg.identity || !sameFile(last.transcript, transcript))
+        return { kind: "defer" };
+    return { kind: "capped", last, eof: last.eof, sub: last.sub, at: last.at, prior: last.prior };
+}
+/**
+ * May an end hold's claim carry the drain past the cap firing's EOF? Only when what lies between is not conversation, by the seal's own guard: a hold
+ * recorded by a SessionEnd that settled after a resume began can claim bytes holding the resumed prompt, and delivering through it would leave the next
+ * Stop with no turn start (the loss this PR exists to stop). Such a session may be selected by passes that send nothing until its own Stop delivers and clears the hold.
+ */
+function holdAllowsFor(cfg, transcript, capEof, size) {
+    return (claim) => sealGuardAllows(cfg, transcript, capEof, Math.min(claim, size));
+}
+/** The resolver accepts physical aliases of one transcript (a symlinked projects folder, `/var` and `/private/var`), so a path is compared by what it IS. */
+function sameFile(a, b) {
+    if (a === b)
+        return true;
+    try {
+        return realpathSync(a) === realpathSync(b);
+    }
+    catch {
+        return false;
+    }
+}
+/** One sub-agent file's ceiling under the cap: the recorded size when the firing recorded a map (a file absent from it sends nothing), else its own; raised to what the end hold claims. */
+function cappedSubSize(cap, ledger, file) {
+    if (cap.kind !== "capped" || cap.sub === undefined)
+        return file.size;
+    return Math.min(file.size, withEndHold(ledger, file.fileKey, cap.sub[file.fileKey] ?? 0));
+}
 /**
  * R8 · THE DRAIN SEAL'S PRECONDITIONS. A session the worker's own seal missed: it ended (the LAST firing is a `SessionEnd`, so no resume is known to the log),
  * every live target is not yet sealed by the `state.ts` comparison (no receipt at or after the last delivery), the transcript has been quiet for
@@ -277,10 +325,12 @@ function ours(cfg, sessionId) {
  * `Stop` is NOT sealed here, however long it has been idle: that is the rejected "idle seal" (D2), which would split the turn of a live session that wakes.
  * Pure but for reads. `null` when any condition fails: the drain does what it always did.
  */
-function sealCandidate(cfg, record, transcript, size, live, nowMs) {
-    const last = readFirings(cfg.home, sessionFileStem(record.sessionId), 0).firings.at(-1)?.firing;
-    if (last === undefined || last.id !== cfg.identity || last.transcript !== transcript)
+function sealCandidate(cfg, record, transcript, size, live, nowMs, cap) {
+    // The ending must be a CONSUMED one (the same read as the cap): a `SessionEnd` the hook appended after `hasFiring` is not yet replayed, and sealing it
+    // here would close the session through the whole file before its own replay (then a no-op) could promote anything.
+    if (cap.kind !== "capped")
         return null;
+    const last = cap.last;
     if (canonicalHookEvent(dialectFor(last.agent), last.event) !== SESSION_END_EVENT)
         return null;
     let modifiedAt;
@@ -410,14 +460,21 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
         }
         const live = record.targets.filter((target) => record.stopped[stopKeyOf(target)] === undefined);
         const subFiles = findSubagentFiles(ctx, transcript);
+        // The cap is only for an ordinary step: a seal delivers through `closeForSeal` to the whole file, as before.
+        const cap = openCap(cfg, record, transcript);
+        if (cap.kind === "defer") {
+            // A firing log that does not prove this session is this worker's, for this file: not served uncapped.
+            rotate();
+            continue;
+        }
         const behind = live.some((target) => {
             const ledger = loadSessionState(cfg.home, { repoKey: target.ledgerKey, sessionId: record.sessionId });
             return (ledger.endHold !== null ||
-                fileState(ledger, "main").sentOffset < size ||
-                subFiles.some((file) => fileState(ledger, file.fileKey).sentOffset < file.size));
+                fileState(ledger, "main").sentOffset < (cap.kind === "capped" ? Math.min(size, withEndHold(ledger, "main", cap.eof, holdAllowsFor(cfg, transcript, cap.eof, size))) : size) ||
+                subFiles.some((file) => fileState(ledger, file.fileKey).sentOffset < cappedSubSize(cap, ledger, file)));
         });
         // R8: an ended session the worker's seal missed is sealed here, even when nothing is behind.
-        const sealing = sealCandidate(cfg, record, transcript, size, live, now);
+        const sealing = sealCandidate(cfg, record, transcript, size, live, now, cap);
         if (!behind && record.settled && sealing === null) {
             rotate();
             continue;
@@ -427,6 +484,23 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             rotate();
             continue;
         }
+        // ⛔ UNDER THE SESSION'S LOCK, LOOK AGAIN: a firing the hook appended since the checks above is unconsumed (the replay takes this same lock), and a cap
+        // or a seal decided from the earlier reads could send its bytes ahead of its own replay. Anything not provably settled goes to the back of the line.
+        let lockedCap = cap;
+        let sealingNow = sealing;
+        if (hasFiring(cfg, record.sessionId)) {
+            claim.release();
+            rotate();
+            continue;
+        }
+        lockedCap = openCap(cfg, record, transcript);
+        if (lockedCap.kind === "defer") {
+            claim.release();
+            rotate();
+            continue;
+        }
+        sealingNow = sealCandidate(cfg, record, transcript, size, live, now, lockedCap);
+        const lockedEof = lockedCap.kind === "capped" ? Math.min(size, lockedCap.eof) : size;
         const startedAt = nowMs();
         // The lock goes stale in four beats, not in a request timeout: a timer keeps it alive through a long request (as `replayStep`'s does).
         const beat = setInterval(() => claim.refresh(), SESSION_BEAT_MS);
@@ -468,7 +542,7 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                 const sent = Math.max(0, sentBytes(cfg, resolution.targets, record.sessionId, subs) - before);
                 return state.bytes + sent < DRAIN_CAP_BYTES && drainHourBytes(cfg.home, cfg.identity, nowMs()) + sent < DRAIN_HOUR_CAP_BYTES;
             };
-            if (sealing !== null) {
+            if (sealingNow !== null) {
                 // `closeSession(seal)` IN PLACE OF `deliverFiring`: the `final` rides the delivery that clears any debt (bytes behind, a repo approved after the session
                 // ended, a `never` or thrown skip), sub-agent streams first, the commits pinned to the end firing's time. The resolver ran first, so a withdrawn grant
                 // made no request. A step is one session; the rest of the line waits for the next step.
@@ -483,9 +557,9 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                         sessionId: record.sessionId,
                         transcript,
                         size,
-                        at: sealing.at,
+                        at: sealingNow.at,
                         cwd: "",
-                        agent: sealing.agent,
+                        agent: sealingNow.agent,
                         credential: load.credential,
                         allowNeverCaptured: true,
                         heartbeat,
@@ -537,12 +611,23 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                 url: cfg.url,
                 credential: load.credential,
                 resolution,
-                eof: size,
+                eof: lockedEof,
                 event: null,
                 isSessionEnd: false,
                 pace: { kind: "unbounded", timeoutMs: cfg.requestTimeoutMs ?? REQUEST_TIMEOUT_MS },
                 // R9: a drain delivery leaves the end mark standing: it proves nothing about whether the session ended, and `status` must keep naming one the seal could not close.
                 keepEndMark: true,
+                // ⛔ NOTHING PAST THE LAST FIRING, and its replay continued: see `openCap`. Promotion and the spool are pinned to that firing (`pin`), so the lines
+                // observed after it wait for the session's own next hook, which judges them against a turn start it can still see. A session with NO firing log
+                // (legacy) gets exactly what it always got: the file's whole size, and unpinned promotion.
+                ...(lockedCap.kind === "capped"
+                    ? {
+                        eofIsCeiling: true,
+                        pin: { at: lockedCap.at, prior: lockedCap.prior },
+                        holdAllows: holdAllowsFor(cfg, transcript, lockedCap.eof, size),
+                        ...(lockedCap.sub === undefined ? {} : { subCap: lockedCap.sub }),
+                    }
+                    : {}),
                 heartbeat,
                 // An ordinary step owes the caps too: the main delta, then each sub-agent file, each asks first (LOW-A: it used to send every owed file).
                 mayContinue: withinCaps,

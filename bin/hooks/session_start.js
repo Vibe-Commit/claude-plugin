@@ -30,12 +30,12 @@
  * as the agent's REGISTERED timeout. `startSpawnBudget` (armed in `runHook`) still bounds every spawn.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { grantsUnreadable, isCaptureAllowed, isLocalSlug, readAccountState } from "../consent.js";
 import { endingSoon, metaFor } from "../credential_meta.js";
 import { loadCredential } from "../credential.js";
-import { onceRepoSlug } from "../git.js";
+import { onceRepoSlug, strictRepoSlug } from "../git.js";
 import { refreshAccountGrants } from "./session_grants.js";
 import { installChannel, installCaptureHooks } from "../install.js";
 import { cloneMarkerPath } from "../paths.js";
@@ -161,26 +161,97 @@ export function installOnce(ctx, keys) {
  * user deleted stays deleted, a foreign hook and a `core.hooksPath` redirect keep their outcomes), nothing for the plugin channel. The state it returns
  * is dropped: the worker prints nothing, and state 6 stays OWED through the install record and its marker, for the next hook that can speak.
  *
- * Same admission as delivery (`isCaptureAllowed`, with the slug the resolver already settled). A folder target has no git. Never throws: delivery
- * must not fail because a hook could not be written.
+ * ⛔ EVERY DISTINCT CLONE of the target, not the first one: a `multi` repo target can list SEPARATE clones of one repo (the main clone, and an agent's
+ * scratchpad `git clone`), and a commit made in a clone with no hook is never seen. Worktrees of one clone share a hooks folder, so one install per git
+ * common dir. Each clone is judged on its own, and a failure or refusal in one never stops the others.
+ *
+ * ⛔ A CACHED IDENTITY NEVER AUTHORIZES A FRESH INSTALL. `installOnce` writes only into a clone with NO install record, and that is exactly the clone a
+ * remembered answer is least able to speak for: an agent can delete a scratchpad clone and clone another repository at the same path during one worker's
+ * life. So the memo (`knownClones`) remembers only clones that are already RECORDED (never a refusal: a foreign hook or a `core.hooksPath` redirect can be
+ * lifted, and the next delivery asks again), keyed by the clone's id file and its directory's `.git`, which a replacement clone does not share; those skip every probe. A clone with no such memory has its keys and a STRICT slug (`strictRepoSlug`: a lookup
+ * that failed is `null`, never a `local:` fallback that slips past a slug exclusion) resolved NOW, and a failed lookup defers the install to the next delivery.
+ * Consent is checked with the target's slug and with the clone's own.
+ *
+ * Same admission as delivery (`isCaptureAllowed`). A folder target has no git. `heartbeat` is the delivery's session-lock beat: the probes are synchronous
+ * spawns that no timer can beat through, so it is asked between directories and the install stops when the lock is lost. Never throws: delivery must not
+ * fail because a hook could not be written.
  */
-export function installForWorkerTarget(ctx, target) {
+export function installForWorkerTarget(ctx, target, heartbeat) {
     try {
         if (target.kind !== "repo" || ctx.selfPath === "")
             return;
+        const seen = new Set();
         for (const dir of [...target.worktrees, target.ledgerKey]) {
-            const keys = resolveProjectKeys(dir);
-            if (keys === null)
-                continue;
-            if (isCaptureAllowed(ctx.home, keys, () => target.slug))
-                installOnce(ctx, keys);
-            return;
+            if (heartbeat !== undefined && !heartbeat())
+                return;
+            try {
+                const memoKey = `${ctx.home}\0${dir}`;
+                const known = knownClones.get(memoKey);
+                if (known !== undefined) {
+                    // Validated BEFORE the same-delivery dedupe: a remembered worktree whose directory was replaced by an independent clone must not be skipped as "already
+                    // seen" through the old common dir another entry of this target shares. Valid only while the clone and the directory's `.git` are the ones remembered.
+                    if (cloneIdIfPresent(known.consent) === known.cloneKey && dotGitIdentity(dir) === known.dotGit) {
+                        seen.add(known.consent);
+                        continue;
+                    }
+                    knownClones.delete(memoKey);
+                }
+                const keys = resolveProjectKeys(dir);
+                if (keys === null || seen.has(keys.consent))
+                    continue;
+                seen.add(keys.consent);
+                const id = cloneIdIfPresent(keys.consent);
+                if (id !== null && readInstallRecord(ctx.home, id) !== null) {
+                    knownClones.set(memoKey, { consent: keys.consent, cloneKey: id, dotGit: dotGitIdentity(dir) });
+                    continue;
+                }
+                const own = strictRepoSlug(keys.worktree);
+                if (own === null)
+                    continue; // git could not say: defer, never a `local:` identity for an install
+                if (!isCaptureAllowed(ctx.home, keys, () => target.slug) || !isCaptureAllowed(ctx.home, keys, () => own))
+                    continue;
+                const { cloneKey } = installOnce(ctx, keys);
+                // Only a RECORDED install is remembered. A refusal (a foreign hook, a `core.hooksPath` redirect) can be lifted during a worker's life, and the next
+                // delivery asks again, as it always did.
+                if (cloneKey !== "" && readInstallRecord(ctx.home, cloneKey) !== null)
+                    knownClones.set(memoKey, { consent: keys.consent, cloneKey, dotGit: dotGitIdentity(dir) });
+            }
+            catch {
+                // One clone's failure never stops the others.
+            }
         }
     }
     catch {
         // Delivery goes on.
     }
 }
+/** The clone id file's content, WITHOUT making one (`cloneId` writes it): null when there is none. */
+function cloneIdIfPresent(commonDir) {
+    try {
+        const text = readFileSync(join(commonDir, CLONE_ID_FILE), "utf8").trim();
+        return /^[0-9a-f]{32}$/.test(text) ? text : null;
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * What `<dir>/.git` IS, from the file system alone (no git spawn): its device and inode, and the `gitdir:` pointer when it is a file (a linked worktree).
+ * A linked worktree removed and replaced by an independent clone at the same path still names the OLD common dir's id from the memo, so the id alone
+ * cannot tell them apart; this can. Empty when there is no `.git` to read.
+ */
+function dotGitIdentity(dir) {
+    try {
+        const path = join(dir, ".git");
+        const st = lstatSync(path);
+        return `${st.dev}:${st.ino}:${st.isFile() ? readFileSync(path, "utf8").trim() : ""}`;
+    }
+    catch {
+        return "";
+    }
+}
+/** Per (home, directory): clones this worker has seen RECORDED, with the id they had and the identity of the directory's `.git`. See `installForWorkerTarget`. */
+const knownClones = new Map();
 /**
  * The `SessionStart` hook body. Returns the stdout payload or null; never throws past the caller's catch, and
  * opens no transcript.
