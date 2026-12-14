@@ -41,13 +41,14 @@
  * goes out in the length-framed body trailer of `commit_files.ts` (granted
  * repositories only) and is never put in a header.
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { keepsPendingLine } from "./pending_bound.js";
 import { repoKeyNotePath, repoSessionsDir, sessionStatePath } from "./paths.js";
 import { writeFileAtomic } from "./atomic_write.js";
 import { recordDropped } from "./dropped_tally.js";
 import { liveAtOf, readLiveStamp } from "./firing.js";
+import { claimPath } from "./hooks/fire_lock.js";
 /**
  * How many SHAs one hook may put on the wire.
  *
@@ -1503,20 +1504,61 @@ function parseRung(value) {
  *
  * ⛔ **ITS OWN CONSTANT** — the house rule `MAX_SPOOLED_PAIRS` states: sharing a
  * bound across two files with different units makes one of them wrong. This one
- * is not a header budget at all, because nothing here reaches a header; it is a
- * bound on how much unpromotable observation may accumulate before the oldest is
- * dropped. Sized under `MAX_SPOOLED_SHAS` deliberately: a session that made 32
- * commits before its first `Stop` is not a session, and the failure direction of
- * being too small is a MISSED commit, which the module's own asymmetry prefers
- * to a wrong one.
+ * is not a header budget at all, because nothing here reaches a header (a spool
+ * longer than `MAX_SPOOLED_SHAS` goes out over several requests); it is a bound on
+ * how much unpromotable observation may accumulate before the oldest is dropped.
+ *
+ * ⚠ **IT MUST STAY ABOVE WHAT REAL SESSIONS DO, BECAUSE PAST IT COMMITS ARE LOST.**
+ * It was 16, on the argument that no session commits more than that before a `Stop`.
+ * Sessions that run for hours do: one made 60 commits in one worktree between two
+ * firings, and one worktree saw 167 in a day, all of which can be waiting when the
+ * worker replays an old firing. The cap of 16 dropped 126 commits on one machine.
+ * What keeps a WRONG commit out is the promotion bound (`pending_bound.ts`), not this.
+ *
+ * ⚠ A promotion pass holds the lock `git commit` waits on (`PENDING_LOCK_WAIT_MS`),
+ * so this also bounds that wait: time a full pass before raising it.
  */
-export const MAX_PENDING_SHAS = 16;
+export const MAX_PENDING_SHAS = 512;
 /** `<repo>/<session>.pending.jsonl`, beside the commit spool. */
 export function pendingSpoolPath(home, key) {
     const state = sessionStatePath(home, key);
     if (state === null)
         return null;
     return state.replace(/\.json$/, ".pending.jsonl");
+}
+/** How long a writer of a pending file waits for the other one. Either needs the file for milliseconds, and one of the two waits inside the user's `git commit`. */
+const PENDING_LOCK_WAIT_MS = 1_000;
+/** The age at which a lock left by a killed process may be taken over. */
+const PENDING_LOCK_STALE_MS = 2_000;
+const PENDING_LOCK_POLL_MS = 5;
+/**
+ * Run `body` as the only writer of the pending file at `path`.
+ *
+ * ⛔ The file has two writers in two processes: `post-commit` appends a line, and a promotion pass reads the file, then rewrites or removes it. An append that landed
+ * inside the pass went with the old contents, and that commit was never linked. The pass cannot avoid this by swapping the file with a `rename` instead: an append
+ * that already had the old file open would land in the one that was replaced.
+ *
+ * ⚠ `body` runs even when the lock cannot be had (a folder this process may not write to, a holder that does not finish in time). Skipping it is worse than the
+ * narrow race it is then exposed to: a skipped append is a commit lost for certain, and the lines of a skipped promotion are refused by the next turn's bound.
+ */
+function withPendingLock(path, body) {
+    let claim = null;
+    try {
+        accessSync(dirname(path), constants.W_OK); // no lock can be made in a folder that refuses it: do not wait for one
+        const deadline = Date.now() + PENDING_LOCK_WAIT_MS;
+        while ((claim = claimPath(`${path}.lock`, PENDING_LOCK_STALE_MS)) === null && Date.now() < deadline) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, PENDING_LOCK_POLL_MS);
+        }
+    }
+    catch {
+        // unlocked, as above
+    }
+    try {
+        return body();
+    }
+    finally {
+        claim?.release();
+    }
 }
 /**
  * Record an uncorroborated observation. Returns whether it was written.
@@ -1532,6 +1574,8 @@ export function pendingSpoolPath(home, key) {
  * next firing promotes B AGAIN, and once the first B is delivered that is a second permanent row. Now it reads only to dedupe, then
  * `appendFileSync`s one line: a promotion that emptied the file in between leaves D alone in a fresh file, and B is never resurrected.
  * The cap (`MAX_PENDING_SHAS`) moved to `readPending` and to promotion's own rewrite, so an append never has to rewrite anything.
+ *
+ * The append itself is made under `withPendingLock`, so it lands before a promotion pass or after it, never inside one.
  */
 export function appendPending(home, key, entry, seams = {}) {
     const path = pendingSpoolPath(home, key);
@@ -1544,8 +1588,10 @@ export function appendPending(home, key, entry, seams = {}) {
         seams.afterDedupeRead?.();
         mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
         noteRepoKey(home, key.repoKey);
-        appendFileSync(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-        chmodSync(path, 0o600);
+        withPendingLock(path, () => {
+            appendFileSync(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+            chmodSync(path, 0o600);
+        });
         return true;
     }
     catch {
@@ -1641,6 +1687,14 @@ bound, mode,
  */
 asOfMs = Number.POSITIVE_INFINITY, seams = {}) {
     void corroboration;
+    const path = pendingSpoolPath(home, key);
+    // Nothing is pending on the usual Stop, and then no lock is taken.
+    if (path === null || readPending(home, key).length === 0)
+        return 0;
+    return withPendingLock(path, () => promoteHeld(home, key, bound, mode, asOfMs, seams));
+}
+/** `promotePending`'s pass, from its read of the pending file to the settle: one step under `withPendingLock`. */
+function promoteHeld(home, key, bound, mode, asOfMs, seams) {
     const all = readPendingAll(home, key);
     const pending = all.slice(-MAX_PENDING_SHAS);
     if (pending.length === 0)
@@ -1650,31 +1704,23 @@ asOfMs = Number.POSITIVE_INFINITY, seams = {}) {
     const unseen = all.slice(0, all.length - pending.length).filter((e) => !(e.observedAt !== undefined && e.observedAt > asOfMs));
     if (unseen.length > 0)
         recordDropped(home, key.repoKey, "pending_over_cap", unseen.length);
-    let promoted = 0;
+    const due = pending.filter((entry) => !(entry.observedAt !== undefined && entry.observedAt > asOfMs));
+    const kept = due.filter((entry) => keepsPendingLine(entry, bound, mode));
+    // T5 · `pending_before_turn`: the promotion bound refuses these lines (observed before the turn being delivered began, or a stale session with no turn start). A decision, not a
+    // failure: they are deleted by the settle below, so they are counted here, once.
+    if (kept.length < due.length)
+        recordDropped(home, key.repoKey, "pending_before_turn", due.length - kept.length);
+    // U2: `observedAt` STAYS on the line. It is the clock the worker pins a delivery by (`observedAt <= firing.at`), and a promoted
+    // line is no exception: a commit made in turn 2 must not ride a delivery capped at turn 1 because it passed through pending.
+    const landed = insertSpooled(home, key, kept.map((entry) => ({ ...entry, attribution: "env_session_id" })), seams);
     // D10 · OV4: a corroborated line whose insert did NOT land stays in the pending file and is retried by the next promotion, instead of being deleted with the settled
     // ones (a silent loss of a commit this session was proved to have made). Still bounded: `MAX_PENDING_SHAS` caps what the file keeps and the 7-day prune ages it out.
-    const retry = new Set();
-    for (const entry of pending) {
-        if (entry.observedAt !== undefined && entry.observedAt > asOfMs)
-            continue;
-        if (!keepsPendingLine(entry, bound, mode)) {
-            // T5 · `pending_before_turn`: the promotion bound refuses this line (observed before the turn being delivered began, or a stale session with no turn start). A decision, not a
-            // failure: the line is deleted by the settle below, so it is counted here, once.
-            recordDropped(home, key.repoKey, "pending_before_turn");
-            continue;
-        }
-        // U2: `observedAt` STAYS on the line. It is the clock the worker pins a delivery by (`observedAt <= firing.at`), and a promoted
-        // line is no exception: a commit made in turn 2 must not ride a delivery capped at turn 1 because it passed through pending.
-        if (insertSpooled(home, key, { ...entry, attribution: "env_session_id" }, seams))
-            promoted += 1;
-        else
-            retry.add(entry.sha);
-    }
-    settlePending(home, key, asOfMs, retry);
-    return promoted;
+    const retry = new Set(kept.map((entry) => entry.sha).filter((sha) => !landed.has(sha)));
+    settlePending(home, key, asOfMs, retry, seams);
+    return kept.filter((entry) => landed.has(entry.sha)).length;
 }
 /**
- * U2 — put one promoted line into the spool BY `observedAt`, not at the end.
+ * U2 — put the promoted lines into the spool BY `observedAt`, not at the end. Returns the shas that are in the spool afterwards.
  *
  * The worker promotes late, so turn 2's commit C can already be in the spool when turn 1's commit B is promoted. Appending gives [C, B],
  * the pin's prefix (`observedAt <= firing.at`) is empty, and B rides turn 2's delivery unheld. Inserted before the first line that is
@@ -1683,45 +1729,62 @@ asOfMs = Number.POSITIVE_INFINITY, seams = {}) {
  *
  * Appends when nothing newer is there (the common case: one `appendFileSync`); rewrites the file, keeping every other line's raw text,
  * only when something is. The rewrite shares `dropSpooled`'s accepted window (D14).
+ *
+ * ⛔ ONE READ, ONE WRITE, ONE RE-READ, HOWEVER MANY LINES. The caller holds the lock `git commit` waits on. Reading the spool for each line made the pass grow with
+ * the square of the turn: about 1 s at `MAX_PENDING_SHAS`, which is as long as `post-commit` waits before it appends without the lock.
  */
-function insertSpooled(home, key, entry, seams = {}) {
+function insertSpooled(home, key, entries, seams) {
     const path = spoolPath(home, key);
-    if (path === null)
-        return false;
+    if (path === null || entries.length === 0)
+        return new Set();
     try {
         mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
         noteRepoKey(home, key.repoKey);
-        // D10: READ the spool first, always. A sha already in it is never inserted again: the next promotion after a write that LANDED but reported failure must not put a second
-        // line in, because a commit sent into a sealed turn twice is a second permanent edge (`cr071:157`). Already there counts as landed.
-        const lines = readSpoolLines(path);
-        if (lines.some((l) => parseEntry(l)?.sha === entry.sha))
-            return true;
-        const line = JSON.stringify(entry);
-        const at = entry.observedAt;
-        const newer = at === undefined ? -1 : lines.findIndex((l) => {
-            const e = parseEntry(l);
-            return e !== null && e.observedAt !== undefined && e.observedAt > at;
+        const lines = readSpoolLines(path).map((raw) => {
+            const entry = parseEntry(raw);
+            return { raw, sha: entry?.sha, observedAt: entry?.observedAt };
         });
-        seams.beforeWrite?.(entry);
-        if (newer === -1) {
-            appendFileSync(path, `${line}\n`, { mode: 0o600 });
+        // D10: A sha already in the spool is never inserted again: the next promotion after a write that LANDED but reported failure must not put a second
+        // line in, because a commit sent into a sealed turn twice is a second permanent edge (`cr071:157`). Already there counts as landed.
+        const have = new Set(lines.map((l) => l.sha));
+        const appended = [];
+        let interleaved = false;
+        for (const entry of entries) {
+            if (have.has(entry.sha))
+                continue;
+            have.add(entry.sha);
+            const { sha, observedAt } = entry;
+            const line = { raw: JSON.stringify(entry), sha, observedAt };
+            const newer = observedAt === undefined ? -1 : lines.findIndex((l) => l.observedAt !== undefined && l.observedAt > observedAt);
+            if (newer === -1) {
+                lines.push(line);
+                appended.push(line.raw);
+            }
+            else {
+                lines.splice(newer, 0, line);
+                interleaved = true;
+            }
         }
-        else {
-            lines.splice(newer, 0, line);
-            writeFileSync(path, lines.map((l) => `${l}\n`).join(""), { mode: 0o600 });
+        if (interleaved || appended.length > 0) {
+            const text = (raws) => raws.map((l) => `${l}\n`).join("");
+            seams.beforeWrite?.();
+            if (interleaved)
+                writeFileSync(path, text(lines.map((l) => l.raw)), { mode: 0o600 });
+            else
+                appendFileSync(path, text(appended), { mode: 0o600 });
+            seams.afterWrite?.();
         }
-        seams.afterWrite?.(entry);
         chmodSync(path, 0o600);
     }
     catch {
-        // A failure ANYWHERE above, the `chmod` after a write that landed included, is not yet a failure to INSERT: the answer is whether the line is there.
+        // A failure ANYWHERE above, the `chmod` after a write that landed included, is not yet a failure to INSERT: the answer is which lines are there.
     }
     // D10 "landed": the sha is in the spool file after the attempt (a re-read; promotion and delivery run under the same session writer lock, so nothing else moves it meanwhile).
     try {
-        return readSpoolLines(path).some((l) => parseEntry(l)?.sha === entry.sha);
+        return new Set(readSpoolLines(path).flatMap((l) => parseEntry(l)?.sha ?? []));
     }
     catch {
-        return false;
+        return new Set();
     }
 }
 /** The non-empty lines of a spool file; none when it does not exist. Throws on any other read failure (a caller's `catch` decides). */
@@ -1737,10 +1800,11 @@ function readSpoolLines(path) {
 }
 /**
  * After a promotion pass: forget the pending lines that were settled (promoted or dropped), KEEP those observed after `asOfMs`.
- * Re-reads the file so a line `post-commit` appended since the pass began is judged by its own clock, not lost; with nothing newer
- * the file is removed, as `clearPending` always did. The kept lines are capped at `MAX_PENDING_SHAS`.
+ * With nothing newer the file is removed, as `clearPending` always did. The kept lines are capped at `MAX_PENDING_SHAS`.
+ * The caller holds `withPendingLock`. The re-read still matters when it could not be had, and beside an older client, which takes no lock:
+ * a line appended since the pass began is then judged by its own clock.
  */
-function settlePending(home, key, asOfMs, retry = new Set()) {
+function settlePending(home, key, asOfMs, retry, seams) {
     const path = pendingSpoolPath(home, key);
     if (path === null)
         return;
@@ -1756,6 +1820,7 @@ function settlePending(home, key, asOfMs, retry = new Set()) {
             // D10: a line whose insert did not land is KEPT (`retry`), beside the lines observed after this firing.
             return e !== null && ((e.observedAt !== undefined && e.observedAt > asOfMs) || retry.has(e.sha));
         });
+        seams.afterSettleRead?.();
         // T5 · `pending_over_cap`: kept lines past the cap are the OLDEST of them, and they go.
         if (keep.length > MAX_PENDING_SHAS)
             recordDropped(home, key.repoKey, "pending_over_cap", keep.length - MAX_PENDING_SHAS);

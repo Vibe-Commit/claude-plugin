@@ -11,21 +11,24 @@ const ended = (error) => ({
     kind: "not-authorized",
     authorized: { kind: "expired", error, ...(error === "machine_revoked" ? { machineRevoked: true } : {}) },
 });
-/** One request, with a body for a `POST`. A token the server won't take is renewed once and tried once more, as for a read. */
-export async function askAccount(deps, route, body) {
+/**
+ * One request, with a body for a `POST`. A token the server won't take is renewed once and tried once more, as for a read. A 403 and a 404 are
+ * refusals that name their rule; `also` adds the statuses a route uses for its own (the review-connection routes' 400, 409 and 503).
+ */
+export async function askAccount(deps, route, body, also = []) {
     const first = await authorizedAccessToken(deps);
     if (first.kind !== "ok")
         return { kind: "not-authorized", authorized: first };
-    const answer = await send(deps, route, body, first.access);
+    const answer = await send(deps, route, body, first.access, also);
     if (answer !== "unauthorized")
         return answer;
     const second = await rotateUnderLock(deps, first.refresh);
     if (second.kind !== "ok")
         return { kind: "not-authorized", authorized: second };
-    const again = await send(deps, route, body, second.access);
+    const again = await send(deps, route, body, second.access, also);
     return again === "unauthorized" ? ended("unauthorized") : again;
 }
-async function send(deps, route, body, access) {
+async function send(deps, route, body, access, also) {
     let res;
     let doc;
     try {
@@ -51,12 +54,13 @@ async function send(deps, route, body, access) {
         // A server from before these routes answers 404 with no JSON.
         return res.status === 404 ? { kind: "refused", error: "", doc: {} } : { kind: "failed" };
     }
-    if (res.status === 200)
+    // 201: `connect` makes a connection.
+    if (res.status === 200 || res.status === 201)
         return { kind: "ok", doc };
     const error = typeof doc.error === "string" ? doc.error : "";
     if (res.status === 401)
         return error === "machine_revoked" || error === "sign_in_again" ? ended(error) : "unauthorized";
-    return res.status === 403 || res.status === 404 ? { kind: "refused", error, doc } : { kind: "failed" };
+    return res.status === 403 || res.status === 404 || also.includes(res.status) ? { kind: "refused", error, doc } : { kind: "failed" };
 }
 /** ⛔ The IDs go into printed commands, so nothing but an ID is taken for one. */
 const uuid = (value) => (typeof value === "string" && UUID_SHAPE.test(value) ? value : null);

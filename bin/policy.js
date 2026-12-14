@@ -295,6 +295,21 @@ export function markSkipped(state, from, to) {
     };
 }
 /**
+ * The file ends at `size`, short of bytes still owed (it was truncated or replaced): what lay past its end can never be sent. Counted as one gap and
+ * dropped from the backlog, a pinned entry included (A78 keeps bytes for a later delivery, and these no longer exist).
+ *
+ * ⛔ `sentOffset` DOES NOT MOVE, which is why this is not `markSkipped`: an offset past the end of the file is what `nextSpan` reads as a replaced file,
+ * and the whole session would be sent again from byte 0. `owedTo` is where the caller's claim ends; what was delivered before the file shrank is not counted.
+ */
+export function markUnreachable(state, owedTo, size) {
+    const end = Math.max(owedTo, state.backlog.at(-1)?.to ?? 0);
+    const lost = end - Math.max(size, state.sentOffset);
+    if (lost <= 0)
+        return state;
+    const backlog = state.backlog.filter((e) => e.from < size).map((e) => (e.to > size ? { ...e, to: size } : e));
+    return { ...state, backlog, gapBytes: state.gapBytes + lost, gapCount: state.gapCount + 1 };
+}
+/**
  * `later` — hold the offset and remember when this span first failed.
  *
  * The span is appended only when the file has actually grown past what is already

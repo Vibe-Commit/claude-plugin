@@ -41,7 +41,7 @@ import { writeFileAtomic } from "./atomic_write.js";
 import { liveAtOf } from "./firing.js";
 import { pendingFileExpired } from "./pending_prune.js";
 import { repoSessionsDir, sessionStatePath, stateDir } from "./paths.js";
-import { DRAIN_IDLE_MS, EMPTY_FILE_STATE } from "./policy.js";
+import { DRAIN_IDLE_MS, EMPTY_FILE_STATE, markUnreachable } from "./policy.js";
 import { MAX_PENDING_SHAS, SESSION_LIVE_WINDOW_MS, WIRE_RUNGS, noteRepoKey, readInferred, readRewrites, readSpool, wellFormedCommitLines } from "./spool.js";
 export const EMPTY_SESSION_STATE = {
     seq: 0,
@@ -757,6 +757,36 @@ export function pruneDeliveredEndHold(home, key) {
             eof[fileKey] = size;
     }
     saveSessionState(home, key, { ...session, endHold: Object.keys(eof).length > 0 ? { at: session.endHold.at, eof } : null });
+}
+/**
+ * Cut a SessionEnd hold down to what its files still hold. `sizes` are the files' sizes now; a file absent from it is left alone (its size is not known).
+ * A claim past the end of its file can never be met, so the hold would stand for ever and the idle drain would pick the session on every pass: the bytes
+ * past the end become a gap (`markUnreachable`) and the claim comes down to the size, or goes when the offset is already there.
+ *
+ * ⛔ BEFORE the delivery, not after: a file shorter than `sentOffset` is sent again from 0, and the offset that says what had been delivered is then gone.
+ * For the same reason the claim stays (at the size) while the offset is past it: that file is still to be sent again.
+ */
+export function trimEndHold(home, key, sizes) {
+    let session = loadSessionState(home, key);
+    const hold = session.endHold;
+    if (hold === null)
+        return;
+    const eof = {};
+    let trimmed = false;
+    for (const [fileKey, claim] of Object.entries(hold.eof)) {
+        const size = sizes.get(fileKey);
+        if (size === undefined || claim <= size) {
+            eof[fileKey] = claim;
+            continue;
+        }
+        const current = fileState(session, fileKey);
+        session = withFileState(session, fileKey, markUnreachable(current, claim, size));
+        if (size > 0 && current.sentOffset !== size)
+            eof[fileKey] = size;
+        trimmed = true;
+    }
+    if (trimmed)
+        saveSessionState(home, key, { ...session, endHold: Object.keys(eof).length > 0 ? { at: hold.at, eof } : null });
 }
 export function fileState(session, fileKey) {
     return session.files[fileKey] ?? EMPTY_FILE_STATE;

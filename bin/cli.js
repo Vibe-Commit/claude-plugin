@@ -35,6 +35,7 @@ import { updateNudge } from "./update_nudge.js";
 import { connect } from "./commands/connect.js";
 import { erase } from "./commands/erase.js";
 import { finalize } from "./commands/finalize.js";
+import { integrations } from "./commands/integrations.js";
 import { machines } from "./commands/machines.js";
 import { offVerb, statusVerb } from "./commands/status.js";
 import { report } from "./commands/report.js";
@@ -86,6 +87,8 @@ export function renderHelp(env = process.env, selfPath = process.argv[1] ?? "") 
         ...wrap(`${USAGE.usageLabel} ${HELP.usage}`, 2),
         ...wrap(`${HELP.startHereLabel} ${channelCommand(env, selfPath, HELP.startHereCommand)}`, 2),
     ];
+    // The name column fits the longest verb and one space, so a verb as long as `integrations` never runs into its text.
+    const nameColumn = Math.max(LABEL_GUTTER, ...Object.values(VERB_GROUPS).flatMap((verbs) => verbs.map((verb) => verb.length + 1)));
     for (const [label, verbs] of Object.entries(VERB_GROUPS)) {
         lines.push("", ...wrap(label, 2));
         for (const verb of verbs) {
@@ -93,7 +96,7 @@ export function renderHelp(env = process.env, selfPath = process.argv[1] ?? "") 
             // the first line's indent. Wrapping `verb + padding + description` as one
             // string would not work: `wrap` normalises whitespace, so the fixed gutter
             // would collapse to a single space.
-            const head = `    ${verb.padEnd(LABEL_GUTTER)}`;
+            const head = `    ${verb.padEnd(nameColumn)}`;
             const body = wrap(HELP.short[verb], head.length);
             lines.push(head + body[0].slice(head.length), ...body.slice(1));
         }
@@ -391,6 +394,9 @@ async function runVerb(verb, argv, ctx) {
             return await erase(ctx, argv.slice(1), { fetch: globalThis.fetch, ancestry: readAncestry });
         case "machines":
             return await machines(ctx, argv.slice(1), { fetch: globalThis.fetch });
+        case "integrations":
+            // Review bots (the review-bot plan, section 4): the saved sign-in's account routes, `gh`, and CodeRabbit's API. Never prompts beyond the notice.
+            return await integrations(ctx, argv.slice(1), { fetch: globalThis.fetch });
         case "why":
             // CR-086. `argv.slice(1)` is everything after the verb — there is no
             // argument parser in this package and `why` does not add one; it reads

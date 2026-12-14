@@ -10,12 +10,12 @@ import { HTTP_TIMEOUT_MS } from "../oauth/signin.js";
 import { renderErrorBlock } from "../term.js";
 import { writeLines } from "./context.js";
 /** It never throws: a command that only asks, and one that has already changed something, both go on with what they know. */
-export async function requestAccount(ctx, deps, route, body) {
+export async function requestAccount(ctx, deps, route, body, also) {
     const endpoint = mcpUrl(ctx.env);
     if (endpoint === null)
         return { kind: "unreachable" };
     try {
-        return await askAccount({ home: ctx.home, endpoint, fetch: deps.fetch, nowMs: () => ctx.now().getTime(), timeoutMs: deps.timeoutMs ?? HTTP_TIMEOUT_MS }, route, body);
+        return await askAccount({ home: ctx.home, endpoint, fetch: deps.fetch, nowMs: () => ctx.now().getTime(), timeoutMs: deps.timeoutMs ?? HTTP_TIMEOUT_MS }, route, body, also);
     }
     catch {
         // The sign-in was renewed on the way and could not be saved.
@@ -32,7 +32,7 @@ export function failAccount(ctx, exit, code, what, why, fixLabel, fixes = []) {
  * Why the server gave no usable answer, and the exit code for it. `rerun` is the command to run again; `changes`: it was asked to change
  * something, so an answer that was lost does not mean that nothing happened.
  */
-export function noAnswer(ctx, answer, rerun, changes) {
+export function noAnswer(ctx, answer, rerun, changes, signInCommand) {
     const fail = (exit, code, what, why, fixLabel, fixes) => failAccount(ctx, exit, code, what, why, fixLabel, fixes);
     const lost = changes ? ACCOUNT.unreachableWhy : null;
     if (answer.kind === "unreachable")
@@ -40,7 +40,7 @@ export function noAnswer(ctx, answer, rerun, changes) {
     if (answer.kind !== "not-authorized")
         return fail(EXIT.failure, "RECORD_SERVICE_ERROR", ACCOUNT.failedWhat, lost, ACCOUNT.againFix, [rerun]);
     const { authorized } = answer;
-    const signIn = signInCommandFor(ctx.env, ctx.selfPath);
+    const signIn = signInCommand ?? signInCommandFor(ctx.env, ctx.selfPath);
     switch (authorized.kind) {
         case "no-session":
             return fail(EXIT.notConnected, "NOT_SIGNED_IN", ACCOUNT.signedOutWhat, ACCOUNT.signedOutWhy, ACCOUNT.signInFix, [signIn]);

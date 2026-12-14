@@ -34,13 +34,19 @@ import { TEST_CAPTURE_RECENT_MS } from "../agents/types.js";
 import { grantProject, grantsUnreadable, isAffirmative, isCaptureAllowed, isLocalSlug, normalizeSlug, } from "../consent.js";
 import { envTokenSet, loadCredential } from "../credential.js";
 import { EXIT } from "../exit.js";
-import { onceRepoSlug, resolveRepoSlug } from "../git.js";
+import { onceRepoSlug, onceStrictRepoSlug, resolveRepoSlug } from "../git.js";
 import { shownToken } from "../args.js";
-import { confinementRoots, hookBudgetMs, readSpan, recordCutter, DEFAULT_HOOK_BUDGET_MS } from "../hooks/entry.js";
+import { hookBudgetMs, readSpan, recordCutter, wait, DEFAULT_HOOK_BUDGET_MS } from "../hooks/entry.js";
+import { claimSessionWriter } from "../hooks/fire_lock.js";
+import { closeSpecOf } from "../close_session.js";
+import { SESSION_BEAT_MS, SESSION_LOCK_STALE_MS } from "../replay.js";
+import { dialectIsolates, resolveTargets } from "../session_targets.js";
 import { agentHookVerdicts, installAgentHooks } from "../agent_install.js";
 import { staysPut } from "../history_tools.js";
 import { authCommandFor, channelCommand, classifyInstall, connectCommandFor, installChannel, installPostCommitHook } from "../install.js";
-import { realpathSync } from "node:fs";
+import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { replayDecision } from "../policy.js";
+import { fileState, loadSessionState } from "../state.js";
 import { deliver, credentialFingerprint, ingestUrl, isHeldDelivery, } from "../post.js";
 import { resolveProjectKeys } from "../project.js";
 import { meetsNodeFloor, NODE_FLOOR_TEXT } from "../runtime.js";
@@ -789,6 +795,122 @@ export function savedBlock(ctx, notes) {
         ...renderErrorBlock({ kind: "ok", what: AUTH.savedWhat, why: [AUTH.savedWhy(tildePath(credentialsPath(ctx.home), ctx.home)), ...notes] }, ctx.colour),
     ]);
 }
+/** How long the test capture waits for another writer of the session before it skips (that writer is already uploading the session). */
+const TEST_CAPTURE_LOCK_WAIT_MS = 3_000;
+/**
+ * The test capture is an extra: the next hook uploads the session through the normal path whatever happens here. So it is sent only when
+ * everything is certain, and otherwise skipped (`null`), never cut with a guess. This repository's copy is resolved the way a hook resolves it
+ * (`resolveTargets` as a turn, under the session's writer lock, which the caller keeps through the delivery) and cut with that target's isolation.
+ * Skipped when:
+ *  - the repository's identity cannot be established (the strict slug), or another writer holds the session for the whole wait;
+ *  - discovery is not settled, or ran out of the hook budget (`deadline`, which the delivery shares);
+ *  - the resolver returns no target for this worktree, or its slug is not the strict slug (a clone whose origin moved to a fork);
+ *  - the session's ledger is already at or past the pin (`replayDecision`, as a hook asks it), or there is no complete unsent record before it.
+ * The end is rounded down to the last complete record at or before the pin: a cut inside a record cannot be parsed, so it would go up as written.
+ */
+async function testCaptureCut(ctx, keys, found, deadline) {
+    const slugOf = onceStrictRepoSlug(keys.worktree);
+    const slug = slugOf();
+    if (slug === null)
+        return null;
+    const lock = await claimSessionWriter(ctx.home, found.sessionId, {
+        staleAfterMs: SESSION_LOCK_STALE_MS,
+        // The wait comes out of the same budget, so a small hook budget (`VIBECOMMIT_HOOK_TIMEOUT_MS`) shortens it too.
+        deadlineAtMs: Math.min(Date.now() + TEST_CAPTURE_LOCK_WAIT_MS, deadline),
+        wait,
+    });
+    if (lock === null)
+        return null;
+    const beat = setInterval(() => lock.refresh(), SESSION_BEAT_MS);
+    beat.unref();
+    const release = () => {
+        clearInterval(beat);
+        lock.release();
+    };
+    try {
+        const counted = new Set();
+        const resolveOnce = () => resolveTargets({
+            home: ctx.home,
+            env: ctx.env,
+            sessionId: found.sessionId,
+            transcriptPath: found.path,
+            // ⛔ ALWAYS NULL (`finalize` does the same, C18 #1): the folder the CLI was typed in is where the person is, not where this session ran. Claude
+            // Code writes `/work/acme_web` and `/work/acme-web` to one projects folder, so the newest transcript in it can be another repository's;
+            // passing the cwd made a target for the connected repository out of it, and sent it the session's copy and its name. The session's own
+            // records say which repositories it touched. Only Claude Code has a located transcript here, so no agent needs the cwd; a transcript whose
+            // dialect cannot isolate (or that two dialects' folders both contain) has no target and is skipped.
+            turnEndCwd: null,
+            mode: "turn",
+            nowMs: ctx.now().getTime(),
+            // A lost lock, or out of time, stops the resolver before it writes anything (`LockLostError`).
+            heartbeat: () => lock.refresh() && Date.now() < deadline,
+            countedThisInvocation: counted,
+            known: { keys, slugOf },
+        });
+        // `finalize`'s progress test: the queue of unresolved roots is compared as a SET (failed roots rotate to the back), and a newly counted failure is progress.
+        const progress = (r) => JSON.stringify([r.record.scan, [...r.record.unresolved].sort(), Object.keys(r.record.roots), r.record.failures, r.record.oversize, r.targets.length]);
+        let resolution = resolveOnce();
+        while (!resolution.settled && Date.now() < deadline) {
+            const next = resolveOnce();
+            const same = progress(next) === progress(resolution);
+            resolution = next;
+            if (same)
+                break;
+        }
+        if (!resolution.settled || Date.now() >= deadline)
+            return skip(release);
+        const target = resolution.targets.find((t) => t.kind === "repo" && (t.ledgerKey === keys.worktree || t.worktrees.includes(keys.worktree)));
+        if (target === undefined || target.slug !== slug)
+            return skip(release);
+        const scan = Object.fromEntries(Object.entries(resolution.record.scan).map(([fileKey, cursor]) => [fileKey, cursor.offset]));
+        const spec = closeSpecOf(target, scan, { record: resolution.record, capRepos: dialectIsolates(ctx.home, ctx.env, found.path) });
+        // The pin against the ledger, as a hook asks it (`replayDecision`): already delivered is a no-op, a file that shrank is delivered to its real size.
+        const real = statSync(found.path).size;
+        const sent = fileState(loadSessionState(ctx.home, { repoKey: spec.projectKey, sessionId: found.sessionId }), "main").sentOffset;
+        // A ledger at or past the pin, or past the file's real size (a shortened or replaced transcript), is the uploader's to sort out, not a test capture's.
+        if (sent >= found.size || sent > real)
+            return skip(release);
+        // A start inside a record cannot be parsed, so what follows would go up as written: the byte before the start must end a record.
+        if (sent > 0 && !startsAtRecord(found.path, sent))
+            return skip(release);
+        const decision = replayDecision(sent, found.size, real);
+        if (decision.kind === "noop")
+            return skip(release);
+        const ceiling = Math.min(decision.eof, spec.sizeCap?.main ?? decision.eof);
+        const from = sent > real ? 0 : sent;
+        const cutter = recordCutter(found.path);
+        const end = cutter.lastBoundary(from, ceiling);
+        if (end === null || end <= from)
+            return skip(release);
+        return { isolation: spec.isolation ?? { kind: "repo", ownRoots: spec.redactionRoots, multi: true, calls: null }, size: end, repoKey: spec.projectKey, repoSlug: spec.repoSlug, roots: spec.redactionRoots, refresh: () => lock.refresh(), release, cutter };
+    }
+    catch {
+        // The lock was lost, or the budget ran out, or the transcript could not be read: not certain.
+        return skip(release);
+    }
+}
+/** Does a record start at `offset`? True when the byte before it is a newline (an offset of 0 always does). */
+function startsAtRecord(path, offset) {
+    if (offset <= 0)
+        return true;
+    let fd;
+    try {
+        fd = openSync(path, "r");
+        const one = Buffer.alloc(1);
+        return readSync(fd, one, 0, 1, offset - 1) === 1 && one[0] === 0x0a;
+    }
+    catch {
+        return false;
+    }
+    finally {
+        if (fd !== undefined)
+            closeSync(fd);
+    }
+}
+function skip(release) {
+    release();
+    return null;
+}
 /**
  * The test capture: send the current session's transcript through `deliver()` so the ending can name evidence (D57 §DX5's
  * Sentry-wizard pattern). Shared by the 0.6.0 ending (`captureBeat`) and the in-repo picker path (0.7.0, VQ item 7), so the
@@ -804,57 +926,89 @@ export async function sendTestCapture(ctx, keys, credential, found) {
     // an exclusion kept for this repo, must not upload the check. The browser credential arrives after the question, so the answer given
     // then is not enough.
     if (found !== null && url !== null && !isCaptureAllowed(ctx.home, keys, () => resolveRepoSlug(projectKey)))
-        return { delivery: null, withheld: true };
+        return { delivery: null, withheld: true, skipped: false };
     let delivery = null;
     if (found !== null && url !== null) {
-        // Through `deliver()`, so the offset ledger, the failure policy and
-        // `CR-024d`'s redaction all apply exactly as they do for a hook. A second
-        // upload path here would bypass all three.
-        delivery = await deliver({
-            home: ctx.home,
-            env: ctx.env,
-            url,
-            credential,
-            repoKey: projectKey,
-            repoSlug: resolveRepoSlug(projectKey),
-            sessionId: found.sessionId,
-            fileKey: "main",
-            // ⛔ The LOCATED path (`CR-204`), so this test capture names its producer
-            // on the wire exactly as a hook's would — and names it the same way,
-            // from the root that contains the file rather than from `ctx.agentId`.
-            // ⚠ The LOCATOR above is still the flag's: `connect` is looking FOR a
-            // transcript, so there is no path yet to ask a root about.
-            transcriptPath: found.path,
-            timeoutMs: DEFAULT_HOOK_BUDGET_MS,
-            // PR 4a — ONE HOOK BUDGET (Alexander's ruling, design doc Next Steps 4a). A large session is sent in deltas, and this
-            // test capture sends what fits in a single hook's budget, then prints its ending: `connect` must not sit through a
-            // multi-minute upload that the session's own hooks, `finalize` and the backfill offer will do anyway. What is left
-            // is NOT written off: the offset stays where the last acknowledged delta put it. The ending below is unchanged for a
-            // partial delivery, and so is the conversation-id link (the id comes from the first delta that carries it).
-            deadlineAtMs: Date.now() + hookBudgetMs(ctx.env, ctx.agentId ?? ""),
-            nowMs: ctx.now().getTime(),
-            // ⛔ NOT A HOOK. `connect` backfills the located transcript, which is not evidence that the session is alive: it
-            // would otherwise rewrite an old session's state file and (under the mtime clock) make it "live" — the D2 shape.
-            byHook: false,
-            // ⛔ THE ONLY CALLER THAT READS A 2xx BODY (`eng-2 D2 = A`): for the session link. Hooks and
-            // `finalize` leave this unset, so the hook's hot path never reads, awaits or parses one.
-            readConversationId: true,
-        }, found.size, 
-        // ⛔ THE ROOT SET, and it is `confinementRoots` — THE SAME FUNCTION THE
-        // HOOK PATH CALLS (`entry.ts`), not a set built here. `D184 §3`: the
-        // confinement root is `[worktree, mainToplevel]` and the consent key is
-        // NEVER a member, so this does not follow the flip above.
-        //
-        // ⚠ WHY IT CANNOT STAY THE SINGLETON IT WAS: `connect` runs in whatever
-        // cwd a human typed it in, which is reachable from inside a worktree. With
-        // one root, this preview would redact main-clone content that the hook
-        // path transmits — the two would disagree SILENTLY, and the preview is the
-        // artefact the user reads to decide whether redaction works. `isInside`
-        // fail-closes an unresolvable path to REDACT, so the disagreement shows up
-        // as a plausible, well-formed, emptier payload rather than an error.
-        (from, to) => readSpan(found.path, from, to, confinementRoots(keys), ctx.home, ctx.env, { kind: "repo", ownRoots: confinementRoots(keys) }), recordCutter(found.path));
+        // ONE budget for the whole test capture: finding out what the session is, then sending it.
+        const deadline = Date.now() + hookBudgetMs(ctx.env, ctx.agentId ?? "");
+        const cut = await testCaptureCut(ctx, keys, found, deadline);
+        // Skipped: not certain enough to send. Nothing was sent and nothing is claimed; the next hook uploads the session through the normal path.
+        // Consent may have been withdrawn while the lock was awaited or the session read: then it is withheld, and the ending says capture is off.
+        if (cut === null)
+            return isCaptureAllowed(ctx.home, keys, () => resolveRepoSlug(projectKey)) ? { delivery: null, withheld: false, skipped: true } : { delivery: null, withheld: true, skipped: false };
+        let requested = 0;
+        try {
+            // ⛔ Consent once more, AFTER discovery and immediately before the send, and again before EVERY request of the delivery (`maySend`).
+            if (!isCaptureAllowed(ctx.home, keys, cut.repoSlug))
+                return { delivery: null, withheld: true, skipped: false };
+            // Through `deliver()`, so the offset ledger, the failure policy and
+            // `CR-024d`'s redaction all apply exactly as they do for a hook. A second
+            // upload path here would bypass all three.
+            delivery = await deliver({
+                home: ctx.home,
+                env: ctx.env,
+                url,
+                credential,
+                repoKey: cut.repoKey,
+                repoSlug: cut.repoSlug,
+                sessionId: found.sessionId,
+                fileKey: "main",
+                // ⛔ The LOCATED path (`CR-204`), so this test capture names its producer
+                // on the wire exactly as a hook's would — and names it the same way,
+                // from the root that contains the file rather than from `ctx.agentId`.
+                // ⚠ The LOCATOR above is still the flag's: `connect` is looking FOR a
+                // transcript, so there is no path yet to ask a root about.
+                transcriptPath: found.path,
+                timeoutMs: DEFAULT_HOOK_BUDGET_MS,
+                // PR 4a — ONE HOOK BUDGET (Alexander's ruling, design doc Next Steps 4a). A large session is sent in deltas, and this
+                // test capture sends what fits in a single hook's budget, then prints its ending: `connect` must not sit through a
+                // multi-minute upload that the session's own hooks, `finalize` and the backfill offer will do anyway. What is left
+                // is NOT written off: the offset stays where the last acknowledged delta put it. The ending below is unchanged for a
+                // partial delivery, and so is the conversation-id link (the id comes from the first delta that carries it).
+                deadlineAtMs: deadline,
+                // The session ledger is written by this delivery: only while this process still owns the session's writer lock.
+                beforeRequest: cut.refresh,
+                // Consent, asked before each request (retries and splits included) and not after a reply: an acknowledged request is still recorded.
+                maySend: () => {
+                    const allowed = isCaptureAllowed(ctx.home, keys, cut.repoSlug);
+                    if (allowed)
+                        requested += 1;
+                    return allowed;
+                },
+                nowMs: ctx.now().getTime(),
+                // ⛔ NOT A HOOK. `connect` backfills the located transcript, which is not evidence that the session is alive: it
+                // would otherwise rewrite an old session's state file and (under the mtime clock) make it "live" — the D2 shape.
+                byHook: false,
+                // ⛔ THE ONLY CALLER THAT READS A 2xx BODY (`eng-2 D2 = A`): for the session link. Hooks and
+                // `finalize` leave this unset, so the hook's hot path never reads, awaits or parses one.
+                readConversationId: true,
+            }, cut.size, 
+            // ⛔ THE ROOT SET, and it is `confinementRoots` — THE SAME FUNCTION THE
+            // HOOK PATH CALLS (`entry.ts`), not a set built here. `D184 §3`: the
+            // confinement root is `[worktree, mainToplevel]` and the consent key is
+            // NEVER a member, so this does not follow the flip above.
+            //
+            // ⚠ WHY IT CANNOT STAY THE SINGLETON IT WAS: `connect` runs in whatever
+            // cwd a human typed it in, which is reachable from inside a worktree. With
+            // one root, this preview would redact main-clone content that the hook
+            // path transmits — the two would disagree SILENTLY, and the preview is the
+            // artefact the user reads to decide whether redaction works. `isInside`
+            // fail-closes an unresolvable path to REDACT, so the disagreement shows up
+            // as a plausible, well-formed, emptier payload rather than an error.
+            (from, to) => readSpan(found.path, from, to, cut.roots, ctx.home, ctx.env, cut.isolation), cut.cutter);
+            // ⛔ Consent once more after the delivery, whether nothing or only part was sent: withdrawn means the ending must not say capture is on, and it
+            // says whether a request had already gone out (`partial`).
+            if (!isCaptureAllowed(ctx.home, keys, cut.repoSlug))
+                return { delivery, withheld: true, skipped: false, partial: requested > 0 };
+            // No request was made (nothing owed, a stopped credential, no repository): the same as a skipped check, and never "Recording this session…".
+            if (delivery.kind === "nothing-to-send" || delivery.kind === "stopped" || delivery.kind === "no-repo")
+                return { delivery: null, withheld: false, skipped: true };
+        }
+        finally {
+            cut.release();
+        }
     }
-    return { delivery, withheld: false };
+    return { delivery, withheld: false, skipped: false };
 }
 /**
  * The ending when this run sent nothing: no beat, no session link (4.8, ENG-4, `--no-backfill`, DX-21). One helper for every
@@ -973,11 +1127,18 @@ pre, tools = null) {
         writeLines(ctx.stdout, sentNothingLines(ctx, projectKey));
         return tail(ctx, unconfirmed);
     }
-    const { delivery, withheld } = await sendTestCapture(ctx, keys, credential, check);
-    // Codex rvprb #3: the check was due but consent was withdrawn while the sign-in waited. Nothing was sent, and the ending says so.
+    const { delivery, withheld, skipped, partial } = await sendTestCapture(ctx, keys, credential, check);
+    // Codex rvprb #3: the check was due but consent was withdrawn while the sign-in waited (nothing was sent), or after a request had gone out (part was).
     if (withheld) {
-        writeLines(ctx.stdout, ["", ...wrap(CONNECT.checkWithheld, 2).map((line) => paint(ctx.colour, "muted", line))]);
+        writeLines(ctx.stdout, ["", ...wrap(partial === true ? CONNECT.checkWithheldAfterSend : CONNECT.checkWithheld, 2).map((line) => paint(ctx.colour, "muted", line))]);
         writeLines(ctx.stdout, sentNothingLines(ctx, projectKey, true));
+        return tail(ctx, unconfirmed);
+    }
+    // Skipped (not certain enough to send; the next hook uploads the session through the normal path): nothing was recorded, so the ending claims no
+    // session. Capture is on, because `sendTestCapture` found consent still standing; withdrawn consent is `withheld`, above.
+    if (skipped) {
+        writeLines(ctx.stdout, ["", ...wrap(CONNECT.checkSkipped, 2).map((line) => paint(ctx.colour, "muted", line))]);
+        writeLines(ctx.stdout, sentNothingLines(ctx, projectKey));
         return tail(ctx, unconfirmed);
     }
     // A HOLD (A78): an older server's approval 403. The hooks are already installed above, so this is the whole ending:

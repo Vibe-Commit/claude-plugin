@@ -42,6 +42,7 @@ export const HELP = {
         off: "Stop capturing a repository: this one, or one you name.",
         erase: "Erase a recorded session, or cancel an erase that is waiting.",
         machines: "List what is signed in to your account, and end a sign-in.",
+        integrations: "Connect GitHub Copilot or CodeRabbit so it can read the record in a review.",
         finalize: "Close a finished session so its last commits can be recorded.",
     },
     /** The top-level help's two channel lines (CEO-13): the command is passed through `channelCommand`, so a plugin install prints its own. */
@@ -76,6 +77,7 @@ export const HELP = {
         report: "Show this repository's capture coverage.",
         erase: "Erase a recorded session: its text and its title. In a terminal it asks first and deletes at once. Run by an agent, or with no terminal, it hides the session at once and deletes it 24 hours later, and until then it can be cancelled. The copy of the session on this computer is not touched.",
         machines: "List the machines and agents signed in to your account: what each can do, when it signed in and with which key. `revoke` ends a sign-in and blocks its SSH key. `allow` lets that key sign in again.",
+        integrations: "Connect GitHub Copilot or CodeRabbit to repositories so it can read the record while it reviews a pull request. With no arguments it lists the connections and when each last read. `connect` makes the token and sets the bot up, `check` says whether Copilot's setup is all there, and `disconnect` ends the token at once and then cleans up.",
         // `TODOS[146]`. Typed by a person or a script AFTER a one-shot run, so it is in the list.
         finalize: "Close a finished session's last turn so commits made in it can be recorded.",
     },
@@ -188,6 +190,21 @@ export const HELP = {
                 ["0", "Listed, revoked, allowed, or declined at the question."],
                 ["1", "Failed, or no machine has that ID or name."],
                 ["2", "Bad arguments, or more than one machine matches."],
+                ["3", "Not signed in, or this machine was revoked."],
+            ],
+        },
+        integrations: {
+            usage: "vibecommit integrations [connect <bot> | check copilot | disconnect <bot>] [--repo owner/name]",
+            note: "A bot is copilot or coderabbit. connect makes a token and sets the bot up, and never prints the token. CodeRabbit needs CODERABBIT_API_KEY. Copilot needs gh 2.93.0 or later. Nothing here has been tried against a live bot.",
+            options: [
+                ["--repo", "The repository, as owner/name. Copilot takes one. CodeRabbit takes up to 10 at a time, one --repo each, all in one GitHub account. Run it again to add more."],
+                ["--renew", "With connect: put in a new token, ending the old one at once."],
+                ["--scope-removed", "With disconnect coderabbit --repo: also record that the repository is out of CodeRabbit's Review scope."],
+            ],
+            exits: [
+                ["0", "Done, listed, or declined at the question."],
+                ["1", "Failed, refused, or check found something missing."],
+                ["2", "Bad arguments."],
                 ["3", "Not signed in, or this machine was revoked."],
             ],
         },
@@ -910,6 +927,10 @@ export const CONNECT = {
     staleTranscript: (age) => `Your latest session here was last active ${age}, so nothing was sent as a check.`,
     /** DRAFT copy (CLI UX PR-B), Codex rvprb #3: the check was due, but capture was turned off for this repo while sign-in waited. */
     checkWithheld: "Nothing was sent as a check: capture is off for this repository now.",
+    /** Consent was withdrawn after the check had begun: a request had already gone out, so part of the latest session was sent. */
+    checkWithheldAfterSend: "Capture is off for this repository now. The check had already started, so part of your latest session was sent.",
+    /** The check was skipped (it could not be sent with certainty): nothing was sent, and the session is uploaded as you work. */
+    checkSkipped: "Nothing was sent as a check this time. Your sessions here are uploaded as you work.",
     /**
      * The generic hold line (A78): the server answered the test capture with an older server's approval 403. It is a
      * HOLD, not a failure: the offset holds and the bytes stay on disk, so exit 0 and no word about why. `warn`, never `bad`.

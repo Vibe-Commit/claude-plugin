@@ -44,6 +44,7 @@ import { cliChatOf, signMainChat } from "../cursor_calls.js";
 import { EXIT } from "../exit.js";
 import { headRef, onceRepoSlug } from "../git.js";
 import { redactSpan, rulesForTranscript } from "../redact.js";
+import { rememberSessionName, usableSessionName } from "../session_name.js";
 import { authCommandFor, connectCommandFor, signInCommandFor } from "../install.js";
 import { installForWorkerTarget, installOnce, sessionStartPayload } from "./session_start.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, stickyBudget } from "../post.js";
@@ -1437,9 +1438,19 @@ streamKey) {
         // C42: a read that reaches past the scan cursor first observes whatever lies between the observed bytes and its start, then each record as it is cut.
         if (spec !== undefined)
             isolation?.past?.begin(spec, path, fileKey, from, to);
-        const redacted = redactSpan(raw, projectRoots, rulesForTranscript(home, env, path), isolation === undefined || spec === undefined ? undefined : redactionScopeFor(isolation, spec.cwdKeys, { fileKey, trackCalls: spec.trackCalls === true, codex: spec.codexFolders === true }), from);
+        // Session names: the MAIN transcript's span remembers the name of each title record a multi-repository copy withholds (`session_name.ts`).
+        const names = {};
+        const baseScope = isolation === undefined || spec === undefined ? undefined : redactionScopeFor(isolation, spec.cwdKeys, { fileKey, trackCalls: spec.trackCalls === true, codex: spec.codexFolders === true });
+        const scope = 
+        // Not a spread: the scope's `multi` may be a getter that is read per record (a session that turns multi-repository mid-span).
+        baseScope !== undefined && fileKey === "main"
+            ? Object.defineProperties({ withheldName: (kind, name) => void (usableSessionName(name) ? (names[kind] = name) : undefined) }, Object.getOwnPropertyDescriptors(baseScope))
+            : baseScope;
+        const redacted = redactSpan(raw, projectRoots, rulesForTranscript(home, env, path), scope, from);
         isolation?.past?.end(fileKey, to);
-        return zstdCompressSync(redacted.bytes);
+        const body = zstdCompressSync(redacted.bytes);
+        rememberSessionName(body, names);
+        return body;
     }
     catch {
         return null;
