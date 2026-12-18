@@ -2,6 +2,25 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.5]
+
+### Changed
+
+- **The bundled client is capture 0.21.0.**
+- **One more thing a copy of a session keeps readable.** A copy of a session made for a repository other than
+  the one a record ran in withholds that record's text. The id of a message passed between two sessions (a
+  lowercase version-4 UUID) now stays readable in two places, and only in such a record: the received record's
+  `origin.msg_id`, and the `msg_id` in the text of a result that is exactly
+  `{"success":true,"message":…,"msg_id":<UUID>}`. In that result `success: true` stays readable and the
+  `message` is withheld. The rule goes by the shape of the result and not by the tool's name, so any tool whose
+  result has that shape keeps its id the same way. Nothing else of those records is kept, and an id that is
+  not such a UUID is withheld as before.
+- **Commit observation and keyed line hashes need the git hooks that `vibecommit connect` installs.** This
+  plugin installs no git hooks, so a plugin-only install observes no commits: that part of capture 0.21.0
+  does nothing for you until you install the CLI and connect a repository. What it collects, what it leaves
+  out and how to stop it are in the capture client's README, in the section "Commits are observed whether or
+  not a session is recording, and linked to sessions by keyed line hashes (0.21.0)".
+
 ## [1.1.4]
 
 ### Changed
