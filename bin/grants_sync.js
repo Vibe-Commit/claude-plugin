@@ -35,6 +35,10 @@
  * says nothing.
  */
 import { EMPTY_GRANTS, GrantsUnreadableError, isLocalSlug, normalizeOwner, normalizeSlug, readAccountState, readGrants, updateGrants, writeAccountState, } from "./consent.js";
+import { applyGrantsReply, applyIfCurrent, keysAllowedNow, openTicket } from "./grants_apply.js";
+import { allowedSlugs } from "./slug_consent.js";
+import { clearKeysWanted, parseLineKeys, readLineKeys, wantedNow } from "./line_keys.js";
+import { isRecordedCredential } from "./upload_account.js";
 import { isPrintableName } from "./printable.js";
 import { MAX_ERROR_BODY_BYTES, readCappedJson } from "./post.js";
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from "./version.js";
@@ -47,6 +51,13 @@ export const SYNC_MAX_OPS = 500;
 export const SYNC_MAX_BYTES = 64 * 1024;
 /** What a CLI verb (`connect`, `status`, `off`) passes as `maxBodyBytes`: a verb is not a hook, so eng-2 D2's 64 KiB rule does not bind it. */
 export const GRANTS_VERB_BODY_BYTES = 1024 * 1024;
+const MAX_KEY_REPOS = 16;
+/** The slugs actually asked about: normalised, not local, de-duplicated, at most 16. */
+export function keyReposOf(list) {
+    if (list === undefined)
+        return [];
+    return [...new Set(list.map(normalizeSlug).filter((s) => s !== "" && !isLocalSlug(s)))].slice(0, MAX_KEY_REPOS);
+}
 function grantsUrl(ingestUrl, path) {
     return new URL(path, ingestUrl).toString();
 }
@@ -90,7 +101,8 @@ function parseSnapshot(body) {
     const excluded = printableOnly(normalizedList(o.excluded, normalizeSlug));
     if (owners === null || repos === null || excluded === null)
         return null;
-    return { epoch: o.epoch, owners, repos, excluded };
+    const lineKeys = parseLineKeys(o);
+    return { epoch: o.epoch, owners, repos, excluded, ...(lineKeys === undefined ? {} : { lineKeys }) };
 }
 /**
  * `GET /ingest/v1/grants`. A pure read: it changes nothing on the server and writes nothing here. Read through the one capped,
@@ -101,7 +113,10 @@ export async function fetchAccountGrants(ingestUrl, credential, deps) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? GRANTS_TIMEOUT_MS);
     try {
-        const res = await deps.fetch(grantsUrl(ingestUrl, GRANTS_PATH), {
+        const url = new URL(grantsUrl(ingestUrl, GRANTS_PATH));
+        for (const repo of keyReposOf(deps.keyRepos))
+            url.searchParams.append("repo", repo);
+        const res = await deps.fetch(url.toString(), {
             method: "GET",
             headers: headersFor(credential, false),
             signal: controller.signal,
@@ -145,7 +160,7 @@ export function planSync(grants, consentedSlugs, firstSync) {
     return { ops: [...derived, ...grants.pending.map(wire)], named: { owners, repos } };
 }
 /** Cut `ops` into requests of at most 500, each carrying the whole `named` set (the server replaces it each time). */
-function requestBodies(plan) {
+function requestBodies(plan, keyRepos) {
     const bodies = [];
     const chunks = [];
     for (let i = 0; i < plan.ops.length; i += SYNC_MAX_OPS)
@@ -153,7 +168,7 @@ function requestBodies(plan) {
     if (chunks.length === 0)
         chunks.push([]);
     for (const ops of chunks) {
-        const body = JSON.stringify({ schema: 1, ops, named: plan.named });
+        const body = JSON.stringify({ schema: 1, ops, named: plan.named, ...(keyRepos.length > 0 ? { key_repos: keyRepos } : {}) });
         if (Buffer.byteLength(body, "utf8") > SYNC_MAX_BYTES)
             return null;
         bodies.push(body);
@@ -173,6 +188,10 @@ function requestBodies(plan) {
  */
 export async function syncGrants(ingestUrl, credential, consentedSlugs, deps) {
     try {
+        // ⛔ THE CREDENTIAL MUST BE THE ACCOUNT RECORD'S OWN. Between the two writes of a switch (or after a crash between them) the record names one account and the credential another; a reply
+        // authenticated as the one must change nothing of the other's. No request is made.
+        if (!isRecordedCredential(deps.home, credential))
+            return { kind: "unavailable" };
         const read = readGrants(deps.home);
         if (read.kind === "unreadable")
             return { kind: "unreadable" };
@@ -180,7 +199,14 @@ export async function syncGrants(ingestUrl, credential, consentedSlugs, deps) {
         // ⛔ "First" is decided by grants.json's own `synced_at` and never by the account file, which reads as empty when it is corrupt
         // or gone — and a re-sent first sync would re-grant whatever was revoked on another machine since.
         const plan = planSync(grants, consentedSlugs, grants.synced_at === null);
-        const bodies = requestBodies(plan);
+        // Every cached key is named too, so a sync refreshes a rotated key and drops a revoked one (section D1).
+        // ⛔ Every slug named is one capture is allowed for NOW, the cached-key slugs included: a repository the user turned off is never named to the server.
+        const keyRepos = keyReposOf(allowedSlugs(deps.home, [
+            ...(deps.keyRepos ?? []),
+            ...(deps.identity === undefined ? [] : [...wantedNow(deps.home, deps.identity), ...readLineKeys(deps.home, deps.identity).map((k) => k.repo)]),
+        ]));
+        const ticket = openTicket(deps.home, { credential, identity: deps.identity ?? "", ...(deps.env === undefined ? {} : { env: deps.env, url: ingestUrl }) });
+        const bodies = requestBodies(plan, keyRepos);
         if (bodies === null)
             return { kind: "too-large" };
         const derivedCount = plan.ops.length - grants.pending.length;
@@ -226,32 +252,51 @@ export async function syncGrants(ingestUrl, credential, consentedSlugs, deps) {
         }
         if (last === null)
             return { kind: "unavailable" };
-        // The server has it. Record that: pending first (a failure there leaves the queue to be re-sent, which is idempotent),
-        // then the account file.
+        // ⛔ An answer applies only to the credential that asked, under the machine lock the revocations take, and only if nothing newer came first. Otherwise nothing below is written and the
+        // queued ops stay queued (every one is idempotent).
+        const { unsynced, lineKeys, ...account } = last;
         const sent = new Set(grants.pending.map((p) => `${p.op}\n${p.kind}\n${p.value}\n${p.at}`));
         const stamp = deps.now().toISOString();
-        if (sent.size > 0 || grants.synced_at === null) {
-            try {
-                updateGrants(deps.home, (g) => ({
-                    ...g,
-                    pending: g.pending.filter((p) => !sent.has(`${p.op}\n${p.kind}\n${p.value}\n${p.at}`)),
-                    // Once, on the first 200, in the same write that clears what was delivered.
-                    synced_at: g.synced_at ?? stamp,
-                }));
+        let failed = null;
+        // Consent is judged before the lock is taken: it may spawn git, and nothing that spawns runs under the lock.
+        const facts = deps.identity === undefined ? null : keysAllowedNow(deps.home, { ...(lineKeys === undefined ? {} : { lineKeys }), owners: account.owners, repos: account.repos, excluded: account.excluded });
+        const applied = applyIfCurrent(deps.home, ticket, account.epoch, () => {
+            // The server has it. Record that: pending first (a failure there leaves the queue to be re-sent, which is idempotent), then the account file.
+            if (sent.size > 0 || grants.synced_at === null) {
+                try {
+                    updateGrants(deps.home, (g) => ({
+                        ...g,
+                        pending: g.pending.filter((p) => !sent.has(`${p.op}\n${p.kind}\n${p.value}\n${p.at}`)),
+                        // Once, on the first 200, in the same write that clears what was delivered.
+                        synced_at: g.synced_at ?? stamp,
+                    }));
+                }
+                catch (error) {
+                    if (error instanceof GrantsUnreadableError) {
+                        failed = { kind: "unavailable" };
+                        return;
+                    }
+                    throw error;
+                }
             }
-            catch (error) {
-                if (error instanceof GrantsUnreadableError)
-                    return { kind: "unavailable" };
-                throw error;
+            // Section D1: the keys are cached apart from the account state, which never holds key material.
+            if (deps.identity !== undefined && facts !== null) {
+                applyGrantsReply(deps.home, deps.identity, facts, keyRepos);
+                // The slugs this reply gave keys for are no longer wanted; a repository it did not key stays on the list to be asked again.
+                if (lineKeys !== undefined)
+                    clearKeysWanted(deps.home, deps.identity, lineKeys.keys.map((k) => k.repo));
             }
-        }
-        const { unsynced, ...account } = last;
-        writeAccountState(deps.home, {
-            account: { owners: account.owners, repos: account.repos, excluded: account.excluded, epoch: account.epoch, synced_at: stamp },
-            refused: [],
-            stale: false,
-            last_get_at: readAccountState(deps.home).last_get_at,
+            writeAccountState(deps.home, {
+                account: { owners: account.owners, repos: account.repos, excluded: account.excluded, epoch: account.epoch, synced_at: stamp },
+                refused: [],
+                stale: false,
+                last_get_at: readAccountState(deps.home).last_get_at,
+            });
         });
+        if (failed !== null)
+            return failed;
+        if (!applied)
+            return { kind: "unavailable" };
         return { kind: "synced", unsyncedMachines: unsynced, account };
     }
     catch {

@@ -14,6 +14,7 @@
  */
 import { STATUS, relativeAge } from "./copy/index.js";
 import { firingSessions, readCursor, readFirings } from "./firing.js";
+import { outboxWaiting } from "./commit_outbox.js";
 import { uploaderAlive } from "./hooks/fire_lock.js";
 import { otherAccountOf, uploadIdentity } from "./upload_account.js";
 import { ingestUrl } from "./post.js";
@@ -61,8 +62,11 @@ export function uploaderView(home, env, nowMs) {
     const ack = [...outcomes].reverse().find((outcome) => DELIVERED.has(outcome.class)) ?? null;
     const attempt = outcomes.length === 0 ? null : outcomes[outcomes.length - 1];
     const problem = attempt === null ? null : problemOf(attempt.class);
+    const waiting = identity === null ? 0 : outboxWaiting(home, identity);
+    const dropped = status?.counts.outbox_dropped ?? 0;
     let state;
-    if (sessions === 0)
+    // Commit records waiting are work the uploader owes as much as a session is: a machine with only commits is not "up to date" while they wait, and never beside a count of records it dropped.
+    if (sessions === 0 && waiting === 0 && dropped === 0)
         state = "up_to_date";
     else if (!alive)
         state = "not_running";
@@ -70,8 +74,17 @@ export function uploaderView(home, env, nowMs) {
         state = "waiting_to_retry";
     else
         state = "sending";
+    const lastOutbox = [...outcomes].reverse().find((outcome) => outcome.session === "outbox") ?? null;
+    const commits = {
+        waiting,
+        rejected: status?.counts.outbox_rejected ?? 0,
+        tagsDropped: status?.counts.outbox_tags_dropped ?? 0,
+        dropped,
+        retrying: waiting > 0 && lastOutbox !== null && lastOutbox.class === "outbox:later",
+    };
     return {
         state,
+        commits,
         heartbeatAgeMs: status === null ? null : Math.max(0, nowMs - status.heartbeatAt),
         behind: { sessions, bytes, sessionsChecked: stems.length },
         lastAckAtMs: ack === null ? null : ack.at,
@@ -84,14 +97,21 @@ export function uploaderJson(view) {
         state: view.state,
         heartbeat_age_ms: view.heartbeatAgeMs,
         behind: { sessions: view.behind.sessions, bytes: view.behind.bytes, sessions_checked: view.behind.sessionsChecked },
+        // Only when there is something to say, so a machine with no commit records reports exactly what it always did.
+        ...(view.commits.waiting > 0 || view.commits.rejected > 0 || view.commits.tagsDropped > 0 || view.commits.dropped > 0
+            ? { commits: { waiting: view.commits.waiting, rejected: view.commits.rejected, tags_dropped: view.commits.tagsDropped, dropped: view.commits.dropped, retrying: view.commits.retrying } }
+            : {}),
         last_ack_at_ms: view.lastAckAtMs,
         last_attempt: view.lastAttempt === null ? null : { at_ms: view.lastAttempt.atMs, outcome: view.lastAttempt.outcome, status: null, elapsed_ms: view.lastAttempt.elapsedMs },
     };
 }
 /** The screen rows: none until something has ever been recorded for upload (an empty scan says nothing, and the JSON still reports `sessions_checked: 0`). */
 export function uploaderRows(view, nowMs, indent) {
+    const commitRow = view.commits.waiting > 0 || view.commits.rejected > 0 || view.commits.tagsDropped > 0 || view.commits.dropped > 0
+        ? [labelled(indent, STATUS.uploadLabel, STATUS.uploadCommits(view.commits.waiting, view.commits.rejected, view.commits.tagsDropped, view.commits.dropped, view.commits.retrying))]
+        : [];
     if (view.behind.sessionsChecked === 0)
-        return [];
+        return commitRow;
     const rows = [
         labelled(indent, STATUS.uploadLabel, STATUS.uploadValue({
             state: view.state,
@@ -104,6 +124,6 @@ export function uploaderRows(view, nowMs, indent) {
     ];
     if (view.state === "not_running")
         rows.push(labelled(indent, "", STATUS.uploadNotRunning));
-    return rows;
+    return [...rows, ...(commitRow.length > 0 ? [labelled(indent, "", STATUS.uploadCommits(view.commits.waiting, view.commits.rejected, view.commits.tagsDropped, view.commits.dropped, view.commits.retrying))] : [])];
 }
 //# sourceMappingURL=uploader_view.js.map

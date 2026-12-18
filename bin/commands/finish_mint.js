@@ -17,6 +17,8 @@ import { REVOKE_TIMEOUT_MS, retireCredential, selfRevokeCredential, selfRevokeOu
 import { terminalSafe } from "../printable.js";
 import { recordUploadAccount } from "../upload_account.js";
 import { credentialFingerprint } from "../post.js";
+import { clearAllLineKeys } from "../line_keys.js";
+import { withMachineLockOrProceed } from "../machine_lock.js";
 import { paint, labelled, renderErrorBlock, truncateMiddle, wrap, WRAP_COLUMNS, LABEL_GUTTER } from "../term.js";
 import { writeLines } from "./context.js";
 import { probeCredential } from "./probe.js";
@@ -143,20 +145,28 @@ function replacedWarnLines(ctx, was, now) {
  * already waits for somebody else goes on waiting.
  */
 export function saveForAccount(ctx, credential, account, prior) {
-    const replaced = loadCredential({ env: {}, home: ctx.home });
-    const previous = replaced.kind === "absent"
-        ? undefined
-        : replaced.kind === "ok"
-            ? ((prior?.who.kind === "ok" ? prior.who.account : null) ?? metaFor(ctx.home, credentialFingerprint(replaced.credential))?.account ?? null)
-            : null;
-    const putBack = recordUploadAccount(ctx.home, { account, fingerprint: credentialFingerprint(credential), previous });
-    try {
-        saveCredential(ctx.home, credential);
-    }
-    catch (error) {
-        putBack();
-        throw error;
-    }
+    // ⛔ UNDER THE MACHINE LOCK that `off`, a picker removal and the application of a grants reply take (`grants_apply.ts`): a reply made with the credential being replaced finds, once it has the
+    // lock, a different credential installed and is dropped; it can never refill what this clears.
+    withMachineLockOrProceed(ctx.home, 2_000, () => {
+        const replaced = loadCredential({ env: {}, home: ctx.home });
+        const previous = replaced.kind === "absent"
+            ? undefined
+            : replaced.kind === "ok"
+                ? ((prior?.who.kind === "ok" ? prior.who.account : null) ?? metaFor(ctx.home, credentialFingerprint(replaced.credential))?.account ?? null)
+                : null;
+        const putBack = recordUploadAccount(ctx.home, { account, fingerprint: credentialFingerprint(credential), previous });
+        try {
+            saveCredential(ctx.home, credential);
+        }
+        catch (error) {
+            putBack();
+            throw error;
+        }
+        // ⛔ THE ONE PLACE A CREDENTIAL IS SAVED: whenever it is not the one it replaced (a device or browser sign-in, a paste, a predecessor whose account nobody could name, or one that could not be
+        // read), the previous account's repository keys and wanted list go, so nothing of one account is left for another's hooks to read.
+        if (replaced.kind !== "absent" && (replaced.kind !== "ok" || credentialFingerprint(replaced.credential) !== credentialFingerprint(credential)))
+            clearAllLineKeys(ctx.home);
+    });
 }
 /**
  * Everything between "the server minted a credential" and "this machine has it" — shared by the

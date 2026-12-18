@@ -79,6 +79,9 @@ import { verbStartRetryRuns } from "../verb_start.js";
 import { bareTokens, flagValue } from "../args.js";
 import { canAsk } from "../terminal.js";
 import { saveForAccount } from "./finish_mint.js";
+import { forgetOldAccount } from "./account_switch.js";
+import { sameLogin } from "../github_login.js";
+import { recordedAccount } from "../upload_account.js";
 import { printUnasked, startUnasked } from "./unasked.js";
 import { probeCredential } from "./probe.js";
 /**
@@ -214,7 +217,12 @@ export async function auth(ctx, argv, deps = {}) {
     // credential is saved offline too, and then has a queue of its own until the server says whose it is.
     const credential = new IngestCredential(secret, "file");
     const who = deps.account === undefined ? null : await probeCredential(ctx, credential, deps.account.fetch, { record: false });
+    const previous = recordedAccount(ctx.home);
     saveForAccount(ctx, credential, who?.kind === "ok" ? who.account : null, null);
+    // A KNOWN other account: its grants and queue go too, as sign-in does. (Whatever the account, `saveForAccount` has already cleared the previous credential's keys and wanted list.)
+    const now = who?.kind === "ok" ? who.account : null;
+    if (previous !== null && now !== null && !sameLogin(previous, now))
+        forgetOldAccount(ctx.home);
     return await saved(ctx, deps, piped);
 }
 /**

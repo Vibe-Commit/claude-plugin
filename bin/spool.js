@@ -59,6 +59,16 @@ import { claimPath } from "./hooks/fire_lock.js";
  */
 export const MAX_SPOOLED_SHAS = 32;
 /**
+ * How many SHAs the request that CLOSES a session may carry, when it carries no rewrites beside them.
+ *
+ * ⛔ **THE REST CANNOT FOLLOW ON ANOTHER REQUEST.** The server links commits only from a request that seals a turn. A session's last turn is sealed by
+ * one request, and anything sent after it is answered `already`: no capture, and every commit asked for again. So what does not fit here is never linked.
+ *
+ * Sized by the header budget: with SHA-256 hashes, the longest slug, branch and session id, and a 500-character session name, 100 commits are about
+ * 12.9 KB, under the 14 KiB the client allows itself (the server refuses a request past 16). The most seen in one turn is 60.
+ */
+export const MAX_CLOSING_SHAS = 100;
+/**
  * A session is "live" for this repo if its state file was touched inside this
  * window.
  *
@@ -640,8 +650,8 @@ export const WIRE_RUNGS = ["env_session_id", "sole_live_session"];
  * it — a MISSED commit is recoverable, the sha is still in git, while a WRONGLY
  * ATTRIBUTED one is a permanent row (`cr071:157`).
  */
-export function capSpool(entries) {
-    const taken = entries.slice(0, MAX_SPOOLED_SHAS);
+export function capSpool(entries, max = MAX_SPOOLED_SHAS) {
+    const taken = entries.slice(0, max);
     const shas = [];
     const attributions = [];
     const files = [];

@@ -31,9 +31,13 @@
  */
 import { accountNotHere } from "../account_not_here.js";
 import { readGrants, readAccountState, writeAccountState, EMPTY_GRANTS } from "../consent.js";
+import { applyGrantsReply, applyIfCurrent, keysAllowedNow, openTicket } from "../grants_apply.js";
+import { clearKeysWanted, lineKeyFor, readLineKeys, wantedNow } from "../line_keys.js";
+import { allowedSlugs } from "../slug_consent.js";
 import { fetchAccountGrants } from "../grants_sync.js";
 import { readPerClone } from "../machine_state.js";
 import { ingestUrl } from "../post.js";
+import { boundIdentity } from "../upload_account.js";
 /** The most one SessionStart GET waits: exception 2's bound, inside the hook's existing budget. */
 export const SESSION_GRANTS_GET_MS = 1_000;
 /** At most one GET an hour per machine. */
@@ -50,29 +54,55 @@ export async function refreshAccountGrants(deps) {
     try {
         const now = (deps.now ?? (() => new Date()))();
         const state = readAccountState(deps.home);
-        if (!state.stale)
+        // ⛔ Keys are one identity's: another account or server on this machine has its own cache, and its slugs are never named here.
+        // ⛔ THE IDENTITY IS THE LOADED CREDENTIAL'S OWN. The account record and the credential are two files; between their writes (a switch, or a crash) they name different accounts, and a
+        // reply authenticated as one must never fill the other's key cache or queue. The identity is taken only when they agree, and without it no key is read or applied.
+        const url = ingestUrl(deps.env);
+        if (url === null)
+            return null;
+        // ⛔ ONE READ of the account record decides both (`boundIdentity`): never a check and then a second read for the identity.
+        const identity = boundIdentity(deps.home, { url, env: deps.env }, deps.credential);
+        if (identity === null)
+            return null;
+        const wanted = identity === null ? [] : wantedNow(deps.home, identity);
+        const needsKey = identity !== null && ((deps.repo !== undefined && deps.repo !== "" && lineKeyFor(deps.home, identity, deps.repo) === null) || wanted.length > 0);
+        if (!state.stale && !needsKey)
             return null;
         if (state.last_get_at !== null) {
             const last = Date.parse(state.last_get_at);
             if (Number.isFinite(last) && now.getTime() - last < SESSION_GRANTS_MIN_INTERVAL_MS && now.getTime() >= last)
                 return null;
         }
-        const url = ingestUrl(deps.env);
-        if (url === null)
-            return null;
         const left = deps.budgetLeftMs?.() ?? Number.POSITIVE_INFINITY;
         const timeoutMs = Math.min(SESSION_GRANTS_GET_MS, left - RESERVE_MS);
         if (!(timeoutMs >= MIN_TIMEOUT_MS))
             return null;
         // Before the request, not after it: a hang must not be paid for again by every session of the next hour.
         writeAccountState(deps.home, { ...state, last_get_at: now.toISOString() });
-        const read = await fetchAccountGrants(url, deps.credential, { fetch: deps.fetch ?? fetch, timeoutMs });
+        // Section D1: name the repository in use first, then every other cached slug (the grants read takes 16), so a rotated or re-issued key refreshes and a revoked one is dropped.
+        // A repository a hook found with no key (an owner grant covers it) is named too.
+        // ⛔ Every slug named is one capture is allowed for NOW, the cached-key slugs included: a repository the user turned off is never named to the server.
+        // The repository in use was admitted by the consent gate a moment ago (the caller names it only when this machine captures it); every other slug is asked again.
+        const inUse = deps.repo !== undefined && deps.repo !== "" ? [deps.repo] : [];
+        const keyRepos = [...new Set([...inUse, ...[...wanted, ...allowedSlugs(deps.home, readLineKeys(deps.home, identity).map((k) => k.repo))]])].slice(0, 16);
+        const ticket = openTicket(deps.home, { credential: deps.credential, identity, env: deps.env, url });
+        const read = await fetchAccountGrants(url, deps.credential, { fetch: deps.fetch ?? fetch, timeoutMs, keyRepos });
         if (read.kind !== "ok")
             return null;
         const stamp = now.toISOString();
         const account = { owners: read.owners, repos: read.repos, excluded: read.excluded, epoch: read.epoch, synced_at: stamp };
-        // Re-read: another hook or a verb may have written the file during the request, and only this hook's own fields are ours to set.
-        writeAccountState(deps.home, { ...readAccountState(deps.home), account, stale: false, last_get_at: stamp });
+        // ⛔ An answer applies only to the credential that asked, under the machine lock the revocations take, and only if nothing newer came first (`grants_apply.ts`). Otherwise it changes nothing
+        // and the state stays stale.
+        // Consent is judged before the lock is taken: it may spawn git, and nothing that spawns runs under the lock.
+        const facts = keysAllowedNow(deps.home, { ...(read.lineKeys === undefined ? {} : { lineKeys: read.lineKeys }), owners: read.owners, repos: read.repos, excluded: read.excluded });
+        const applied = applyIfCurrent(deps.home, ticket, read.epoch, () => {
+            applyGrantsReply(deps.home, identity, facts, keyRepos);
+            clearKeysWanted(deps.home, identity, keyRepos);
+            // Re-read: another hook or a verb may have written the file during the request, and only this hook's own fields are ours to set.
+            writeAccountState(deps.home, { ...readAccountState(deps.home), account, stale: false, last_get_at: stamp });
+        });
+        if (!applied)
+            return null;
         const grants = readGrants(deps.home);
         if (grants.kind === "unreadable")
             return null;

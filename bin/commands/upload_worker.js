@@ -19,6 +19,12 @@
  *  - **A newer firing version** stops it after the step in hand: a newer build owns those lines.
  *  - **A revoked or missing credential** stops it (`fatal`); the cursor stays, so nothing is lost and the next hook retries.
  *
+ * ## The commit outbox (contribution links, section D/E)
+ * Besides sessions, the worker serves the account's OUTBOX of commit observations (`commit_upload.ts`), one request per pass, with its own backoff. A machine
+ * whose only work is commits has no firing log at all, so "is anything owed" asks the outbox too, in the same two places it asks the firings: the idle test, and the look
+ * after the lock is released. That second look is the idle-exit race: the hook writes its record first and reads the lock second, the worker releases first and looks
+ * second, so at least one of them sees the other.
+ *
  * ## What it reports: `uploader.<id>.status`
  * Counts, classes and times only: never a body, a path or a credential. Written atomically after every step. `status` reads it (U7), and
  * the hook reads it for notices (U6). "Behind" is NEVER taken from the worker's own claim; `status` recomputes it from the firing logs.
@@ -26,6 +32,11 @@
  * ## ⛔ Static imports are the worker's own. `index.ts` loads this file with a dynamic `import()` that fails closed to exit 0.
  */
 import { writeFileAtomic } from "../atomic_write.js";
+import { outboxStamp, purgeExpired, purgeObservedExpired } from "../commit_outbox.js";
+import { loadCredential } from "../credential.js";
+import { refreshAccountGrants } from "../hooks/session_grants.js";
+import { pruneWanted, wantedNow } from "../line_keys.js";
+import { commitUploadStep, sendableEntries } from "../commit_upload.js";
 import { drainIdleStep } from "../drain.js";
 import { firingSessions, firingStamp, readCursor, readFirings } from "../firing.js";
 import { unboundedPaceMs } from "../hooks/entry.js";
@@ -46,8 +57,12 @@ export const NO_PROGRESS_MS = 30 * 60_000;
 export const TOTAL_MS = 60 * 60_000;
 /** How long a pass with nothing to do but wait (busy sessions, backoff) sleeps before looking again. */
 export const IDLE_POLL_MS = 1_000;
+/** How long a look at the outbox may be reused while its folder has not changed. */
+const OUTBOX_RECHECK_MS = 60_000;
 /** The last outcomes kept in the status file. */
 const OUTCOMES_KEPT = 20;
+/** How often the worker looks at the wanted-key list. */
+const KEY_TRY_MS = 5 * 60 * 1000;
 const realSleep = (ms) => new Promise((resolve) => {
     setTimeout(resolve, ms);
 });
@@ -111,6 +126,9 @@ export async function runUploadWorker(opts) {
         ...(opts.selfPath === undefined ? {} : { selfPath: opts.selfPath }),
     };
     const startedAt = now();
+    // Local expiry for EVERY identity runs when a worker starts: an account nobody signs in to again does not keep its records past 14 days.
+    purgeExpired(opts.home, startedAt);
+    purgeObservedExpired(opts.home, startedAt);
     let lastProgressAt = startedAt;
     const counts = {};
     const outcomes = [];
@@ -131,7 +149,26 @@ export async function runUploadWorker(opts) {
     let scannedLast = false;
     // The stamp taken before an owes walk that found nothing owed; the same stamp again means no firing was appended and no cursor moved since.
     let owesCleanStamp = null;
+    let lastKeyTryAt = 0;
+    const outboxCfg = { home: opts.home, env: opts.env, identity, url, ...(opts.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: opts.requestTimeoutMs }), now };
+    // Each repository backs off on its own, so one that keeps being refused cannot hold up the others' records until they expire.
+    const repoFailures = new Map();
+    const repoNotBefore = new Map();
+    // The repositories the outbox owes, parsed only when its folder changed (one `stat` tells) or a minute has passed (consent can change without a file moving), never on every poll.
+    let outboxSeen = null;
+    const outboxRepos = () => {
+        const stamp = outboxStamp(opts.home, identity);
+        const t = now();
+        if (outboxSeen !== null && outboxSeen.stamp === stamp && t - outboxSeen.at < OUTBOX_RECHECK_MS && t >= outboxSeen.at)
+            return outboxSeen.repos;
+        const repos = new Set(sendableEntries(outboxCfg).map((e) => e.repo));
+        outboxSeen = { stamp, at: t, repos };
+        return repos;
+    };
+    const outboxOwed = () => outboxRepos().size > 0;
     const anyOwed = () => {
+        if (outboxOwed())
+            return true;
         const stamp = firingStamp(opts.home);
         if (stamp !== null && stamp === owesCleanStamp)
             return false;
@@ -285,6 +322,73 @@ export async function runUploadWorker(opts) {
                 }
                 if (exit !== null)
                     break;
+                // THE KEYS THE HOOKS FOUND WANTING: a repository an owner grant covers gets its key by a grants request that names it, and the hook that found it keyless cannot make one. The
+                // worker makes it, at most once an interval (`refreshAccountGrants` keeps its own hourly clock); a reply gives the slugs it keyed back their keys and takes them off the list.
+                if (lastKeyTryAt === 0 || now() - lastKeyTryAt >= KEY_TRY_MS || now() < lastKeyTryAt) {
+                    lastKeyTryAt = now();
+                    try {
+                        // The pruning of slugs capture is no longer allowed for is the worker's (the hook only appends): it resolves per-clone remotes, which a hook may not.
+                        pruneWanted(opts.home, identity);
+                        if (wantedNow(opts.home, identity).length > 0) {
+                            const load = loadCredential({ env: opts.env, home: opts.home });
+                            if (load.kind === "ok")
+                                await refreshAccountGrants({ env: opts.env, home: opts.home, credential: load.credential, ...(opts.fetch === undefined ? {} : { fetch: opts.fetch }), now: () => new Date(now()) });
+                        }
+                    }
+                    catch {
+                        // the next interval asks again
+                    }
+                }
+                // THE COMMIT OUTBOX: one request a pass, whatever the firings did, because a machine with only commits has no firing to wake this loop.
+                const held = new Set([...repoNotBefore].filter(([, until]) => until > now()).map(([repo]) => repo));
+                const owedRepos = outboxRepos();
+                if (owedRepos.size > 0 && [...owedRepos].every((repo) => held.has(repo))) {
+                    waiting = true;
+                }
+                else if (owedRepos.size > 0) {
+                    const step = await commitUploadStep({ ...outboxCfg, holdRepos: held });
+                    switch (step.kind) {
+                        case "idle":
+                            break;
+                        case "delivered":
+                        case "dropped":
+                            record("outbox", `outbox:${step.kind}`, step.elapsedMs);
+                            // D4: what the server rejected or stored without tags is counted, so `status` can say it.
+                            if (step.kind === "dropped")
+                                counts.outbox_dropped = (counts.outbox_dropped ?? 0) + step.count;
+                            if (step.kind === "delivered") {
+                                if (step.rejected > 0)
+                                    counts.outbox_rejected = (counts.outbox_rejected ?? 0) + step.rejected;
+                                if (step.tagsDropped > 0)
+                                    counts.outbox_tags_dropped = (counts.outbox_tags_dropped ?? 0) + step.tagsDropped;
+                            }
+                            repoFailures.delete(step.repo);
+                            repoNotBefore.delete(step.repo);
+                            worked = true;
+                            lastProgressAt = now();
+                            writeStatus("running");
+                            await sleep(paceMs(step.elapsedMs));
+                            break;
+                        case "later":
+                            if (step.repo !== undefined) {
+                                const n = (repoFailures.get(step.repo) ?? 0) + 1;
+                                repoFailures.set(step.repo, n);
+                                repoNotBefore.set(step.repo, now() + scaledWaitAfterLaterMs(n, step.retryAfterMs, random));
+                            }
+                            record("outbox", "outbox:later", step.elapsedMs);
+                            waiting = true;
+                            writeStatus("running");
+                            break;
+                        case "fatal":
+                            if (step.why === "rejected" && step.fingerprint !== undefined)
+                                rejected = { at: now(), fingerprint: step.fingerprint };
+                            record("outbox", `fatal:${step.why}`, step.elapsedMs);
+                            exit = "fatal";
+                            break;
+                    }
+                    if (exit !== null)
+                        break;
+                }
                 if (!skipWalk) {
                     lastStamp = stamp;
                     lastWalkWaiting = waiting || newer;

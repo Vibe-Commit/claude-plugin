@@ -499,6 +499,26 @@ export function captureStanding(home, keys, slug) {
     const basis = isProjectAllowed(home, keys.consent) || grants.repos.includes(name) || grants.owners.includes(ownerOfSlug(name));
     return basis ? "held" : "undecided";
 }
+/**
+ * Where a repository stands for SENDING the commit records already queued for it: `granted` (`isCaptureAllowed`), `wait` (a basis exists and a later answer may allow it, so the record is
+ * kept and not sent) or `gone` (this machine's own choice ended it: the repository is turned off in `grants.json`, or no basis is left at all, as after a picker removal).
+ *
+ * ⛔ ONLY THIS MACHINE'S OWN CHOICES MAKE A RECORD `gone`. The account's `refused` list and its snapshot's `excluded` (`grants-account.json`) are machine-wide state any account's transcript
+ * refusal or grants read writes, so they hold a record back (`isCaptureAllowed` says no) and never delete one. An unreadable `grants.json` waits. Never writes.
+ */
+export function queuedRecordStanding(home, keys, slug) {
+    if (isCaptureAllowed(home, keys, slug))
+        return "granted";
+    const read = readGrants(home);
+    if (read.kind === "unreadable")
+        return "wait";
+    const grants = read.kind === "ok" ? read.grants : EMPTY_GRANTS;
+    const name = normalizeSlug(slug);
+    if (grants.excluded.includes(name) || grants.refused.includes(name))
+        return "gone";
+    const basis = isProjectAllowed(home, keys.consent) || grants.repos.includes(name) || grants.owners.includes(ownerOfSlug(name));
+    return basis ? "wait" : "gone";
+}
 const PENDING_OFFER_KEY = "pending_offer";
 const PENDING_OFFER_KINDS = new Set(["owner", "repo", "folder"]);
 /** One entry's value in its stored form: an owner or a repo as the grants normalise them, a folder as given. */

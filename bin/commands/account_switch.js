@@ -5,6 +5,8 @@ import { EMPTY_ACCOUNT_STATE, updateGrants, writeAccountState } from "../consent
 import { SWITCH } from "../copy/sign_in.js";
 import { COMMANDS } from "../copy/index.js";
 import { firingSessions, readCursor, readFirings } from "../firing.js";
+import { clearAllLineKeys } from "../line_keys.js";
+import { withMachineLockOrProceed } from "../machine_lock.js";
 import { channelCommand, signInAsCommandFor } from "../install.js";
 import { sessionsRoot } from "../paths.js";
 import { ingestUrl } from "../post.js";
@@ -17,8 +19,13 @@ import { writeLines } from "./context.js";
  */
 export function forgetOldAccount(home) {
     try {
-        writeAccountState(home, EMPTY_ACCOUNT_STATE);
-        updateGrants(home, (grants) => ({ ...grants, pending: [], synced_at: null }));
+        // Under the machine lock, so a grants reply of the old account cannot be applied half way through this.
+        withMachineLockOrProceed(home, 2_000, () => {
+            // The keys were the old account's: the new one asks for its own.
+            clearAllLineKeys(home);
+            writeAccountState(home, EMPTY_ACCOUNT_STATE);
+            updateGrants(home, (grants) => ({ ...grants, pending: [], synced_at: null }));
+        });
     }
     catch {
         // `grants.json` can't be read: capture is stopped on this machine until it can, and every command says so.

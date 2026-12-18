@@ -31,6 +31,23 @@
  * and only `runHook` arms it, so the probes below get their own ceilings. That
  * is correct: this is git's process, not the 5s Claude Code hook path, and
  * `TODOS[87]`'s watchdog does not exist here to be defeated.
+ *
+ * ## ⭐ THE OBSERVATION STEP (contribution links, D18) — a second job, with its own rules
+ *
+ * Right after the consent gate, and BEFORE `committingSession` and every ladder return, `observe` runs `observeCommit` (`commit_observation.ts`): it writes one
+ * record to the account's outbox for EVERY consented commit — a human's, an idle clone's, a refused agent's too. The spool line below is not touched by it.
+ *
+ *   - **Its own try, its own outbox.** A throw inside it is swallowed where it is called, and the spool line is byte-identical with the step on, off or
+ *     throwing (D10 item 1).
+ *   - **A budget of 1 s for the whole step, spawns included, 4 MiB of diff, 5,000 significant lines.** Over a bound it sends the commit's PATHS ONLY and says
+ *     which bound; it never truncates. It stays silent and makes no network call.
+ *   - **Partial clones (D4)**: `extensions.partialClone` and `remote.*.promisor` are read from config first, with no network; if either is set the commit is
+ *     sent with paths only. The diff also runs with `GIT_NO_LAZY_FETCH=1`, git 2.44's `--no-lazy-fetch`, which older gits ignore.
+ *   - **Shallow clones (D26)**: `isShallowClone`'s rule, failing closed. A shallow commit carries no parents, paths or line tags; its session ids still go.
+ *   - **Keyed hashes only.** Added lines of `git diff-tree -M -p -U0` are hashed with the scoped key from the grants reply (`line_keys.ts`), in memory, before
+ *     anything is written. With no cached key only paths are sent. No unkeyed hash of a line exists on disk, on the wire or in a log.
+ *
+ * Its record is contract section E5; the delivery is `commit_upload.ts`, woken from here (`wakeUploader`).
  */
 import { lstatSync } from "node:fs";
 import { EXIT } from "../exit.js";
@@ -45,6 +62,9 @@ import { readAncestry } from "../process_ancestry.js";
 import { resolveProjectKeys } from "../project.js";
 import { lastFiring } from "../firing.js";
 import { appendInferred, appendPending, appendSpool, attributionFor } from "../spool.js";
+import { observeCommit, partialCloneOf } from "../commit_observation.js";
+import { noteObservationSkipped } from "../commit_outbox.js";
+import { wakeUploader } from "../uploader_wake.js";
 /**
  * Observe the commit that just happened, or do nothing.
  *
@@ -87,8 +107,26 @@ export function observe(ctx) {
     // silence is this file's whole contract — while transcript capture worked
     // fine. That asymmetry is invisible to any cell that grants and checks through
     // one helper (`D184 §9`).
-    if (!isCaptureAllowed(ctx.home, keys, onceRepoSlug(toplevel)))
+    const slugOf = onceRepoSlug(toplevel);
+    if (!isCaptureAllowed(ctx.home, keys, slugOf))
         return false;
+    // ⭐ THE OBSERVATION STEP (D18): every consented commit, before the ladder can return, in its own try. See the header.
+    try {
+        const written = (ctx.observation ?? observeCommit)({
+            home: ctx.home,
+            env: ctx.env,
+            toplevel,
+            consent: keys.consent,
+            slug: slugOf,
+            ...(ctx.nowMs === undefined ? {} : { nowMs: ctx.nowMs }),
+        });
+        // The record is on disk before the lock is read (the race fix, `uploader_wake.ts`).
+        // A step that wrote nothing wakes the worker only when records are already waiting (a full outbox that the worker is what drains).
+        wakeUploader(ctx.selfPath, ctx.home, ctx.env, written === null || written === undefined);
+    }
+    catch {
+        // Silence is the contract, and the spool line below must not know this step existed.
+    }
     // ⛔ THE SESSION GATE — WHICH SESSION, NOT WHOSE HANDS.
     //
     // ⚠ **This comment used to say it is "the one that keeps a HUMAN'S commit
@@ -141,7 +179,7 @@ export function observe(ctx) {
         // would need the repository. It reaches the server in the upload BODY, as
         // the length-framed trailer of `commit_files.ts`, and never in a header
         // (`CR-170` §4), and only for a granted repository (E8).
-        files: changedFiles(toplevel),
+        files: changedFiles(toplevel, ctx.home),
         // ⛔ RECORDED AT OBSERVATION TIME, because the evidence expires. By the
         // time the next hook delivers this line, the environment belonged to a
         // process that has exited and the mtimes have all moved on — the rung
@@ -165,11 +203,19 @@ export function observe(ctx) {
     // (the rung itself is not consulted, as in `post_rewrite.ts`: a pair relates two shas and claims nothing about who made them).
     // ⚠ After the commit line is written and in its own guard: an inference that throws must not cost the commit it was made for.
     try {
-        const squash = detectSquash(toplevel, head);
-        appendInferred(ctx.home, sessionKey, squash.pairs);
-        // A squash that WAS detected but the contract cannot carry (over 64 commits; a sha256 repository) is counted, never silently dropped.
-        if (squash.skipped !== null)
-            recordInferredSkipped(ctx.home, toplevel, squash.skipped);
+        // ⛔ A PARTIAL CLONE IS NOT ASKED: the detection hashes `diff-tree -p`, which reads blobs, and a promisor remote would be fetched from inside the user's `git commit`. A git that cannot
+        // answer the question is treated as partial. Counted. (Every diff the detection asks for also runs with `GIT_NO_LAZY_FETCH=1`.)
+        const partial = partialCloneOf(toplevel);
+        if (partial !== false) {
+            noteObservationSkipped(ctx.home, "squash_partial");
+        }
+        else {
+            const squash = detectSquash(toplevel, head);
+            appendInferred(ctx.home, sessionKey, squash.pairs);
+            // A squash that WAS detected but the contract cannot carry (over 64 commits; a sha256 repository) is counted, never silently dropped.
+            if (squash.skipped !== null)
+                recordInferredSkipped(ctx.home, toplevel, squash.skipped);
+        }
     }
     catch {
         // silence is the contract
@@ -218,11 +264,21 @@ function committedAt(dir) {
  * it is rather than papered over with `-m`, which would emit the diff against
  * every parent and multiply the list.
  */
-export function changedFiles(dir) {
+export function changedFiles(dir, home) {
+    // ⛔ A PARTIAL CLONE SENDS NO PATHS FROM HERE (D4, the observation step's rule): `diff-tree` there may fetch trees over the network, inside the user's `git commit`. The question is the
+    // observation step's own (git's config, no network). A git that cannot answer is treated as partial: failing closed costs one line's paths, never a fetch. The skip is counted.
+    // A normal clone's list, and so its spool line, is exactly what it always was.
+    const partial = partialCloneOf(dir);
+    if (partial !== false) {
+        if (home !== undefined)
+            noteObservationSkipped(home, partial === true ? "spool_partial_clone" : "spool_partial_unknown");
+        return [];
+    }
     // `-z`: NUL-terminated and NEVER C-quoted. Plain `--name-only` writes a non-ASCII path as `"\303\251.ts"`, which would never match
     // an Edit's `file_path` once this list reaches the server (E8). A path may begin or end with a space, so nothing is trimmed.
     // `--root`: the first commit of a repository is a commit like any other.
-    const out = gitProbe(dir, ["diff-tree", "-z", "--root", "--no-commit-id", "--name-only", "-r", "HEAD"]);
+    // `GIT_NO_LAZY_FETCH=1`, as the observation step runs git: a tree the clone does not have is an error here, never a fetch.
+    const out = gitProbe(dir, ["diff-tree", "-z", "--root", "--no-commit-id", "--name-only", "-r", "HEAD"], { GIT_NO_LAZY_FETCH: "1" });
     if (out === null)
         return [];
     return out.split("\0").filter((l) => l !== "");

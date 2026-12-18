@@ -46,6 +46,40 @@ export function grantsPath(home) {
     return join(rootDir(home), "grants.json");
 }
 /**
+ * The scoped line-hash keys the server issued to ONE upload identity (`line_keys.ts`): the account and the server it signed in to, so another account, another token or another server
+ * never reads them. ⛔ **THEY ARE KEY MATERIAL**: a private folder, mode 0600 files, written whole and atomically, and read only when the folder and the file are safe.
+ */
+export function lineKeysDir(home) {
+    return join(rootDir(home), "line-keys");
+}
+export function lineKeysPath(home, identity) {
+    return join(lineKeysDir(home), `${identity}.json`);
+}
+/** The repositories this identity's hooks found without a key (an owner-covered clone), to be named in its next grants read (`line_keys.ts`). */
+export function lineKeysWantedPath(home, identity) {
+    return join(lineKeysDir(home), `${identity}.wanted.json`);
+}
+/** How many times the user has turned a repository off or removed it (`grants_apply.ts`): a grants reply whose request began before the latest is not applied. */
+export function localRevocationPath(home) {
+    return join(stateDir(home), "local-revocation-at");
+}
+/** The last grants epoch applied for each upload identity (`grants_apply.ts`): epochs are the server's per account, so they are compared only within one. */
+export function grantsEpochsPath(home) {
+    return join(stateDir(home), "grants-epochs.json");
+}
+/** The shas an identity observed in the last 14 days, one bounded file (`commit_outbox.ts`). */
+export function commitObservedPath(home, identity) {
+    return join(stateDir(home), "commit-observed", `${identity}.json`);
+}
+/** One empty file per (identity, session, repository) whose main stream sent an `x-checkout-key` (`line_keys.ts`): the later `none` is owed only to these. */
+export function checkoutKeySentDir(home) {
+    return join(stateDir(home), "checkout-key-sent");
+}
+/** Observations waiting to be sent, one file each, under this account's identity (`commit_outbox.ts`). */
+export function commitOutboxDir(home, identity) {
+    return join(stateDir(home), "commit-outbox", identity);
+}
+/**
  * What the SERVER told this machine about the account, and the refusals a hook saw (slice 2, S4). ⛔ A separate file
  * from `grants.json` on purpose: hooks write this one and never write `grants.json`, whose `updateGrants`
  * read-modify-write has no lock — a hook racing `vibecommit off` could otherwise restore a turned-off repo. Written whole
@@ -115,6 +149,10 @@ export function stateDir(home) {
  */
 export function credentialMetaPath(home) {
     return join(stateDir(home), "credential-meta.json");
+}
+/** Marks that the one-time "existing grants now cover more" notice was shown, or made unnecessary by a fresh `connect` (D33). */
+export function commitScopeNoticePath(home) {
+    return join(stateDir(home), "commit-scope-notice.json");
 }
 /** The number of the last sign-in that STARTED on this machine (`oauth/session.ts`, `beginSignIn`). */
 export function signInAttemptPath(home) {

@@ -141,6 +141,8 @@ export function buildIngestHeaders(credential, delta) {
         headers["x-session-final"] = "1";
     if (delta.sessionName !== undefined)
         headers["x-session-name"] = delta.sessionName;
+    if (delta.checkoutKey !== undefined)
+        headers["x-checkout-key"] = delta.checkoutKey;
     // ⚠ OMITTED, never sent empty. A blank header is a value the server has to
     // have an opinion about; an absent one is unambiguously "nothing to say", and
     // an empty repository genuinely has nothing to say here.
@@ -601,6 +603,7 @@ carry) {
         commitFilesLength,
         // Session names: the name of a title record this request's span withheld (main transcript only), with no saved permission to ask for.
         sessionName: sessionNameHeader(body),
+        ...(ctx.checkoutKey === undefined ? {} : { checkoutKey: ctx.checkoutKey }),
     });
     const headers = lean ? leanHeaders(full) : full;
     const badHeader = firstUnsafeHeader(headers);

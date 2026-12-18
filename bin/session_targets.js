@@ -822,7 +822,7 @@ export function findSubagentTranscriptsChecked(home, env, transcriptPath, purpos
             continue;
         try {
             const stat = statSync(path);
-            if (!stat.isFile() || stat.size === 0)
+            if (!stat.isFile() || (stat.size === 0 && purpose !== "sizes"))
                 continue;
             found.push({ path, fileKey, size: stat.size, mtimeMs: stat.mtimeMs });
         }

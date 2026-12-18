@@ -47,11 +47,13 @@ function prefixSplit(total, lengths) {
  */
 export function readSpoolUnion(home, sessionId, ledgerKey, worktrees, 
 /** U4: the moment the firing being replayed fired. Unset for the inline hook, `finalize`, `backfill` and the drain: no pin. */
-pinAtMs) {
+pinAtMs, 
+/** How many commit lines to take. Only a closing request raises it (`MAX_CLOSING_SHAS`). */
+maxCommits) {
     const keys = [ledgerKey, ...worktrees.filter((worktree) => worktree !== ledgerKey)];
     const at = (repoKey) => ({ repoKey, sessionId });
     const commitLists = keys.map((key) => pinnedPrefix(readSpool(home, at(key)), pinAtMs));
-    const commits = capSpool(commitLists.flat());
+    const commits = capSpool(commitLists.flat(), maxCommits);
     const commitCounts = prefixSplit(commits.count, commitLists.map((list) => list.length));
     const rewriteLists = keys.map((key) => readRewrites(home, at(key)));
     const rewrites = capSuccessors(rewriteLists.flat());

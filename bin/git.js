@@ -88,8 +88,8 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readSync } from "node:fs";
-import { resolve } from "node:path";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { spawnTimeoutMs } from "./spawn_budget.js";
 /**
  * Per-spawn CEILINGS — the most any one call may take when no hook budget is
@@ -297,7 +297,7 @@ export function gitRemoteUrl(dir) {
  * are byte-identical afterwards — `test/why.test.ts` is the oracle for that,
  * and the move changes no behaviour: this is the same function.
  */
-export function gitProbe(dir, args) {
+export function gitProbe(dir, args, env) {
     const timeout = spawnTimeoutMs(GIT_TIMEOUT_MS);
     if (timeout === null)
         return null;
@@ -306,11 +306,33 @@ export function gitProbe(dir, args) {
             encoding: "utf8",
             stdio: ["ignore", "pipe", "ignore"],
             timeout,
+            // A bound that is a bound: a git that ignores SIGTERM must not hold the caller (a user's `git commit`) past it.
+            killSignal: "SIGKILL",
+            ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
         });
     }
     catch {
         return null;
     }
+}
+/**
+ * Is a rebase running in the repository `dir` is in? `rebase-merge` (the merge and interactive backends) or `rebase-apply` (the apply backend, and `git am`) exists in the git dir.
+ *
+ * ⛔ **THE PATHS COME FROM GIT, NOT FROM JOINING `.git` ONTO THE TOPLEVEL.** A linked worktree's rebase state is its own and does not live in the main clone's git dir, and
+ * `--git-common-dir`'s answer is relative in a main clone and absolute in a worktree: `--git-path` answers for the shape it is in, and is resolved against `dir`.
+ *
+ * ⚠ A probe failure is FALSE, not in a rebase: for `post-rewrite` that records the pair (one extra pair is deduplicated, a false positive would discard a real `--amend`), and for the commit
+ * observation it observes the commit (one extra record the rewrite's own pairs replace). `probe` lets a caller with a tighter bound ask with its own.
+ */
+export function rebaseInProgress(dir, probe = (d, a) => gitProbe(d, a)) {
+    const out = probe(dir, ["rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply"]);
+    if (out === null)
+        return false;
+    return out
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l !== "")
+        .some((path) => existsSync(isAbsolute(path) ? path : join(dir, path)));
 }
 /**
  * 0.17.5 item 1 / Q1.4 (P6 scope): git's exit status, where the status IS the answer: 0, 1, or null for anything else (another exit
@@ -442,7 +464,8 @@ export function isReachable(dir, sha, ref) {
  * repository path containing a space or a `;` is ordinary.
  */
 export function gitPatchId(dir, ref) {
-    const diff = gitProbe(dir, ["diff-tree", "-p", "--root", "--no-color", "--no-ext-diff", ref]);
+    // `GIT_NO_LAZY_FETCH=1`: a blob a partial clone does not have is an error here, never a fetch inside the user's `git commit`.
+    const diff = gitProbe(dir, ["diff-tree", "-p", "--root", "--no-color", "--no-ext-diff", ref], { GIT_NO_LAZY_FETCH: "1" });
     return patchIdOfDiff(dir, diff);
 }
 /**
@@ -455,7 +478,7 @@ export function gitPatchId(dir, ref) {
  * identical trees have no patch-id) or git cannot answer.
  */
 export function gitRangePatchId(dir, from, to) {
-    const diff = gitProbe(dir, ["diff-tree", "-p", "--no-color", "--no-ext-diff", from, to]);
+    const diff = gitProbe(dir, ["diff-tree", "-p", "--no-color", "--no-ext-diff", from, to], { GIT_NO_LAZY_FETCH: "1" });
     return patchIdOfDiff(dir, diff);
 }
 function patchIdOfDiff(dir, diff) {

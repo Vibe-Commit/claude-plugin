@@ -3,7 +3,7 @@
  *
  * Claude Code keeps about 30 days of transcripts and then deletes them. This uploads the ones still on this machine,
  * for the repositories the user chose, once they say yes — and says plainly that a backfilled session arrives WITHOUT
- * commit links. It is offered by `connect` (`backfillForConnect`, for its seam) and is a verb in its own right.
+ * the commit links of the commits it made. It is offered by `connect` (`backfillForConnect`, for its seam) and is a verb in its own right.
  *
  * ## What it is made of
  *

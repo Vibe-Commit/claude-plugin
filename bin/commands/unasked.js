@@ -2,6 +2,7 @@
  * How `connect` ends where nobody could be asked: what it did is on screen already, so this is what applies to it, how to undo it, and what
  * is left for the person to decide. An agent reads it and passes it on, so the one question is the last line.
  */
+import { noteDisclosureShown } from "../commit_scope_notice.js";
 import { COMMANDS } from "../copy/index.js";
 import { GITHUB_SIGNIN, UNASKED } from "../copy/sign_in.js";
 import { channelCommand } from "../install.js";
@@ -54,6 +55,7 @@ export function printUnasked(ctx, run, picker, tools = null, next = null) {
         const [first, ...more] = run.added;
         const what = more.length > 0 ? UNASKED.name : (first?.off ?? "");
         const off = channelCommand(ctx.env, ctx.selfPath, `${COMMANDS.off} ${what}`.trimEnd());
+        noteDisclosureShown();
         lines.push("", ...disclosure(ctx, picker), ...wrap(UNASKED.stop(run.added.map(({ name }) => terminalSafe(name)).join(", "), off), 2));
     }
     else if (run.signedInAs !== null || run.waiting === "first") {
