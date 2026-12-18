@@ -12,8 +12,10 @@ import { deliverSubagents, readSpan, recordCutter, sendTimeoutMs, wait } from ".
 import { isolationOf, pastCursorOf } from "./session_targets.js";
 import { sessionStatePath } from "./paths.js";
 import { deliver, stickyBudget } from "./post.js";
-import { deleteInferredSpool, inferredFullyResolved } from "./spool.js";
+import { MAX_CLOSING_SHAS, MAX_SPOOLED_SHAS, deleteInferredSpool, inferredFullyResolved } from "./spool.js";
+import { checkoutKeyHeaderFor } from "./line_keys.js";
 import { fileState, loadSessionState, pruneDeliveredEndHold } from "./state.js";
+import { uploadIdentity } from "./upload_account.js";
 import { readSpoolUnion } from "./spool_union.js";
 /** One wall-clock budget for the whole verb: not a hook, so not the hook's few seconds. */
 export const SEND_BUDGET_MS = 60_000;
@@ -78,10 +80,22 @@ export async function closeSession(input) {
     // session, acknowledged per source. With one work tree this is exactly the three reads it always was.
     const worktrees = input.worktrees ?? [projectKey];
     const isolation = input.isolation ?? { kind: "repo", ownRoots: redactionRoots };
-    const union = readSpoolUnion(home, sessionId, projectKey, worktrees, input.asOfAt);
+    // ⛔ THE WORKER'S SEALING AND DEBT-DRAIN PATH SENDS THE CHECKOUT VALUE LIKE `deliverTarget` DOES (contract E3): the key, or `none` for a session that sent one before and has none to send now, so
+    // the server does not keep a first work tree's key against a later one's writes. Interactive `finalize` and `backfill` carry none.
+    const checkoutHeader = () => {
+        if (input.byWorker !== true)
+            return {};
+        const value = checkoutKeyHeaderFor(home, uploadIdentity(home, { url, env }), sessionId, { kind: isolation.kind, slug: repoSlug, worktrees, ...(isolation.multi === true ? { multi: true } : {}) });
+        return value === null ? {} : { checkoutKey: value };
+    };
+    // ⛔ A CLOSE PUTS EVERY WAITING COMMIT ON ITS SEALING REQUEST: the server links none from a later one (`MAX_CLOSING_SHAS`). Past an ordinary request's
+    // share they take the header room the rewrites use, so the rewrites wait for the drain loop below, where they do land: they need no turn.
+    const readSpools = () => readSpoolUnion(home, sessionId, projectKey, worktrees, input.asOfAt, input.seal ? MAX_CLOSING_SHAS : undefined);
+    const union = readSpools();
     const spooled = union.commits;
-    const rewritten = union.rewrites;
-    const inferred = union.inferred; // `TODOS[177]`
+    const commitsOnly = spooled.count > MAX_SPOOLED_SHAS;
+    const rewritten = commitsOnly ? { pairs: [] } : union.rewrites;
+    const inferred = commitsOnly ? { pairs: [], groups: [] } : union.inferred; // `TODOS[177]`
     const hookEnv = {
         env,
         home,
@@ -171,6 +185,7 @@ export async function closeSession(input) {
         sessionId,
         fileKey: "main",
         transcriptPath,
+        ...checkoutHeader(),
         timeoutMs: input.requestTimeoutMs ?? sendTimeoutMs(budget, Date.now() - startedAt),
         // ⛔ NO `deadlineAtMs` HERE (C21 #2, retracting C18 #8's deadline): `finalize` and `backfill` are interactive and "set no deadline
         // and run on" (post.ts). A deadline would stop a main stream that needs longer part-way, never send the final request, and
@@ -186,7 +201,7 @@ export async function closeSession(input) {
         spoolSources: union.sources,
         // Commit-edge: between the requests of one delivery, read the spool as the request just settled it (`DeliveryContext.reloadCommits`).
         reloadCommits: () => {
-            const fresh = readSpoolUnion(home, sessionId, projectKey, worktrees, input.asOfAt);
+            const fresh = readSpools();
             return { commits: fresh.commits, spoolSources: fresh.sources };
         },
         ...(input.seal ? { final: true } : {}),
@@ -243,7 +258,7 @@ export async function closeSession(input) {
             const more = readSpoolUnion(home, sessionId, projectKey, worktrees, input.asOfAt);
             const moreRewritten = more.rewrites;
             const moreInferred = more.inferred;
-            if (moreRewritten.pairs.length === 0 && moreInferred.pairs.length === 0 && (input.byWorker !== true || more.commits.count === 0))
+            if (moreRewritten.pairs.length === 0 && moreInferred.pairs.length === 0)
                 break;
             const groupId = moreInferred.groups.length > 0 ? `${moreInferred.groups[0].successor}:${moreInferred.groups[0].patchId}` : null;
             if (groupId !== null && groupId === backoffGroupId && backoffStreak >= 1 && backoffStreak <= FINALIZE_DRAIN_BACKOFF_MS.length) {
@@ -259,10 +274,10 @@ export async function closeSession(input) {
                 sessionId,
                 fileKey: "main",
                 transcriptPath,
+                ...checkoutHeader(),
                 timeoutMs: input.requestTimeoutMs ?? sendTimeoutMs(budget, Date.now() - startedAt),
                 nowMs: Date.now(),
                 head: headRef(projectKey),
-                ...(input.byWorker === true ? { commits: more.commits, commitFiles: isolation.kind === "repo" } : {}),
                 rewrites: moreRewritten.pairs,
                 inferredRewrites: moreInferred.pairs,
                 inferredGroups: moreInferred.groups,

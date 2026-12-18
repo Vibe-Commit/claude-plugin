@@ -34,7 +34,6 @@
  * the other.
  */
 import { closeSync, existsSync, openSync, readSync, statSync, writeSync, } from "node:fs";
-import { spawn } from "node:child_process";
 import { basename, dirname, isAbsolute } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { grantsUnreadable, hasAnyConsent, isCaptureAllowed, isLocalSlug, normalizeSlug } from "../consent.js";
@@ -58,6 +57,8 @@ import { FIRING_VERSION, MAX_FIRING_SUB_FILES, capRoots, recordFiring, liveAtOf,
 import { uploadIdentity } from "../upload_account.js";
 import { readUploaderStatus } from "../uploader_status.js";
 import { uploaderAlive } from "./fire_lock.js";
+import { spawnUploader } from "../uploader_wake.js";
+import { checkoutKeyHeaderFor } from "../line_keys.js";
 import { announcedSubagentFileKey, sessionFileStem, sessionLivePath, sessionStatePath, subagentFileKey, } from "../paths.js";
 import { gitToplevel, resolveProjectKeys } from "../project.js";
 export { confinementRoots } from "../project.js";
@@ -620,19 +621,7 @@ function envTokenNotIngest(ctx) {
     return load.kind === "wrong-class" && load.source === "env";
 }
 function spawnWorker(ctx) {
-    const self = ctx.selfPath;
-    if (self === undefined || self === "")
-        return;
-    try {
-        const child = spawn(process.execPath, [self, "__upload-worker"], { detached: true, stdio: "ignore", windowsHide: true, cwd: ctx.home, env: ctx.env });
-        child.on("error", () => {
-            // A worker that could not start leaves the firing for the next hook.
-        });
-        child.unref();
-    }
-    catch {
-        // Silent, per the hook contract.
-    }
+    spawnUploader(ctx.selfPath, ctx.home, ctx.env);
 }
 /** Pure. The reason for one target from its delivery and where its main ledger stands against the `eof` it was asked to reach. */
 export function targetReason(delivery, sentOffset, eof, stopped) {
@@ -873,6 +862,8 @@ async function deliverTarget(opts) {
             credential,
             repoKey: ledgerKey,
             repoSlug: target.slug,
+            // D25: the checkout key, for a single-worktree repo target with a cached key (contract E3). Absent otherwise.
+            ...checkoutKeyOf(ctx.home, ctx.env, url, sessionId, target),
             sessionId,
             fileKey: "main",
             // ⛔ THE PATH, so `deliver()` can derive `X-Agent` from the root that contains it (`CR-204`, D177 §7).
@@ -1056,13 +1047,19 @@ export async function deliverSubagents(opts) {
         ...findSubagentFiles(ctx, input.transcriptPath),
         ...announcedSubagentFiles(ctx, input),
     ];
+    const key = { repoKey: projectKey, sessionId: input.sessionId };
+    const before = loadSessionState(ctx.home, key);
+    // ⛔ A FILE SHORTER THAN WHAT WAS SENT OF IT WAS REPLACED, and what it holds now has never been sent. `nextSpan` sends such a file again from byte 0, as it
+    // does the main transcript, but only if it is asked. Judged on the file's REAL size, before either ceiling: a ceiling below the offset only means that this
+    // firing's bytes have already gone. A replaced file goes whole, like a replaced main transcript (`replayDecision`); `sizeCap` still binds, as consent does.
+    const replaced = new Set(discovered.filter((f) => f.size < fileState(before, f.fileKey).sentOffset).map((f) => f.fileKey));
     const cap = opts.sizeCap;
     const fireCap = opts.firingCap;
     const files = cap === undefined && fireCap === undefined
         ? discovered
         : discovered.map((f) => ({
             ...f,
-            size: Math.min(f.size, cap === undefined ? f.size : (cap[f.fileKey] ?? 0), fireCap === undefined ? f.size : (fireCap[f.fileKey] ?? 0)),
+            size: Math.min(f.size, cap === undefined ? f.size : (cap[f.fileKey] ?? 0), fireCap === undefined || replaced.has(f.fileKey) ? f.size : (fireCap[f.fileKey] ?? 0)),
         }));
     if (files.length === 0)
         return { files, held: false, deliveries: [] };
@@ -1077,9 +1074,7 @@ export async function deliverSubagents(opts) {
     //
     // Filtering on pending bytes makes the cap count WORK rather than calls, so
     // each invocation starts where the last one stopped.
-    const key = { repoKey: projectKey, sessionId: input.sessionId };
-    const before = loadSessionState(ctx.home, key);
-    const pending = files.filter((f) => fileState(before, f.fileKey).sentOffset < f.size);
+    const pending = files.filter((f) => fileState(before, f.fileKey).sentOffset < f.size || (replaced.has(f.fileKey) && f.size > 0));
     if (pending.length === 0)
         return { files, held: false, deliveries: [] };
     let held = false;
@@ -1524,5 +1519,10 @@ export function promotionBound(home, key, transcriptPath, nowMs, scan = turnStar
     if (readPending(home, key).length === 0)
         return { kind: "none" };
     return scan(transcriptPath, fileState(loadSessionState(home, key), "main").sentOffset, nowMs);
+}
+/** `{ checkoutKey }` for a delivery context (a key, or `none` to clear one this session sent before), or nothing. */
+function checkoutKeyOf(home, env, url, sessionId, target) {
+    const value = checkoutKeyHeaderFor(home, uploadIdentity(home, { url, env }), sessionId, target);
+    return value === null ? {} : { checkoutKey: value };
 }
 //# sourceMappingURL=entry.js.map

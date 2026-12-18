@@ -15,6 +15,8 @@
  * The helpers it shares with the 0.6.0 flow are exported from `connect.ts`; the import is circular only at call time.
  */
 import { realpathSync } from "node:fs";
+import { noteDisclosureShown } from "../commit_scope_notice.js";
+import { revokeRepoLocally } from "../grants_apply.js";
 import { dialectFor } from "../agents/registry.js";
 import { AGENT_NAMES } from "../copy/history_tools.js";
 import { AGENT_HOOKS, COMMANDS, COMMIT_HOOK, CONNECT, PICKER, SCAN, URLS } from "../copy/index.js";
@@ -392,6 +394,8 @@ unasked, tools) {
         }
         else {
             writeLines(ctx.stdout, hasAdditions(change) ? ["", ...disclosure(ctx, true)] : [""]);
+            if (hasAdditions(change))
+                noteDisclosureShown();
             writeLines(ctx.stdout, renderGrantBlock(change, facts, ctx.colour, accountList === null ? PICKER.chose : PICKER.accountGrants));
             const check = pinned?.pin.fresh && pinned.pin.age !== null ? { agent: pinned.pin.agent, activity: PICKER.activeAgo(pinned.pin.age) } : null;
             writeLines(ctx.stdout, grantScopeLines(change, check));
@@ -1082,6 +1086,7 @@ function applyChange(ctx, model, change, queueOps) {
             synced_at: g.synced_at,
         };
     }, patch);
+    // A per-clone consent withdrawn is a removal like a repo grant's, and it goes FIRST: what stays enabled is worked out after it.
     for (const slug of change.stopClones) {
         for (const row of model.onNow) {
             if (row.kind !== "clone" || row.key !== slug)
@@ -1089,6 +1094,21 @@ function applyChange(ctx, model, change, queueOps) {
             for (const commonDir of row.commonDirs)
                 revokeProject(ctx.home, commonDir);
         }
+    }
+    // A removal stops that repository's capture, so what was waiting to be sent about its commits, and its cached keys, go with it (as `off` does). ⛔ Every repository that STAYS enabled
+    // is worked out first (a repository grant, an owner grant that does not exclude it, or a clone of its own that is still consented to), and only the rest is cleared.
+    const after = readGrants(ctx.home);
+    const grantsAfter = after.kind === "ok" ? after.grants : null;
+    const clones = new Set(readPerClone(ctx.home).flatMap((c) => (c.slug === null ? [] : [normalizeSlug(c.slug)])));
+    const stillEnabled = (slug) => clones.has(slug) || (grantsAfter !== null && (grantsAfter.repos.includes(slug) || (grantsAfter.owners.includes(ownerOfSlug(slug)) && !grantsAfter.excluded.includes(slug))));
+    const stillNamed = new Set([...(grantsAfter?.repos ?? []), ...clones]);
+    for (const slug of [...change.stopRepos, ...change.stopClones]) {
+        if (stillEnabled(normalizeSlug(slug)))
+            continue;
+        revokeRepoLocally(ctx.home, normalizeSlug(slug));
+    }
+    for (const owner of change.stopOwners) {
+        revokeRepoLocally(ctx.home, `${owner}/`, stillNamed);
     }
     // Folder grants are client-side only (R3): their own file, never queued for the account, which has no word for a path.
     for (const path of change.addFolders ?? [])

@@ -17,7 +17,7 @@
  * So the turn start is the timestamp of the first unsent PROMPT-LIKE record, found by SKIPPING everything else:
  *   - `type:"user"` whose `message.content` is a STRING (a tool_result is an array; an `isMeta` record is skipped), or
  *   - `type:"queue-operation"` with `operation:"enqueue"` (the resume-time record `claude -p --resume` writes first).
- * Local slash-command / `!` records are skipped (`LOCAL_RECORD`).
+ * Local slash-command / `!` records are skipped (`LOCAL_RECORD`); a skill command's record is not one of them, it begins a turn.
  * A prompt always precedes the turn's tool calls, so it is never later than a commit made in the turn.
  *
  * ## Which clock is compared to which
@@ -25,12 +25,17 @@
  * The prompt time is the `timestamp` the AGENT wrote on that record. ⛔ NEVER the committer date: it is settable
  * (`GIT_COMMITTER_DATE`, `rebase --committer-date-is-author-date`). STRICT `>=`, no tolerance.
  *
- * ## The scan cap (stated): at most 64 complete records, and 8 MiB, from the sent offset — read in 64 KiB chunks
+ * ## The scan cap (stated): at most 64 records of conversation, and 8 MiB, from the sent offset — read in 64 KiB chunks
  * 0.4.1 read ONE 64 KiB window; a big record (an attachment, a large tool_result) before the prompt pushed it out in ~1.8% of
  * resumes (VG), and the line was dropped. Now the file is read in chunks until a prompt-like record with a timestamp is
- * found, so a big record no longer hides the prompt. The 64-RECORD cap is unchanged, and an 8 MiB ceiling stops one
- * pathological record from making a hook read for ever. Garbled lines and records without a valid timestamp are skipped and
- * count toward the 64. A trailing unterminated line is not a record. A prompt beyond either cap is not found.
+ * found, so a big record no longer hides the prompt. An 8 MiB ceiling stops one pathological record from making a hook read
+ * for ever. The 64 are `user` and `assistant` records, and lines that are not a record at all: what the agent writes ABOUT the
+ * session between two turns does not count, because it comes in bursts (Claude Code's `data-flow-records`: up to 400 measured
+ * between a Stop and the next prompt). A trailing unterminated line is not a record. A prompt beyond either cap is not found.
+ *
+ * ⚠ A session's SECOND work tree has no ledger of its own (it is sent through the first one's), so its scan starts at byte 0 and
+ * the answer is the start of the SESSION. That is looser than the rule above, and it is why the session's opening record matters
+ * on every firing, not only the first.
  *
  * ## What happens when no prompt time is found — the two paths differ ON PURPOSE
  *   - STALE-OWN path (the session's state file already existed): the line is DROPPED. That is exactly what 0.4.0 did with
@@ -50,7 +55,7 @@ import { closeSync, openSync, readSync } from "node:fs";
 export const SCAN_CHUNK_BYTES = 64 * 1024;
 /** …and at most this many in all (a whole number of chunks). Past it the answer is `none`. */
 export const SCAN_MAX_BYTES = 8 * 1024 * 1024;
-/** …and considers at most this many complete records. */
+/** …and passes at most this many records of conversation (`countsTowardCap`). */
 export const SCAN_MAX_RECORDS = 64;
 const NONE = { kind: "none" };
 /**
@@ -69,14 +74,19 @@ export function isPromptLike(rec) {
     return typeof content === "string" && !LOCAL_RECORD.test(content);
 }
 /**
- * A LOCAL record the CLI writes for a slash command or a `!` shell escape (`<command-name>`, `<command-message>`,
- * `<local-command-…>`, `<bash-…>`) is `type:"user"` with STRING content and not `isMeta`, but it starts no model turn and
- * triggers no Stop. Run as the last thing before an idle spell it is still unsent at the next turn's hook, stamped HOURS
- * before the real prompt, so a lingering-id line observed in between would pass `>=` (VG, cell 12). Skipped. The price is
- * the safe direction: a turn started ONLY by such a record has no turn start, so a stale-own line is dropped. Anchored at
- * the start of the trimmed text: a real prompt that merely MENTIONS a tag still counts.
+ * A LOCAL record the CLI writes for a slash command or a `!` shell escape (`<command-name>`, `<local-command-…>`, `<bash-…>`)
+ * is `type:"user"` with STRING content and not `isMeta`, but it starts no model turn and triggers no Stop. Run as the last thing
+ * before an idle spell it is still unsent at the next turn's hook, stamped HOURS before the real prompt, so a lingering-id line
+ * observed in between would pass `>=` (VG, cell 12). Skipped. The price is the safe direction: a turn started ONLY by such a
+ * record has no turn start, so a stale-own line is dropped. Anchored at the start of the trimmed text: a real prompt that merely
+ * MENTIONS a tag still counts.
+ *
+ * ⛔ `<command-message>` is NOT here. A SKILL or custom command (`/autoplan`) writes its tags in the other order,
+ * `<command-message>…` first, and the model answers it: it begins a turn. Measured on this client's own transcripts (Claude Code
+ * 2.1.296 to 2.1.346): the model answered 36 of 40 records that start with `<command-message>` (the other 4 were interrupted or
+ * typed again), and 5 of 525 that start with `<command-name>`.
  */
-const LOCAL_RECORD = /^\s*<(?:command-name>|command-message>|local-command|bash-)/;
+const LOCAL_RECORD = /^\s*<(?:command-name>|local-command|bash-)/;
 /**
  * Every complete line of the open file `fd` from byte `offset` on, with the byte it starts at, read `SCAN_CHUNK_BYTES` at a time and `SCAN_MAX_BYTES` in all.
  * An unterminated tail is not a line.
@@ -116,12 +126,14 @@ export function turnStart(path, offset, nowMs) {
         fd = openSync(path, "r");
         let records = 0;
         for (const { text } of completeLines(fd, offset)) {
-            records += 1;
-            if (records > SCAN_MAX_RECORDS)
-                return NONE;
-            const found = promptStart(text, nowMs);
+            const rec = recordOf(text);
+            const found = promptStart(rec, nowMs);
             if (found !== null)
                 return found;
+            if (countsTowardCap(rec))
+                records += 1;
+            if (records >= SCAN_MAX_RECORDS)
+                return NONE;
         }
         return NONE;
     }
@@ -182,9 +194,12 @@ function recordOf(line) {
     }
     return rec === null || typeof rec !== "object" || Array.isArray(rec) ? null : rec;
 }
-/** One complete record: its turn-start answer if it is a prompt-like record with a valid timestamp, else null. */
-function promptStart(line, nowMs) {
-    const r = recordOf(line);
+/** Is this line part of the conversation, or no record at all? Anything else is metadata, which the record cap does not count. */
+function countsTowardCap(rec) {
+    return rec === null || rec.type === "user" || rec.type === "assistant";
+}
+/** One complete line's record: its turn-start answer if it is a prompt-like record with a valid timestamp, else null. */
+function promptStart(r, nowMs) {
     if (r === null || !isPromptLike(r) || typeof r.timestamp !== "string")
         return null;
     const ms = Date.parse(r.timestamp);

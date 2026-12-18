@@ -487,7 +487,8 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             const ledger = loadSessionState(cfg.home, { repoKey: target.ledgerKey, sessionId: record.sessionId });
             return (ledger.endHold !== null ||
                 fileState(ledger, "main").sentOffset < (cap.kind === "capped" ? Math.min(size, withEndHold(ledger, "main", cap.eof, holdAllowsFor(cfg, transcript, cap.eof, size))) : size) ||
-                subFiles.some((file) => fileState(ledger, file.fileKey).sentOffset < cappedSubSize(cap, ledger, file)));
+                // Behind, or shorter than what was sent: it was replaced, and is owed from byte 0 (`deliverSubagents`).
+                subFiles.some((file) => fileState(ledger, file.fileKey).sentOffset < cappedSubSize(cap, ledger, file) || file.size < fileState(ledger, file.fileKey).sentOffset));
         });
         // R8: an ended session the worker's seal missed is sealed here, even when nothing is behind.
         const sealing = sealCandidate(cfg, record, transcript, size, live, now, cap);
@@ -553,7 +554,7 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             const subs = findSubagentFiles(ctx, transcript);
             // What a hold claims past the end of its file can never be sent: written off here, ahead of the seal and the ordinary step alike.
             if (heartbeat()) {
-                const sizes = quietSizes(transcript, subs, now);
+                const sizes = quietSizes(transcript, findSubagentFiles(ctx, transcript, "sizes"), now);
                 for (const target of resolution.targets)
                     trimEndHold(cfg.home, { repoKey: target.ledgerKey, sessionId: record.sessionId }, sizes);
             }

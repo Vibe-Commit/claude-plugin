@@ -311,6 +311,8 @@ export async function sessionStartPayload(ctx) {
             env: ctx.env,
             home: ctx.home,
             credential: load.credential,
+            // Section D1: a captured clone names its own repository, so an owner grant still gets its key.
+            ...(allowed && !isLocalSlug(slugOf()) ? { repo: slugOf() } : {}),
             ...(ctx.fetch === undefined ? {} : { fetch: ctx.fetch }),
             ...(ctx.now === undefined ? {} : { now: ctx.now }),
             ...(ctx.budgetLeftMs === undefined ? {} : { budgetLeftMs: ctx.budgetLeftMs }),

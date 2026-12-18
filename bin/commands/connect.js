@@ -26,6 +26,7 @@
  *
  * @provenance vibecommit-mcp src/transport/server.ts — POST /oauth/ingest-credential now mints one, verified
  */
+import { noteDisclosureShown } from "../commit_scope_notice.js";
 import { setupState } from "../setup_state.js";
 import { choiceSaved, forgetOffer, machineCapture } from "../machine_state.js";
 import { ARGS, AUTH, CONNECT, PICKER, SETUP, COMMANDS, AGENT_HOOKS, COMMIT_HOOK, HELP, PATH_CLASH, REJECTED, DEVICE, RUNTIME, SIGNIN, URLS, relativeAge, } from "../copy/index.js";
@@ -237,6 +238,7 @@ async function connectLocal(ctx, keys, options, deps, named) {
         return cancelled(ctx);
     // (3) The disclosure, then the gate. A repo with no remote: the 0.6.0 screen, under its own heading (D35).
     writeLines(ctx.stdout, disclosure(ctx, false));
+    noteDisclosureShown();
     // ⛔ Codex rvprb #4 (plan 4.8: CEO-12 / ENG-4 applied to `local:`): the test capture's transcript is located ONCE, here, before the question,
     // with the picker's rules (`pinTestTranscript`). The question names the check when a fresh one exists, and the send after the yes uses
     // exactly this file, up to the size pinned here. `--no-backfill` pins nothing and names nothing.

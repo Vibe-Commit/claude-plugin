@@ -57,6 +57,17 @@ export function queueAccount(home) {
 export function uploadIdentity(home, input) {
     return identityDigest({ ...input, account: queueAccount(home) });
 }
+/**
+ * The upload identity of a LOADED credential, from ONE read of the account record: the record is read once, the credential's fingerprint is checked against it, and the queue word is taken from
+ * that same read. `null` when the saved credential is not the one on record (a switch in progress, or a crash between its two writes): such a credential has no identity, and the caller skips.
+ * ⛔ Never call `isRecordedCredential` and `uploadIdentity` one after the other: another process may switch accounts between the two reads and the pair would name two different accounts.
+ */
+export function boundIdentity(home, input, credential) {
+    const recorded = readUploadAccount(home);
+    if (credential.source === "file" && recorded !== null && recorded.credential !== credentialFingerprint(credential))
+        return null;
+    return identityDigest({ ...input, account: recorded === null ? null : recorded.queues[recorded.account] || null });
+}
 /** Is this the credential that was saved with the account on record? One from the environment has no account here and names itself. */
 export function isRecordedCredential(home, credential) {
     const recorded = credential.source === "file" ? readUploadAccount(home) : null;

@@ -24,6 +24,7 @@
  * invented here: `CR-112` (W8) owns the five-absence grammar as one set, and
  * adding a variant now is what that task exists to prevent.
  */
+import { revokeRepoLocally } from "../grants_apply.js";
 import { realpathSync } from "node:fs";
 import { AGENT_HOOKS, ARGS, COMMANDS, FINALIZE, OFF, STATUS, URLS, relativeAge } from "../copy/index.js";
 import { renderVerbHelp } from "../verb_help.js";
@@ -710,8 +711,13 @@ export function off(ctx, argv = []) {
     const local = offLocal(ctx, argv, () => ({ ok: false, target: null }));
     if (local.kind === "exit")
         return local.code;
+    forgetCommitWork(ctx, local.slug);
     writeLines(ctx.stdout, [...wrap(localWords(local), 2), ...wrap(OFF.note, 2), ...wayBackLines(ctx, local.slug)]);
     return EXIT.ok;
+}
+/** Turning a repository (or an owner, `owner/`) off also drops what was waiting to be sent about its commits, and its cached line keys. Never throws. */
+function forgetCommitWork(ctx, name, keep = new Set()) {
+    revokeRepoLocally(ctx.home, name, keep);
 }
 /**
  * `off acme/`: the owner's grant goes, on this machine and, with a credential, on the account. Repositories of it that were chosen one by
@@ -739,6 +745,8 @@ async function offOwner(ctx, owner, deps) {
         lines.push(...notSentLines(ctx, sync));
     const capture = machineCapture(ctx.home);
     const still = capture.kind === "on" ? capture.repoEntries.flatMap(({ slug }) => (slug !== null && ownerOfSlug(normalizeSlug(slug)) === owner ? [normalizeSlug(slug)] : [])) : [];
+    // Repositories of this owner that stay on by name keep their waiting records and keys.
+    forgetCommitWork(ctx, name, new Set(still));
     if (still.length > 0)
         lines.push(...wrap(OFF.stillOn(still.join(", "), channelCommand(ctx.env, ctx.selfPath, OFF.offCommand(still[0]))), 2));
     if (wasOn)
@@ -770,6 +778,7 @@ export async function offVerb(ctx, argv, deps) {
     if (local.kind === "exit")
         return local.code;
     const { slug, changed, recorded, accountWasOff, named } = local;
+    forgetCommitWork(ctx, slug);
     const hasCredential = loadCredential({ env: ctx.env, home: ctx.home }).kind !== "absent";
     if (!hasCredential) {
         writeLines(ctx.stdout, [...wrap(localWords(local), 2), ...wrap(OFF.note, 2), ...wayBackLines(ctx, slug)]);

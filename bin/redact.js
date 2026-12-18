@@ -575,7 +575,12 @@ span) {
         // C20's. On one machine's corpus: 827 of 1,229,349 records (716 path-like, 256 with a space), every one under `toolUseResult`.
         if (hasDataKeyInToolSubtree(parsed))
             return { line: withheldLine(line), redacted: 1, skipped: 0 };
-        isolate(parsed, counts, false);
+        // D6: a peer message's id stays readable ONLY in a record that ran in another work tree (`foreignRecord`). A record isolated because it names a file outside the tree, or because it is a
+        // Codex conversation record, is withheld like any other string.
+        if (scope?.foreignRecord !== undefined && scope.foreignRecord(parsed))
+            isolateKeepingPeerIds(parsed, counts);
+        else
+            isolate(parsed, counts, false);
     }
     else {
         const aggregate = scope?.multi === true && isObject ? (rules.aggregate?.(parsed) ?? null) : null;
@@ -1279,6 +1284,91 @@ function isolate(node, ctx, keptKey, inTool = false) {
             isolate(value, ctx, !childInTool && STRUCTURAL_KEYS.has(key), childInTool);
         }
     }
+}
+/** A peer message's id is a UUID (SendMessage writes `crypto.randomUUID()`); anything else is data and is never kept. */
+const PEER_MSG_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+/** Is this object exactly a SendMessage result, `{ success: true, message: <string>, msg_id: <UUID> }`, as the tool's own text writes it? */
+function sendResultShape(record) {
+    const keys = Object.keys(record);
+    return keys.length === 3 && record.success === true && typeof record.message === "string" && typeof record.msg_id === "string" && PEER_MSG_ID.test(record.msg_id) && keys.includes("message") && keys.includes("msg_id");
+}
+/**
+ * The longest result text looked at. A real SendMessage result's text is one short line (the longest message measured in real transcripts is 587 characters); a longer text is not one and is
+ * withheld whole like any other string. A bound, stated as one.
+ */
+const MAX_SEND_RESULT_TEXT = 4096;
+/**
+ * A SendMessage result's text, as the tool wrote it (a JSON object of exactly that shape, compact), with its `message` withheld and its `msg_id` and `success` kept, at the SAME encoded length.
+ * `null` when the text is anything else (including a `msg_id` that is not a UUID), does not round-trip, is over {@link MAX_SEND_RESULT_TEXT}, or cannot be made the same length: it is then
+ * withheld whole like any other string.
+ */
+function sendResultText(value) {
+    if (value.length < 20 || value.length > MAX_SEND_RESULT_TEXT || !value.startsWith("{"))
+        return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(value);
+    }
+    catch {
+        return null;
+    }
+    if (!isPlainObject(parsed) || !sendResultShape(parsed) || JSON.stringify(parsed) !== value)
+        return null;
+    const encoded = (text) => Buffer.byteLength(JSON.stringify(text));
+    const blank = JSON.stringify({ success: true, message: "", msg_id: parsed.msg_id });
+    const room = encoded(value) - encoded(blank);
+    if (room < 0)
+        return null;
+    const text = JSON.stringify({ success: true, message: "*".repeat(room), msg_id: parsed.msg_id });
+    return encoded(text) === encoded(value) ? text : null;
+}
+/**
+ * D6: `isolate` an ANOTHER-WORK-TREE record (`scope.foreignRecord`), and keep a peer message's id readable in the two places it is an identifier and nothing else (the same string length, so the
+ * line's accounting is unchanged), the two places the server reads it from:
+ *  - the receiver's `origin.msg_id`: a UUID directly under the `origin` object of a `user` record whose `origin.kind` is `peer`;
+ *  - the sender's result TEXT: a `tool_result` block's `content` (a string, or a text block's `text`) that is exactly `{"success":true,"message":…,"msg_id":<UUID>}` as compact JSON.
+ * Never in a tool's `input` or `arguments`, never in a nested row, never in the structured `toolUseResult` (every real one has further keys, and the server does not read it), never a `msg_id`
+ * that is not a UUID. The shape cannot see the tool's NAME, which a result does not carry: another tool whose result text is exactly this object, with a UUID id, is kept the same way.
+ * `origin.name` was already a structural key and stays readable too. A restored receiver id is not a redaction and is not counted; the sender's masked `message` is, and is.
+ */
+function isolateKeepingPeerIds(parsed, counts) {
+    const restores = [];
+    let restoredIds = 0;
+    if (isPlainObject(parsed)) {
+        const { origin, message } = parsed;
+        if (parsed.type === "user" && isPlainObject(origin) && origin.kind === "peer" && typeof origin.msg_id === "string" && PEER_MSG_ID.test(origin.msg_id)) {
+            const kept = origin.msg_id;
+            restores.push(() => {
+                origin.msg_id = kept;
+                restoredIds += 1;
+            });
+        }
+        const blocks = isPlainObject(message) && Array.isArray(message.content) ? message.content : [];
+        for (const block of blocks) {
+            if (!isPlainObject(block) || block.type !== "tool_result")
+                continue;
+            if (typeof block.content === "string") {
+                const text = sendResultText(block.content);
+                if (text !== null)
+                    restores.push(() => void (block.content = text));
+            }
+            else if (Array.isArray(block.content)) {
+                for (const part of block.content) {
+                    if (!isPlainObject(part) || part.type !== "text" || typeof part.text !== "string")
+                        continue;
+                    const text = sendResultText(part.text);
+                    if (text !== null)
+                        restores.push(() => void (part.text = text));
+                }
+            }
+        }
+    }
+    isolate(parsed, counts, false);
+    for (const restore of restores)
+        restore();
+    // `isolate` counted the receiver's id when it masked it; putting it back undoes that one count.
+    counts.redacted -= restoredIds;
 }
 /**
  * What an ISOLATED record's string becomes: the usual length-preserving marker, or, when the string is too short to hold even the

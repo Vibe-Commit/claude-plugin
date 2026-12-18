@@ -125,7 +125,7 @@ if (invokedAsBinary()) {
         // git passes it through to us (`M1`), so the committing session identifies ITSELF instead of being guessed at by mtime.
         // This is the one place the real environment is read on this path; everything below takes it as a parameter.
         void import("./hooks/post_commit.js")
-            .then(({ runPostCommit }) => process.exit(runPostCommit({ home: homedir(), cwd: process.cwd(), env: process.env })))
+            .then(({ runPostCommit }) => process.exit(runPostCommit({ home: homedir(), cwd: process.cwd(), env: process.env, selfPath: process.argv[1] ?? "" })))
             .catch(() => process.exit(EXIT.ok));
     }
     else if (argv[0] === "post-rewrite") {
@@ -143,6 +143,7 @@ if (invokedAsBinary()) {
             // git's own `argv[1]` — `amend` or `rebase`.
             kind: argv[1] ?? "",
             stdin,
+            selfPath: process.argv[1] ?? "",
         })))
             .catch(() => process.exit(EXIT.ok));
     }

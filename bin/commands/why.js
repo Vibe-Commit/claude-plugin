@@ -193,6 +193,10 @@ export function callerArgs(env, stdinIsTty, stdoutIsTty) {
     const agentShell = SESSION_VARIABLES.some((name) => envValue(env, name) !== null) || DIALECTS.some((dialect) => dialect.markedInEnv(env));
     return stdinIsTty && stdoutIsTty && !agentShell ? { caller: "terminal" } : {};
 }
+/** Did the server report nothing at all: no history, no linked session, and nothing it left out? Only then is the answer empty (exit 4). */
+function reportedNothing(page) {
+    return page.history.length === 0 && page.contributions.length === 0 && page.contributionsMore === 0 && page.contributionsCut === 0;
+}
 /** A well-formed page this build does not know (a newer `schema_version`, `state` or ask status): update, don't report. */
 export const PAGE_VERSION_SKEW = Object.freeze({ skew: true });
 /** A type guard, since TypeScript does not narrow a union on object identity. */
@@ -272,6 +276,27 @@ function parseEntry(v) {
         cite: v.cite,
     };
 }
+/** A contribution row, or null when it is not the shape of section C2 (an unknown role or tier is kept as the server wrote it). */
+function parseContribution(v) {
+    if (!isRecord(v) || !isText(v.sha) || !isText(v.cite) || !isRecord(v.conversation) || !isText(v.conversation.agent) || !isRecord(v.contribution))
+        return null;
+    const c = v.contribution;
+    if (!isText(c.tier) || !isText(c.role) || !isText(c.evidence))
+        return null;
+    const capturedBy = textOrNull(v.conversation.captured_by);
+    if (capturedBy === undefined)
+        return null;
+    return {
+        sha: v.sha,
+        conversation: { capturedBy, agent: v.conversation.agent },
+        cite: v.cite,
+        tier: c.tier,
+        role: c.role,
+        evidence: c.evidence,
+        hops: isCount(c.hops) ? c.hops : 0,
+        foundSha: isText(c.found_sha) ? c.found_sha : null,
+    };
+}
 function parseCoverage(v) {
     if (!isRecord(v) || !isCount(v.unprocessed))
         return bad();
@@ -332,6 +357,14 @@ export function parseExplainPage(document) {
             history: document.history.map(parseEntry),
             coverage: parseCoverage(document.coverage),
             more: next.action !== "done",
+            contributions: Array.isArray(document.contributions)
+                ? document.contributions.flatMap((row) => {
+                    const parsed = parseContribution(row);
+                    return parsed === null ? [] : [parsed];
+                })
+                : [],
+            contributionsMore: isCount(document.contributions_more) ? document.contributions_more : 0,
+            contributionsCut: isCount(document.contributions_cut) ? document.contributions_cut : 0,
         };
     }
     catch (refused) {
@@ -432,6 +465,20 @@ function entryLines(ctx, e) {
     out.push(...wrapHard(`${WHY.citeLabel} ${terminalSafe(e.cite)}`, ENTRY, ENTRY + 2));
     return out;
 }
+/** One linked session: its role and tier, who captured it, the evidence sentence as the server stated it, and how to read it. */
+function contributionLines(row) {
+    // Held in a variable on purpose: `labelled` here is this file's own wrapper, not the §13.5 status gutter that `copy-width` derives from call arguments.
+    const kind = terminalSafe(WHY.contributionTier(row.role, row.tier, row.hops));
+    const out = labelled(short(row.sha), kind, BODY, ENTRY);
+    const meta = [row.conversation.capturedBy === null ? null : terminalSafe(row.conversation.capturedBy), terminalSafe(row.conversation.agent)].filter((m) => m !== null);
+    out.push(...wrapHard(meta.join(" · "), ENTRY));
+    // The evidence's own commit, whenever it is not the one asked about: a sentence about a rewritten or merged commit must not read as being about this one.
+    if (row.foundSha !== null && row.foundSha !== row.sha)
+        out.push(...wrapHard(WHY.contributionFoundAt(short(row.foundSha)), ENTRY));
+    out.push(...wrapHard(terminalSafe(row.evidence), ENTRY));
+    out.push(...wrapHard(`${WHY.citeLabel} ${terminalSafe(row.cite)}`, ENTRY, ENTRY + 2));
+    return out;
+}
 function coverageLines(ctx, c, local) {
     const lines = [];
     const add = (text, muted = false) => {
@@ -476,13 +523,22 @@ function renderPage(ctx, page, heading, local) {
         for (const entry of page.history)
             lines.push("", ...entryLines(ctx, entry));
     }
+    if (page.contributions.length > 0 || page.contributionsMore > 0 || page.contributionsCut > 0) {
+        lines.push("", ...wrapHard(WHY.contributionsHeading, BODY));
+        for (const row of page.contributions)
+            lines.push("", ...contributionLines(row));
+        if (page.contributionsMore > 0)
+            lines.push("", ...wrap(WHY.contributionsMore(page.contributionsMore), BODY));
+        if (page.contributionsCut > 0)
+            lines.push("", ...wrap(WHY.contributionsCut, BODY));
+    }
     lines.push(...coverageLines(ctx, page.coverage, local));
     if (page.more)
         lines.push("", ...wrap(WHY.moreHistory, BODY));
     if (page.readId !== null)
         lines.push("", paint(ctx.colour, "muted", `  ${WHY.readMarker(terminalSafe(page.readId))}`));
     writeLines(ctx.stdout, lines);
-    return page.history.length === 0 ? EXIT.empty : EXIT.ok;
+    return reportedNothing(page) ? EXIT.empty : EXIT.ok;
 }
 // ---------------------------------------------------------------------------
 // The read lane. Every arm branches; none exits 0 and silent.
@@ -612,7 +668,7 @@ export async function why(ctx, argv, deps = {}) {
     const page = parsed;
     const asked = local.commits.length > commits.length ? [WHY.commitsCapped(commits.length, local.commits.length)] : [];
     if (json) {
-        const outcomeName = page.history.length === 0 ? "empty" : "history";
+        const outcomeName = reportedNothing(page) ? "empty" : "history";
         emitJson(ctx.stdout, "why", outcomeName, {
             target: {
                 path: local.path,
@@ -625,7 +681,7 @@ export async function why(ctx, argv, deps = {}) {
             // The page as the server sent it: notice, read marker, entries, coverage and `next`.
             page: outcome.document,
         });
-        return page.history.length === 0 ? EXIT.empty : EXIT.ok;
+        return reportedNothing(page) ? EXIT.empty : EXIT.ok;
     }
     return renderPage(ctx, page, WHY.heading(terminalSafe(targetText(local.path, target))), asked);
 }

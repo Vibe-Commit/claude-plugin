@@ -25,6 +25,7 @@ import { GRANTS_VERB_BODY_BYTES, planSync, syncGrants } from "./grants_sync.js";
 import { readPerClone } from "./machine_state.js";
 import { countPendingRevokes } from "./pending_revoke_file.js";
 import { ingestUrl } from "./post.js";
+import { boundIdentity } from "./upload_account.js";
 import { STATUS } from "./copy/index.js";
 import { wrap } from "./term.js";
 import { writeLines } from "./commands/context.js";
@@ -81,10 +82,16 @@ options = {}) {
                 disclosed = true;
             }
         }
+        // ⛔ ONE READ of the account record: the identity comes from the credential just loaded, or there is no sync (a switch in progress).
+        const identity = boundIdentity(ctx.home, { url, env: ctx.env }, load.credential);
+        if (identity === null)
+            return { kind: "skipped" };
         const result = await syncGrants(url, load.credential, consented, {
             fetch: deps.fetch,
             home: ctx.home,
             now: ctx.now,
+            identity,
+            env: ctx.env,
             timeoutMs: deps.timeoutMs,
             maxBodyBytes: GRANTS_VERB_BODY_BYTES,
         });

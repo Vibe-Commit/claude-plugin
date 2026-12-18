@@ -64,7 +64,7 @@ export const HELP = {
         // `-wal`/`-shm` journal files beside it, as any SQLite reader does, so the line claims only what is true.
         scan: "List the repositories coding agents have been used in on this machine. Uploads nothing and changes no setting.",
         // `D14`/`D15`. Offered by `connect` too. Asks first (default N) and says what it will not do.
-        backfill: "Upload earlier coding-agent sessions still on this machine, for the repositories you chose. Asks first in a terminal; no commit links.",
+        backfill: "Upload earlier coding-agent sessions still on this machine, for the repositories you chose. Asks first in a terminal. They arrive without the commit links of commits they made.",
         status: "Show whether capture is on for this repo, or for this machine outside a repo, and when it last succeeded.",
         // 4.15 (T15): the approved help line, verbatim. The same sentence as `HELP.short.off`.
         off: "Stop capturing a repository: this one, or one you name.",
@@ -386,6 +386,14 @@ export const STATUS = {
     },
     /** The line under a "not running" row. */
     uploadNotRunning: "It retries on your next agent turn.",
+    /** Commit records waiting to upload (the commit outbox), shown only when there is something to say about them. */
+    uploadCommits: (waiting, rejected, tagsDropped, dropped, retrying) => [
+        ...(waiting > 0 ? [`${waiting} commit ${waiting === 1 ? "record" : "records"} waiting to upload${retrying ? ", retrying" : ""}`] : []),
+        ...(rejected > 0 ? [`${rejected} refused by the server`] : []),
+        // A record the server could not take at all (a request-level refusal) leaves the queue for good: it is counted, never reported as uploaded.
+        ...(dropped > 0 ? [`${dropped} dropped, not uploaded`] : []),
+        ...(tagsDropped > 0 ? [`${tagsDropped} stored without line hashes`] : []),
+    ].join(", ") + ".",
     /** 0.7.0, D6 · 2A: why this repo is on. One row under `repo`, only inside a repo that is on. T17 (4.17): the label is `why on`. */
     basisLabel: "why on",
     /**
@@ -832,7 +840,7 @@ export const CONNECT = {
      * truth. Repairing the scope where a skimmer meets it; the heading itself is a
      * bigger copy change than this task was scoped for.
      */
-    consentCommits: "Not only the transcript. Commits you make while a session is recording are uploaded too: the commit ID, the branch name, the session it was linked to, how that link was made, and the path of every file the commit changed, as git lists them. The scrubber does not run on those paths. If you amend, rebase, or squash with git reset, the ID of the commit you replaced goes with them — that commit may never have left this machine, and git will eventually delete it from here. A squash made with git reset also sends a hash of the combined change.",
+    consentCommits: "Not only the transcript. Commits you make in this repository are uploaded too, whether or not a session is recording: the commit ID and its parents, when it was made, the ID of any agent session running when you committed, and the path of every file the commit changed, as git lists them. The scrubber does not run on those paths. A commit made while a session is recording also goes in that session's own commit record, with the branch name, the session it was linked to and how that link was made; a commit made with no session recording carries none of those. Each line a commit adds also goes as a short keyed hash, made on this machine with a key your account issues for this repository, so the server can match it with lines a session wrote; a line is measured after the spaces and tabs at its ends are trimmed, in Unicode characters (code points), and lines shorter than 10 or longer than 2,000 characters, or with fewer than 6 letters or digits, are not hashed; without a key from your account no line is hashed. A keyed hash of the checkout's folder path goes with a commit when you have a key, to tell checkouts apart; it cannot tell two machines with the same path apart, and a session that used more than one checkout of the repository sends none, so matching then falls back to your account, the file path and the line. A merge commit sends no paths, and a commit too large to send whole goes without its paths and line hashes. A commit in a shallow or partial clone sends no paths from this step and no line hashes, though a checkout hash may still go with it or with a merge. A recording session's own commit record still lists the paths its commits changed, except in a partial clone, where it lists none. If you amend, rebase, or squash with git reset, the ID of the commit you replaced goes with them — that commit may never have left this machine, and git will eventually delete it from here. A squash made with git reset also sends a hash of the combined change.",
     /** §10.2's first labelled link. Points at `HELP.docsUrl` — one definition. */
     consentDocsLabel: "Read the full list:",
     /**
@@ -1282,7 +1290,7 @@ export const BACKFILL = {
     /** T7 (4.9): the offer inside `connect`. The standalone `vibecommit backfill` keeps its own words (`offerHeading`, `question`, `declined`). */
     offerHeadingOptional: "Optional: upload earlier sessions too",
     /** T7 (4.9): the note inside `connect`: it says that answering No changes nothing about capture. */
-    uploadNoteOptional: ["They upload one at a time, without commit links.", "Capture is already on; answering No changes nothing about that."],
+    uploadNoteOptional: ["They upload one at a time, without the commit links of commits they made.", "Capture is already on; answering No changes nothing about that."],
     questionOptional: (sessions) => sessions === 1 ? "Upload this earlier session too? [y/N] " : `Upload these ${sessions} earlier sessions too? [y/N] `,
     /** T7 (4.9, D-NOUPLOAD): a true decline inside `connect`. It replaces "Nothing was uploaded", which was false after a test capture. */
     declinedOptional: (backfill) => `Skipped. Earlier sessions stay on this machine; run ${backfill} any time to upload them.`,
@@ -1315,7 +1323,7 @@ export const BACKFILL = {
     noReflogNote: (count, path) => count === 1
         ? `1 session in a clone with no reflog isn't uploaded: ${path}`
         : `${count} sessions in a clone with no reflog aren't uploaded: ${path}`,
-    uploadNote: ["They upload one at a time, the same way new sessions do, without", "commit links."],
+    uploadNote: ["They upload one at a time, the same way new sessions do, without the", "commit links of commits they made."],
     question: (sessions) => sessions === 1 ? "Upload this session now? [y/N] " : `Upload these ${sessions} sessions now? [y/N] `,
     /** A no. A completed consent flow (§13.7), not an error. */
     declined: (backfill) => `Nothing was uploaded. Run \`${backfill}\` any time.`,
@@ -1771,6 +1779,17 @@ export const WHY = {
     unprocessed: (n) => (n === 1 ? "1 older commit was not looked at." : `${n} older commits were not looked at.`),
     commitsCapped: (asked, total) => `Only the newest ${asked} of ${total} commits were asked about.`,
     moreHistory: "There is more history than one answer holds. Narrow the range to see the rest.",
+    /** Sessions the record links to these commits by evidence other than the commit itself (`contributions` on the page). Each row states its evidence; none says who wrote a line. */
+    contributionsHeading: "Other sessions linked to these commits:",
+    /** The stored role as the web words it: what the evidence shows, never who built the commit. A role this build does not know is printed as the server wrote it. */
+    contributionTier: (role, tier, hops) => {
+        const label = { built: "wrote lines", planned: "wrote a file", orchestrated: "handed off", read: "read", reviewed: "reviewed", review_feedback: "review findings" }[role] ?? role;
+        return tier === "traced" ? `${label} · traced${hops > 0 ? `, ${hops} ${hops === 1 ? "hop" : "hops"}` : ""}` : `${label} · direct`;
+    },
+    /** Shown when the evidence is about another commit than the one listed (a rewrite or a merged pull request was followed). */
+    contributionFoundAt: (sha) => `Found through ${sha}:`,
+    contributionsCut: "The search for linked sessions was cut short, so this list may be missing some.",
+    contributionsMore: (n) => `${n} more linked ${n === 1 ? "session" : "sessions"} not shown.`,
     /** The page's read marker, printed last. */
     readMarker: (id) => `read ${id}`,
     /** Exit 4: the commits were asked about and no conversation is recorded for any of them. */
@@ -2480,6 +2499,16 @@ export const DEVICE = {
  * @vibe-commit/capture@latest" is 82 columns before the indent, and §13.4 caps every line at 80. The
  * command stays the LAST line either way, which is the point of 13A.
  */
+/**
+ * The one-time notice that existing grants now cover more (D33). No prompt and no rerun: the CLI never halts. It says what is sent, and how to turn it off.
+ * Claims that this copy makes are checked in the claims sweep, not here.
+ */
+export const COMMIT_SCOPE_NOTICE = {
+    heading: "This version sends more for the repositories you have already granted.",
+    body: "It uploads commits you make there, not only commits made while a session was recording: the commit ID and its parents, the IDs of agent sessions running when you committed and the paths it changed, with a keyed hash of each line it adds and of the checkout's folder path once your account has issued a key. Merges, shallow and partial clones and very large commits send fewer of these.",
+    off: "To stop it for a repository:",
+    offCommand: "vibecommit off owner/repo",
+};
 export const UPDATE = {
     npm: (latest, current) => `capture ${latest} is available (you have ${current}):`,
     npmCommand: "npm i -g @vibe-commit/capture@latest",

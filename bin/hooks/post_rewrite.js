@@ -36,16 +36,24 @@
  * as there, **NO SPAWN BUDGET IS ARMED** — `spawn_budget.ts` is opt-in and only
  * `runHook` arms it, so the probes here take their own ceilings. This is git's
  * process, not the 5s Claude Code hook path.
+ *
+ * ## ⭐ THE OBSERVATION STEP (contribution links, D18)
+ *
+ * Right after the consent gate, and before any session is looked for, the pairs git reported are written to the account's commit outbox (`commit_observation.ts`,
+ * `observeRewrite`), so a rewrite arrives at the server whether or not a session is live. It is an independent step in its own try: the spool write below never
+ * knows it ran, and it makes no network call. The rules it runs under are `post_commit.ts`'s header.
  */
 import { EXIT } from "../exit.js";
 import { committingSession } from "../agents/registry.js";
 import { isCaptureAllowed } from "../consent.js";
-import { gitProbe, onceRepoSlug } from "../git.js";
+import { onceRepoSlug, rebaseInProgress } from "../git.js";
+import { observeRewrite } from "../commit_observation.js";
+import { wakeUploader } from "../uploader_wake.js";
+import { observedShas } from "../commit_outbox.js";
+import { identityOfEnv } from "../line_keys.js";
 import { readAncestry } from "../process_ancestry.js";
 import { resolveProjectKeys } from "../project.js";
 import { activeSessionFor, appendRewrites, collapseObservedIntermediates, isFullSha, readPending, readSpool, recordRebaseAmends, takeRebaseAmends, } from "../spool.js";
-import { existsSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
 /**
  * Record the rewrite that just happened, or do nothing.
  *
@@ -106,6 +114,21 @@ export function observeRewrites(ctx) {
     // The scratch is CONSUMED by the first `rebase` fire that sees it, whatever happens next, so a
     // leftover can never wait around for an unrelated rebase.
     const amends = ctx.kind === "rebase" ? takeRebaseAmends(ctx.home, toplevel) : [];
+    // ⭐ THE SAME INDEPENDENT STEP `post-commit` has (D18): the pairs git reported go to the outbox whether or not a session is live, so a rewrite arrives without one. It runs right after the
+    // consent gate and BEFORE the session ladder below, in its own try, so nothing the ladder does can skip it, and nothing below knows it ran. It makes no network call and reads no outbox
+    // record: ⛔ the squash intermediates `post-commit` observed are collapsed onto the final commit with the bounded record of the shas this account observed (`observedShas`, 14 days), which
+    // does not depend on whether an intermediate has been delivered since or whether any session is live (`TODOS[169]`'s rule).
+    try {
+        const identity = identityOfEnv(ctx.home, ctx.env);
+        const observed = identity === null ? new Set() : observedShas(ctx.home, identity, Date.now());
+        const all = [...pairs, ...collapseObservedIntermediates(amends, pairs, observed)];
+        const written = (ctx.observation ?? observeRewrite)({ home: ctx.home, env: ctx.env, toplevel, consent: keys.consent, slug: slugOf }, all);
+        if (typeof written === "number" ? written > 0 : written !== null && written !== undefined)
+            wakeUploader(ctx.selfPath, ctx.home, ctx.env);
+    }
+    catch {
+        // silence is the contract
+    }
     // ⚠ THE SESSION BUCKET, AND THE RUNG IS DELIBERATELY NOT CONSULTED. A pair
     // asserts a relation between two SHAs — `A was rewritten to B` — and claims
     // nothing about who did it, so there is no attribution to be wrong about and
@@ -124,32 +147,8 @@ export function observeRewrites(ctx) {
     if (amends.length === 0)
         return appendRewrites(ctx.home, key, pairs);
     // The shas `post-commit` observed for this session — in the spool, or still pending on a first turn.
-    const observedShas = new Set([...readSpool(ctx.home, key), ...readPending(ctx.home, key)].map((e) => e.sha));
-    return appendRewrites(ctx.home, key, [...pairs, ...collapseObservedIntermediates(amends, pairs, observedShas)]);
-}
-/**
- * Is a rebase running right now?
- *
- * ⛔ **THE PATH COMES FROM GIT, NOT FROM JOINING `.git` ONTO THE TOPLEVEL.** A
- * linked worktree's rebase state is its own and does not live in the main clone's
- * git dir, and `--git-common-dir`'s answer is relative in a main clone and
- * absolute in a worktree (`M3`, D184 §8) — a hand-built path is right in exactly
- * one of those shapes. `--git-path` answers for the shape it is actually in, and
- * is resolved against `dir` because that is the directory git ran in.
- *
- * ⚠ A probe failure resolves to FALSE — *not in a rebase* — which is the arm that
- * RECORDS the pair. That is the correct direction here: the cost of a false
- * negative is one extra pair that dedup or the server's own self-pair drop will
- * handle, while a false positive silently discards a real `--amend`.
- */
-function rebaseInProgress(dir) {
-    const out = gitProbe(dir, ["rev-parse", "--git-path", "rebase-merge"]);
-    if (out === null)
-        return false;
-    const path = out.trim();
-    if (path === "")
-        return false;
-    return existsSync(isAbsolute(path) ? path : join(dir, path));
+    const spooled = new Set([...readSpool(ctx.home, key), ...readPending(ctx.home, key)].map((e) => e.sha));
+    return appendRewrites(ctx.home, key, [...pairs, ...collapseObservedIntermediates(amends, pairs, spooled)]);
 }
 /**
  * `<ancestor> <successor>` per line, whitespace-separated.

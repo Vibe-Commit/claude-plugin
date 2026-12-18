@@ -32,6 +32,7 @@ import { agentsNamed, bareTokens, checkArgs, flagValue, isCheckedVerb, orList, r
 import { auth } from "./commands/auth.js";
 import { browserCredential } from "./commands/browser_credential.js";
 import { updateNudge } from "./update_nudge.js";
+import { commitScopeNotice } from "./commit_scope_notice.js";
 import { connect } from "./commands/connect.js";
 import { erase } from "./commands/erase.js";
 import { finalize } from "./commands/finalize.js";
@@ -312,6 +313,10 @@ async function main(argv) {
         !argv.includes("--json") &&
         !argv.includes("--help") &&
         !argv.includes("-h")) {
+        // D33: the one-time notice that existing grants cover more now. Before the nudge, so an update line stays last.
+        const notice = commitScopeNotice(ctx, verb);
+        if (notice.length > 0)
+            process.stdout.write(`${notice.join("\n")}\n`);
         const lines = await updateNudge(ctx);
         if (lines.length > 0)
             process.stdout.write(`${lines.join("\n")}\n`);
