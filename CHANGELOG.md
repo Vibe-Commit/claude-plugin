@@ -2,6 +2,14 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.7]
+
+### Changed
+
+- **The bundled client is capture 0.22.0.** Each repository gets its own CodeRabbit connection, with its own
+  token and Review scope. `integrations disconnect coderabbit` takes one `--repo`, and `--scope-removed` is
+  gone. See the capture client's README, in the section "One CodeRabbit connection per repository (0.22.0)".
+
 ## [1.1.6]
 
 ### Changed
