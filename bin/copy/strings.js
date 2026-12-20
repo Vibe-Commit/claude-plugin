@@ -42,7 +42,7 @@ export const HELP = {
         off: "Stop capturing a repository: this one, or one you name.",
         erase: "Erase a recorded session, or cancel an erase that is waiting.",
         machines: "List what is signed in to your account, and end a sign-in.",
-        integrations: "Connect GitHub Copilot or CodeRabbit so it can read the record in a review.",
+        integrations: "Set up GitHub Copilot or CodeRabbit to read the record in a review.",
         finalize: "Close a finished session so its last commits can be recorded.",
     },
     /** The top-level help's two channel lines (CEO-13): the command is passed through `channelCommand`, so a plugin install prints its own. */
@@ -195,11 +195,10 @@ export const HELP = {
         },
         integrations: {
             usage: "vibecommit integrations [connect <bot> | check copilot | disconnect <bot>] [--repo owner/name]",
-            note: "A bot is copilot or coderabbit. connect makes a token and sets the bot up, and never prints the token. CodeRabbit needs CODERABBIT_API_KEY. Copilot needs gh 2.93.0 or later. Nothing here has been tried against a live bot.",
+            note: "A bot is copilot or coderabbit. connect makes a token and sets the bot up, and never prints the token. Each CodeRabbit repository gets its own connection and token. CodeRabbit needs CODERABBIT_API_KEY. Copilot needs gh 2.93.0 or later. Nothing here has been tried against a live bot.",
             options: [
-                ["--repo", "The repository, as owner/name. Copilot takes one. CodeRabbit takes up to 10 at a time, one --repo each, all in one GitHub account. Run it again to add more."],
+                ["--repo", "The repository, as owner/name. Copilot takes one. CodeRabbit takes up to 10 at a time, one --repo each, all in one GitHub account. disconnect takes one."],
                 ["--renew", "With connect: put in a new token, ending the old one at once."],
-                ["--scope-removed", "With disconnect coderabbit --repo: also record that the repository is out of CodeRabbit's Review scope."],
             ],
             exits: [
                 ["0", "Done, listed, or declined at the question."],

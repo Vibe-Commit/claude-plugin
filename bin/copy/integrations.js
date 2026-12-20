@@ -7,13 +7,13 @@
 export const INTEGRATIONS = {
     // --- the notice (D232): what the bot can read and who receives it ---
     noticeCopilot: (repos) => `GitHub Copilot will be able to read every conversation linked to ${repos}. A session that worked in several repositories is linked to each, so it can include prompts about the others. The text goes to GitHub and its model providers, which includes Copilot's coding agent. What Copilot writes on GitHub can be read by everyone who can read the pull request.`,
-    noticeCodeRabbit: (repos) => `CodeRabbit will be able to read every conversation linked to ${repos}. A session that worked in several repositories is linked to each, so it can include prompts about the others. The text goes to CodeRabbit and its model providers. What CodeRabbit writes on GitHub can be read by everyone who can read the pull request. Anyone who can comment on one of these repositories can ask CodeRabbit about all of them.`,
+    noticeCodeRabbit: (repos) => `CodeRabbit will be able to read every conversation linked to ${repos}. A session that worked in several repositories is linked to each, so it can include prompts about the others. The text goes to CodeRabbit and its model providers. What CodeRabbit writes on GitHub can be read by everyone who can read the pull request. Each repository gets its own connection, which reads only that repository. Your CodeRabbit Review scopes decide where CodeRabbit uses a connection, and anyone who can comment there can ask CodeRabbit about its repository.`,
     question: "Connect it? [y/N]",
     declined: "Nothing was connected.",
     // --- the list ---
     none: "No repository is connected yet.",
     botName: (bot) => (bot === "copilot" ? "GitHub Copilot" : "CodeRabbit"),
-    repositoriesLine: (list) => `Repositories: ${list}`,
+    repositoriesLine: (list, many) => `${many ? "Repositories" : "Repository"}: ${list}`,
     waiting: (date) => `Waiting · Connected ${date}. No review has read it yet`,
     working: (what, ago) => `Working · Read ${what} ${ago}`,
     readPullRequest: (n) => `#${n}`,
@@ -25,12 +25,10 @@ export const INTEGRATIONS = {
     skillBranchBusyAfterDisconnect: (branch) => `The branch ${branch} holds changes to other files, so it was left alone. Delete or merge it, then remove the VibeCommit section from the review skill by hand.`,
     skillOtherWayWhy: (url) => `A pull request from the skill branch goes the other way: ${url}. Close it first.`,
     stopped: (repo, why) => `Stopped · ${repo} ${why}`,
-    // `why` already ends with a full stop.
-    paused: (repo, why) => `Paused · ${repo} ${why} CodeRabbit can't read any repository until it is removed here and from its Review scope, and you have confirmed that.`,
-    pausedWaiting: (list, many) => `Paused · Removed here, and waiting for you to confirm that ${many ? "they" : "it"} also left CodeRabbit's Review scope: ${list}.`,
-    confirmWith: "To confirm, run:",
+    // `why` already ends with a full stop. A CodeRabbit connection is one repository's, so only that repository stops, and it resumes by itself.
+    paused: (repo, why) => `Paused · ${repo} ${why} CodeRabbit can't read it until that changes.`,
+    pausedMoved: (repo) => `Paused · ${repo} moved to another GitHub account. Disconnect it, then connect it again.`,
     accessEnds: (date) => `Access ends ${date}`,
-    waitingOnScope: (list) => `Removed here, Review scope not confirmed: ${list}`,
     why: {
         public: "isn't private any more.",
         not_covered: "isn't covered by the GitHub App any more.",
@@ -42,7 +40,14 @@ export const INTEGRATIONS = {
     // --- connect ---
     connected: (bot, repos) => `${bot} is connected to ${repos}.`,
     renewed: (bot) => `${bot} has a new token. The old one has stopped working.`,
-    repositoryAdded: (repos) => `Added ${repos} to the CodeRabbit connection. It keeps its token.`,
+    renewedFor: (bot, repo) => `${bot} has a new token for ${repo}. The old one has stopped working.`,
+    alreadyConnectedTo: (bot, repo) => `${bot} was already connected to ${repo}. Nothing changed.`,
+    notTried: (list) => `Not tried: ${list}. To connect them, run:`,
+    movedWhy: "It is under another GitHub account than its connection was made for. Nothing was changed.",
+    movedFix: "Disconnect it, then connect it again under the name it has now:",
+    renamedWhy: (now) => `The connection made under this name is for ${now} now. Nothing was changed.`,
+    renamedFix: "To disconnect that one:",
+    serverNameChangedWhy: "The server gave the connection another name than it did a moment ago, so nothing was sent to CodeRabbit.",
     alreadyConnected: (bot) => `${bot} was already connected. Nothing changed.`,
     secretSet: (name) => `Saved the secret ${name} in the repository's Agents secrets.`,
     secretPresent: (name) => `The secret ${name} is still there.`,
@@ -58,20 +63,17 @@ export const INTEGRATIONS = {
     checkSecretMissing: (name) => `The secret ${name} is not there. Run connect again with --renew to make a new token.`,
     checkSecretUnknown: (name) => `Couldn't check whether the secret ${name} is there.`,
     checkNotConnected: (repo) => `${repo} isn't connected to GitHub Copilot.`,
-    coderabbitCreated: "Created the connection in CodeRabbit.",
-    coderabbitUpdated: "Put the new token in CodeRabbit's connection.",
+    coderabbitCreated: (name) => `Created the connection ${name} in CodeRabbit.`,
+    coderabbitUpdated: (name) => `Put the new token in CodeRabbit's connection ${name}.`,
     stepsLead: "Left for a person:",
     step: (n, text) => `${n}. ${text}`,
     rerunLead: "To finish, run:",
     // --- disconnect ---
     disconnected: (bot, repos) => `${bot} can no longer read ${repos}. The token has ended.`,
-    repositoryRemoved: (repo) => `Removed ${repo} from the CodeRabbit connection.`,
     alreadyEnded: "It was already disconnected.",
     secretDeleted: (name) => `Deleted the secret ${name}.`,
     skillRemovalOpened: (url) => `Opened a pull request that removes the review skill section: ${url}`,
     coderabbitDeleted: "Deleted the connection in CodeRabbit.",
-    scopeConfirmed: "Recorded that it is out of CodeRabbit's Review scope.",
-    scopeStillWaiting: "Once it is out of CodeRabbit's Review scope, confirm it with:",
     leftLead: "Left for a person:",
     // --- failures ---
     unavailableWhat: "Review integrations aren't available for this organization yet.",
@@ -83,12 +85,16 @@ export const INTEGRATIONS = {
         not_covered: "The GitHub App doesn't cover it.",
         unconfirmed: "The GitHub App hasn't confirmed that it is private lately.",
         other_account: "It is under another GitHub account now. Point git's origin at the new address. VibeCommit takes the new name from the next session captured there. Then run it again with the new name.",
+        name_in_use: "Another repository in this organization has a VibeCommit connection under this name, usually one renamed since. Disconnect that connection first: CodeRabbit can't read that repository's record from then until it is connected again.",
+        upgrade_required: "This version of the command is too old to connect CodeRabbit. Update the command, then run it again.",
     },
-    differentAccountsWhat: "A CodeRabbit connection covers one GitHub account. These repositories belong to more than one.",
+    differentAccountsWhat: "One run connects repositories of one GitHub account, because it uses one CodeRabbit API key. These belong to more than one.",
+    rateLimitedWhat: "The VibeCommit server is limiting how often you can do this.",
+    rateLimitedWhy: "Nothing was changed. Wait, then run it again.",
+    ranSummary: (done, not) => `${done === "" ? "None was connected." : `Connected: ${done}.`} Not connected: ${not}.`,
     githubUnavailableWhat: "GitHub couldn't be asked, so nothing was connected.",
     againFix: "Run it again:",
     notConnectedWhat: (repo) => `${repo} isn't connected.`,
-    noConnectionWhat: "There is no CodeRabbit connection to change.",
     ghMissingWhat: "The GitHub command line, gh, isn't on this machine.",
     ghOldWhat: (have) => `Your gh${have === null ? "" : ` (${have})`} can't write Agents secrets.`,
     ghOldWhy: "That needs gh 2.93.0 or later. Nothing was connected.",
@@ -97,15 +103,18 @@ export const INTEGRATIONS = {
     ghNoAdminWhy: "gh was left as it was. Nothing was connected.",
     ghNoAdminFix: "Sign in to gh with an admin account, then run it again:",
     keyNeededWhat: "CodeRabbit needs an API key to make the connection.",
-    keyNeededWhy: "Set CODERABBIT_API_KEY to a CodeRabbit API key of type User, made by someone whose role may manage connections (workspace_integration_management:write and :delete), and run the command again. The key is used for these requests only. It is never stored or printed. Nothing was connected.",
+    keyNeededHow: "Set CODERABBIT_API_KEY to a CodeRabbit API key of type User, made by someone whose role may manage connections (workspace_integration_management:write and :delete), and run the command again. The key is used for these requests only. It is never stored or printed.",
+    get keyNeededWhy() {
+        return `${this.keyNeededHow} Nothing was connected.`;
+    },
     stepFailedWhat: (step) => `Could not ${step}.`,
     stepFailedUndone: "The new token was ended and nothing is left connected.",
     stepFailedRenew: "The new token is not in place, and the old one has already stopped working.",
     tokenPlaced: "The new token is saved in the repository's secrets. Only this step is left.",
     stepFailedSecretLeft: (name) => `The new token was ended, so it no longer works. The Agents secret ${name} is still in the repository: delete it in the repository's settings, or run it again, which replaces it.`,
     notUndone: "The new token could not be ended.",
-    endThenRunFix: "End the new token first, once for each repository, then run it again:",
-    endFix: "End the new token, once for each repository:",
+    endThenRunFix: "End the new token first, then run it again:",
+    endFix: "End the new token:",
     stepFailedFix: "Run it again:",
     stepSecret: "save the secret in the repository",
     stepCheckSecret: "check that the secret is in the repository",
@@ -128,47 +137,53 @@ export const INTEGRATIONS = {
     keyAccountWhyUnknown: "CodeRabbit didn't say which GitHub account it is for, refused the key, gave no answer, or the key isn't of type User. Nothing was connected.",
     keyMovedWhy: (owner, account) => `VibeCommit has these repositories under ${account} now, not ${owner}. The key is for ${owner}, so nothing was sent to CodeRabbit. Point git's origin at the new address. VibeCommit takes the new name from the next session captured there. Then run it again with the new name and a key made in ${account}'s CodeRabbit organization.`,
     keyAccountFix: (owner) => `Use a key made in ${owner}'s CodeRabbit organization, then run it again:`,
-    coderabbitNotOursElsewhereWhat: (owner, accounts) => `CodeRabbit already has a connection named VibeCommit for ${accounts}, not ${owner}.`,
-    coderabbitNotOursElsewhereWhy: "It is that account's, so it was left alone and nothing was connected. Leave it. The By hand steps on the website, under Settings, Integrations, CodeRabbit, are the other way, and they don't use a key.",
-    coderabbitAlsoElsewhere: (accounts) => `Another one is for ${accounts}: leave that one.`,
-    coderabbitNotOursWhat: (owner) => `CodeRabbit already has a connection named VibeCommit that this command didn't make for ${owner}.`,
+    coderabbitNotOursWhat: (name, repo) => `CodeRabbit already has a connection named ${name} that this command can't replace for ${repo}.`,
+    coderabbitNotOursElsewhereWhy: (others, page) => `It is marked for ${others}, so it was left alone and nothing was connected. Leave it. The By hand steps on the website are the other way, and they don't use a key: ${page}`,
+    coderabbitAlsoElsewhere: (others) => `Another one is marked for ${others}: leave that one.`,
     coderabbitNotOursWhy: "It has no mark from this command, so it was made by hand. It was left as it is. Nothing was connected.",
+    coderabbitInUseWhy: (holder) => `It is the connection for ${holder}, which was made under this name before it was renamed. It was left alone and nothing was connected. Disconnecting ${holder} stops CodeRabbit reading its record until it is connected again under that name.`,
+    coderabbitInUseFix: "Disconnect that one first:",
+    coderabbitNotCheckedList: "It wasn't checked that the connection is still in CodeRabbit: its list couldn't be read. If it isn't there, run:",
+    coderabbitEarlierWhy: (ids, page) => `It is marked for VibeCommit connection ${ids}, not this one, so it was left alone. It may be an earlier one, or another VibeCommit organization's for this repository. Delete it on CodeRabbit's connections page only if no VibeCommit organization you use still has that connection. The Integrations page of each shows what is connected: ${page}`,
+    coderabbitEarlierFix: "Once it is gone, run it again:",
+    coderabbitNoneHere: (repo, name, others, page) => `CodeRabbit has no connection for ${repo} here: the one named ${name} is for ${others}. Leave it. The By hand steps on the website are the other way, and they don't use a key: ${page}`,
+    disconnectEarlier: (name, ids, page) => `The connection ${name} in CodeRabbit is marked for VibeCommit connection ${ids}, not this one, so it was not deleted. It may be an earlier one, or another VibeCommit organization's. Delete it, and take it out of its Review scope, only if no VibeCommit organization you use still has that connection. The Integrations page of each shows what is connected: ${page}`,
+    severalWhat: (repo) => `More than one CodeRabbit connection lists ${repo}.`,
+    severalWhy: (list, page) => `They are for ${list}. Nothing was changed. Disconnect the one you mean on the website: ${page}`,
+    disconnectInUse: (name, holder) => `The connection ${name} in CodeRabbit is the one for ${holder}, so it was not deleted. Leave it.`,
+    coderabbitTwoWhy: "Two connections of that name carry this command's mark for this connection, so neither was changed. Nothing was connected.",
     coderabbitNotOursFix: "Delete it on CodeRabbit's connections page, then run it again:",
     coderabbitBeforeNoAnswer: "It gave no answer. Nothing was connected.",
     coderabbitBeforeRefused: (status) => `It answered ${status}. Nothing was connected.`,
-    /**
-     * CodeRabbit answered 401 or 403 before anything was made there: what a person can do. Only the status is CodeRabbit's. A 401 is a key it didn't
-     * accept (missing, unknown, deleted or expired), so the owner's role and GitHub link don't help there; they are for a 403. `askedForAccount`: the
-     * refusal was the first question, which is also what a key of CodeRabbit's EU region gets. The address is last, so nothing runs into it.
-     */
-    coderabbitDenied: (status, page, askedForAccount) => {
+    /** What a person can do about a 401 or 403. A 401 is a key CodeRabbit didn't accept (missing, unknown, deleted or expired), so the owner's role and GitHub link don't help there; they are for a 403. */
+    coderabbitDeniedTodo: (status, page, askedForAccount) => {
         const todo = status === 401
             ? "CodeRabbit didn't accept the key. Check that it is of type User, that it was copied whole and that it is still listed on CodeRabbit's API keys page."
             : "Check that the key is of type User and that its owner is an admin of the CodeRabbit organization. Reconnect GitHub on CodeRabbit's API keys page.";
         const eu = askedForAccount ? "Accounts in CodeRabbit's EU region have their own address and can't use this command. " : "";
-        return `It answered ${status}. Nothing was connected. ${todo} ${eu}If it still refuses, connect By hand on the website, which needs no key: ${page}`;
+        // The address is last, so nothing runs into it.
+        return `${todo} ${eu}If it still refuses, connect By hand on the website, which needs no key: ${page}`;
+    },
+    /**
+     * CodeRabbit answered 401 or 403 before anything was made there. Only the status is CodeRabbit's. `askedForAccount`: the refusal was the first
+     * question, which is also what a key of CodeRabbit's EU region gets.
+     */
+    coderabbitDenied(status, page, askedForAccount) {
+        return `It answered ${status}. Nothing was connected. ${this.coderabbitDeniedTodo(status, page, askedForAccount)}`;
     },
     disconnectKeyAccount: (owner) => `The CodeRabbit API key isn't confirmed to be for ${owner}, so nothing was deleted in CodeRabbit.`,
-    disconnectNotMarked: "The connection named VibeCommit in CodeRabbit has no mark from this command, so it was not deleted.",
-    disconnectNotMarkedAlso: "Another has no mark from this command, so it was not deleted either.",
-    disconnectMarkedElsewhere: (accounts) => `The connection named VibeCommit in CodeRabbit is marked for ${accounts}, not as this one, so it was left alone. Leave it.`,
-    changedAccount: (account) => `This is the CodeRabbit connection for the GitHub account ${account}.`,
-    notWaitingWhat: (repo) => `${repo} isn't waiting for a confirmation.`,
-    notWaitingWhy: "More than one CodeRabbit connection is listed, and none has it waiting, so nothing was changed.",
+    disconnectNotMarked: (name) => `The connection ${name} in CodeRabbit isn't marked as this one by this command, so it was not deleted.`,
+    disconnectMarkedElsewhere: (name, others) => `The connection ${name} in CodeRabbit is marked for ${others}, not as this one, so it was left alone. Leave it.`,
     seeWhatIsLeft: "See what is left:",
     lostUnreachableWhat: "The VibeCommit server could not be reached.",
     lostFailedWhat: "The VibeCommit server could not answer.",
     lostWhy: "It may or may not have been done.",
-    moreThanOneWhat: (accounts) => `There is more than one CodeRabbit connection: ${accounts}.`,
-    moreThanOneWhy: "Name the one to disconnect by a repository of it. Run it once for each of its repositories, with --repo owner/name.",
     coderabbitFailedWhat: "CodeRabbit didn't take the connection.",
-    coderabbitNoAnswerNew: "It gave no answer, so a connection named VibeCommit may have been made there. If you find one with a token that no longer works, delete it in CodeRabbit's connections page.",
+    coderabbitNoAnswerNew: (name) => `It gave no answer, so a connection named ${name} may have been made there. If you find one with a token that no longer works, delete it in CodeRabbit's connections page.`,
     coderabbitNoAnswerRenew: "It gave no answer, so its connection may not have the new token.",
-    coderabbitCannotTell: "It can't be told whether the VibeCommit connection in CodeRabbit is this one: it was made by hand.",
-    coderabbitNoneForOwner: (owner) => `CodeRabbit has no connection for ${owner} here. To make one, run:`,
-    coderabbitMissingWhyAdded: "The repository was added, but CodeRabbit has no connection named VibeCommit at our address. A new token will make one.",
+    coderabbitCannotTell: (name) => `It can't be told whether the connection ${name} in CodeRabbit is this one: it was made by hand.`,
     coderabbitMissingWhat: "The connection isn't in CodeRabbit.",
-    coderabbitMissingWhy: "VibeCommit says it is connected, but CodeRabbit has no connection named VibeCommit at our address. A new token will make one.",
+    coderabbitMissingWhy: (repo, name) => `VibeCommit says ${repo} is connected, but CodeRabbit has no connection of this command's named ${name} at our address. A new token will make one.`,
     coderabbitNotChecked: "It wasn't checked that the connection is still in CodeRabbit: CODERABBIT_API_KEY isn't set. If it isn't there, run:",
     coderabbitNotCheckedKey: (owner) => `It wasn't checked that the connection is still in CodeRabbit: the key isn't confirmed to be for ${owner}, and nothing was sent to CodeRabbit for it. If it isn't there, run:`,
     coderabbitRefusedWhy: (status) => `It answered ${status}.`,
@@ -188,7 +203,7 @@ export const INTEGRATIONS = {
         list: "vibecommit integrations",
         connect: (bot, repos, flags) => `vibecommit integrations connect ${bot} ${repos.map((r) => `--repo ${r}`).join(" ")}${flags}`,
         check: (repo) => `vibecommit integrations check copilot --repo ${repo}`,
-        disconnect: (bot, repo, flags) => `vibecommit integrations disconnect ${bot}${repo === null ? "" : ` --repo ${repo}`}${flags}`,
+        disconnect: (bot, repo) => `vibecommit integrations disconnect ${bot} --repo ${repo}`,
     },
 };
 //# sourceMappingURL=integrations.js.map

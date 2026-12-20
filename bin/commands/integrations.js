@@ -6,8 +6,10 @@
  *   integrations connect coderabbit --repo owner/name [--repo owner/other] [--renew]
  *   integrations check copilot --repo owner/name
  *   integrations disconnect copilot --repo owner/name
- *   integrations disconnect coderabbit [--repo owner/name] [--scope-removed]
+ *   integrations disconnect coderabbit --repo owner/name
  *
+ * ⛔ CODERABBIT HAS ONE CONNECTION PER REPOSITORY, each with its own token and its own saved connection in CodeRabbit. Several `--repo` are done one
+ *   after another: one that fails leaves the ones before it connected, and a failure they would all share stops the run and names what wasn't tried.
  * ⛔ AN AGENT CAN RUN IT END TO END. No terminal is needed and nothing stops to ask. At a terminal it shows what the bot can read and who
  *   receives it and asks, with no as the default (D232). Without one it prints the same notice and goes on.
  * ⛔ THE TOKEN IS NEVER PRINTED. The server returns it once; it goes to `gh` on standard input (Copilot) or into one request to CodeRabbit, and
@@ -32,14 +34,14 @@ import { renderVerbHelp } from "../verb_help.js";
 import { shownToken } from "../args.js";
 import { accountOf, codeRabbit, codeRabbitBase, pickConnection } from "../integrations/coderabbit.js";
 import { adminAccount, changeSkill, copilotMcpConfiguration, deleteSecret, ghRunner, ghSupport, openSkillPullRequest, secretPresent, SKILL_BRANCH, setSecret, skillInstalled } from "../integrations/gh.js";
-import { parseConnection, parseConnections, parseSetup } from "../integrations/setup.js";
+import { parseConnection, parseConnections, parseRepoSetup, parseSetup } from "../integrations/setup.js";
 import { failAccount, noAnswer as noAnswerWith, requestAccount, saysYes } from "./account_request.js";
 import { writeLines } from "./context.js";
-/** The statuses the review routes use for their own refusals (400 bad request, 409 a repository that can't be connected, 503 GitHub). */
-const ALSO = [400, 409, 503];
+/** The statuses the review routes use for their own refusals (400 bad request, 409 a repository that can't be connected, 429 too often, 503 GitHub). */
+const ALSO = [400, 409, 429, 503];
 const TOKEN_SHAPE = /^vcrb_[A-Za-z0-9_-]{43}$/;
 const SLUG = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
-/** CodeRabbit's server takes at most this many repositories on one connection. */
+/** The most CodeRabbit repositories one run names: each is a request of its own, with its own GitHub checks. */
 const MAX_CODERABBIT_REPOS = 10;
 /** What a usage error may repeat of a stray argument: a word the command knows, or the shape of a flag. Anything else could be a key someone pasted. */
 const KNOWN_WORDS = new Set(["connect", "check", "disconnect", "copilot", "coderabbit", "list"]);
@@ -58,13 +60,10 @@ function parse(argv) {
     const repos = [];
     const bare = [];
     let renew = false;
-    let scopeRemoved = false;
     for (let i = 0; i < argv.length; i += 1) {
         const a = argv[i];
         if (a === "--renew")
             renew = true;
-        else if (a === "--scope-removed")
-            scopeRemoved = true;
         else if (a === "--repo")
             repos.push(argv[(i += 1)] ?? "");
         else if (a.startsWith("--repo="))
@@ -79,17 +78,14 @@ function parse(argv) {
     if (extra.length > 0)
         return { what: T.usageWhat(shownArgument(extra[0])), why: T.usageWhy };
     if (verb === undefined)
-        return repos.length > 0 || renew || scopeRemoved ? { what: T.usageWhat(repos[0] !== undefined ? shownRepo(repos[0]) : renew ? "--renew" : "--scope-removed"), why: T.usageWhy } : { verb: "list" };
+        return repos.length > 0 || renew ? { what: T.usageWhat(repos[0] !== undefined ? shownRepo(repos[0]) : "--renew"), why: T.usageWhy } : { verb: "list" };
     if (verb !== "connect" && verb !== "check" && verb !== "disconnect")
         return { what: T.usageWhat(shownArgument(verb)), why: T.usageWhy };
     if (bot !== "copilot" && bot !== "coderabbit")
         return { what: T.needsBotWhat, why: null };
-    // A flag that does nothing for this command is a mistake, found before any request: `--renew` is for `connect`, `--scope-removed` for
-    // `disconnect coderabbit --repo`.
+    // A flag that does nothing for this command is a mistake, found before any request: `--renew` is for `connect`.
     if (renew && verb !== "connect")
         return { what: T.flagNotHereWhat("--renew"), why: T.flagNotHereWhy("--renew", "connect") };
-    if (scopeRemoved && !(verb === "disconnect" && bot === "coderabbit" && repos.length === 1))
-        return { what: T.flagNotHereWhat("--scope-removed"), why: T.flagNotHereWhy("--scope-removed", "disconnect coderabbit --repo owner/name") };
     if (verb === "check")
         return bot !== "copilot" ? { what: T.checkCopilotOnlyWhat, why: null } : repos.length !== 1 ? { what: T.needsRepoWhat, why: null } : { verb, repo: repos[0] };
     if (verb === "connect") {
@@ -97,15 +93,17 @@ function parse(argv) {
             return { what: T.needsRepoWhat, why: null };
         if (bot === "copilot" && repos.length !== 1)
             return { what: T.copilotOneRepoWhat, why: null };
-        if (new Set(repos).size > MAX_CODERABBIT_REPOS)
+        // GitHub's names are one name in any case.
+        const named = [...new Map(repos.map((r) => [r.toLowerCase(), r])).values()];
+        if (named.length > MAX_CODERABBIT_REPOS)
             return { what: T.tooManyReposWhat(MAX_CODERABBIT_REPOS), why: null };
-        return { verb, bot, repos: [...new Set(repos)], renew };
+        return { verb, bot, repos: named, renew };
     }
-    if (bot === "copilot" && repos.length !== 1)
+    if (repos.length === 0 || (bot === "copilot" && repos.length !== 1))
         return { what: T.needsRepoWhat, why: null };
     if (repos.length > 1)
         return { what: T.usageWhat(shownRepo(repos[1])), why: T.usageWhy };
-    return { verb, bot, repo: repos[0] ?? null, scopeRemoved };
+    return { verb, bot, repo: repos[0] };
 }
 export async function integrations(ctx, argv, deps) {
     if (argv.includes("--help") || argv.includes("-h")) {
@@ -125,7 +123,7 @@ export async function integrations(ctx, argv, deps) {
         case "check":
             return await run.check(parsed.repo);
         case "disconnect":
-            return await run.disconnect(parsed.bot, parsed.repo, parsed.scopeRemoved);
+            return await run.disconnect(parsed.bot, parsed.repo);
     }
 }
 /** No usable answer. The sign-in command printed is `read`'s (`connect --sign-in`), not plain `connect`: this command reads with the read sign-in too. */
@@ -137,6 +135,21 @@ function fail(ctx, exit, code, what, why, fixLabel, fixes = []) {
 }
 const say = (ctx, lines) => writeLines(ctx.stdout, lines);
 const line = (text) => wrap(terminalSafe(text), 2);
+const sameName = (a, b) => a.toLowerCase() === b.toLowerCase();
+/**
+ * The connections that hold a repository under this name NOW. Never by the name one was made under: after a rename that name can belong to another
+ * repository, and a repeated command must not reach on to a second one.
+ */
+function connectionsOf(conns, bot, repo) {
+    return conns.filter((c) => c.bot === bot && c.repositories.some((r) => sameName(r.repository, repo)));
+}
+/** What the marks on same-named entries say: another listed connection's repository, ones of this repository under another id, and the rest. */
+function sortMarks(marks, at) {
+    const holder = marks.map((m) => at.others.get(m.connectionId)).find((r) => r !== undefined && r !== "") ?? null;
+    const mine = (m) => m.account === at.account && sameName(m.repository, at.saved);
+    return { holder, earlier: marks.filter(mine), foreign: marks.filter((m) => !mine(m)) };
+}
+const named = (marks) => [...new Set(marks.map((m) => terminalSafe(m.repository)))].join(", ");
 class Run {
     ctx;
     deps;
@@ -146,14 +159,29 @@ class Run {
     }
     /** True once a connection is known to exist (a renewal, or one on the list): a refusal then leaves it as it was, so it says "changed", not "connected". */
     existing = false;
+    /** The repository a failure is about, in a run of several; else null. */
+    subject = null;
+    /** The repository now held by a connection that was made under the name being connected, or null. The server refuses that name while it is there. */
+    holder = null;
+    /** Set by a failure the next repository would meet too (the sign-in, the server not reached, the organization, too many requests, the key). */
+    shared = false;
     /** A failure block; "Nothing was connected." becomes "Nothing was changed." when there is a connection already. */
     failing(code, what, why, fixLabel, fixes = []) {
-        return fail(this.ctx, EXIT.failure, code, what, why === null || !this.existing ? why : why.replaceAll("Nothing was connected.", "Nothing was changed."), fixLabel, fixes);
+        let text = why === null || !this.existing ? why : why.replaceAll("Nothing was connected.", "Nothing was changed.");
+        // In a run of several repositories, the ones before may be connected: the sentence is about this one only.
+        const one = this.subject;
+        if (text !== null && one !== null)
+            text = text.replaceAll("Nothing was connected.", `${one} wasn't connected.`).replaceAll("Nothing was changed.", `${one} wasn't changed.`).replaceAll("nothing is left connected", `${one} is not left connected`);
+        const headline = one === null ? what : what.replaceAll("nothing was connected", `${one} wasn't connected`);
+        return fail(this.ctx, EXIT.failure, code, headline, text, fixLabel, fixes);
     }
     gh = () => this.deps.gh ?? ghRunner(this.ctx.env);
     cmd = (text) => channelCommand(this.ctx.env, this.ctx.selfPath, text);
-    request(route, body) {
-        return requestAccount(this.ctx, this.deps, route, body, ALSO);
+    async request(route, body) {
+        const answer = await requestAccount(this.ctx, this.deps, route, body, ALSO);
+        if (answer.kind === "not-authorized" || answer.kind === "unreachable" || (answer.kind === "refused" && (answer.error === "organization_not_available" || answer.error === "rate_limited")))
+            this.shared = true;
+        return answer;
     }
     /** Why the server refused, as a failure block; the exit is 1 for every one of them. */
     refused(answer, rerun, unknownRerun = rerun) {
@@ -168,9 +196,11 @@ class Run {
             case "repository_public":
                 return this.failing("INTEGRATION_REPO_PUBLIC", T.publicWhat(repo), T.notAdminWhy);
             case "repository_not_ready":
+                if (reason === "name_in_use" && this.holder !== null)
+                    return this.failing("INTEGRATION_REPO_NOT_READY", T.notReadyWhat(repo), T.notReadyWhy[reason] ?? null, T.coderabbitInUseFix, [this.cmd(T.accountCommands.disconnect("coderabbit", this.holder))]);
                 return this.failing("INTEGRATION_REPO_NOT_READY", T.notReadyWhat(repo), T.notReadyWhy[reason] ?? null);
-            case "repositories_in_different_accounts":
-                return this.failing("INTEGRATION_ACCOUNTS_DIFFER", T.differentAccountsWhat, T.notAdminWhy);
+            case "rate_limited":
+                return this.failing("RECORD_SERVICE_ERROR", T.rateLimitedWhat, T.rateLimitedWhy, T.againFix, [rerun]);
             case "github_unavailable":
                 return this.failing("INTEGRATION_GITHUB_DOWN", T.githubUnavailableWhat, null, T.againFix, [rerun]);
             default:
@@ -179,7 +209,7 @@ class Run {
     }
     /** The list, or the exit of the failure it has printed. An unreadable answer is a failure, never an empty list. */
     async connections(rerun, repository = null) {
-        // With a repository the server fills in that repository's settings page in the setup text it sends.
+        // With a repository the server fills in that repository's settings page in the setup text it sends, and says what CodeRabbit needs for it.
         const answer = await this.request("/review-connections/list", repository === null ? {} : { repository });
         if (answer.kind === "refused")
             return this.refused(answer, rerun);
@@ -187,7 +217,7 @@ class Run {
             return noAnswer(this.ctx, answer, rerun, false);
         const conns = parseConnections(answer.doc);
         const setup = parseSetup(answer.doc.setup);
-        return conns === null || setup === null ? noAnswer(this.ctx, { kind: "failed" }, rerun, false) : { conns, setup };
+        return conns === null || setup === null ? noAnswer(this.ctx, { kind: "failed" }, rerun, false) : { conns, setup, repositorySetup: parseRepoSetup(answer.doc.repository_setup) };
     }
     // ── list ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
     async list() {
@@ -205,24 +235,17 @@ class Run {
     }
     describe(c, now) {
         const name = T.botName(c.bot);
-        const out = [`  ${paint(this.ctx.colour, "strong", name)}  ${terminalSafe(c.githubAccount)}`, ...wrap(T.repositoriesLine(c.repositories.map((r) => terminalSafe(r.repository)).join(", ")), 4)];
-        const state = this.stateText(c, now);
-        out.push(...wrap(state, 4));
-        // Paused only by repositories already removed: one runnable command for each, since each `--repo` confirms only the one it names.
-        if (c.state === "paused" && !c.repositories.some((r) => r.access !== "ok") && c.waitingOnScope.length > 0) {
-            out.push(...wrap(T.confirmWith, 4), ...c.waitingOnScope.map((r) => `      ${terminalSafe(this.cmd(T.accountCommands.disconnect("coderabbit", r.repository, " --scope-removed")))}`));
-        }
+        const out = [`  ${paint(this.ctx.colour, "strong", name)}  ${terminalSafe(c.githubAccount)}`, ...wrap(T.repositoriesLine(c.repositories.map((r) => terminalSafe(r.repository)).join(", "), c.repositories.length > 1), 4)];
+        out.push(...wrap(this.stateText(c, now), 4));
         if (c.state !== "ended" && c.accessEndsAtMs !== null)
             out.push(...wrap(T.accessEnds(shortDate(c.accessEndsAtMs, now)), 4));
-        if (c.waitingOnScope.length > 0)
-            out.push(...wrap(T.waitingOnScope(c.waitingOnScope.map((r) => terminalSafe(r.repository)).join(", ")), 4));
         return out;
     }
     /** Where a connection stands, in one sentence. */
     stateText(c, now) {
-        const listedBad = c.repositories.find((r) => r.access !== "ok");
-        const bad = listedBad ?? c.waitingOnScope.find((r) => r.access !== "ok");
+        const bad = c.repositories.find((r) => r.access !== "ok");
         const why = (access) => T.why[access] ?? T.whyFallback;
+        const shown = terminalSafe(bad?.repository ?? c.repositories[0]?.repository ?? "");
         return (c.state === "waiting"
             ? T.waiting(c.createdAtMs === null ? "" : shortDate(c.createdAtMs, now))
             : c.state === "working"
@@ -230,12 +253,11 @@ class Run {
                 : c.state === "ended"
                     ? T.ended(c.endedAtMs === null ? "" : shortDate(c.endedAtMs, now))
                     : c.state === "paused"
-                        ? // Paused by a repository that is still on the connection: it has to be removed. Paused by ones already removed: only the confirmation is
-                            // left, so every one that waits is named and nobody is told to remove it again.
-                            listedBad !== undefined
-                                ? T.paused(terminalSafe(listedBad.repository), why(listedBad.access))
-                                : T.pausedWaiting(c.waitingOnScope.map((r) => terminalSafe(r.repository)).join(", "), c.waitingOnScope.length > 1)
-                        : T.stopped(terminalSafe(bad?.repository ?? c.repositories[0]?.repository ?? ""), why(bad?.access ?? "")));
+                        ? // A repository on another GitHub account doesn't come back by itself; the others do.
+                            bad?.access === "other_account"
+                                ? T.pausedMoved(shown)
+                                : T.paused(shown, why(bad?.access ?? ""))
+                        : T.stopped(shown, why(bad?.access ?? "")));
     }
     // ── the notice (D232) ──────────────────────────────────────────────────────────────────────────────────────────────────────────
     /** False when a person at a terminal said no. Without a terminal it prints the notice and goes on. */
@@ -259,7 +281,8 @@ class Run {
         // A request that was sent and got no usable answer may still have been written: the token it made would be lost, and a plain rerun would only
         // find `already_connected`. `--renew` makes a new one and is always safe, so that is the rerun printed.
         const lostRerun = this.rerun(bot, repos, true);
-        const answer = await this.request("/review-connections/connect", { bot, repositories: repos, ...(renew ? { renew: true } : {}) });
+        // `per_repository` says this build knows a CodeRabbit connection is one repository's. The server gives no token to a request without it.
+        const answer = await this.request("/review-connections/connect", { bot, repositories: repos, ...(bot === "coderabbit" ? { per_repository: true } : {}), ...(renew ? { renew: true } : {}) });
         if (answer.kind === "refused")
             return this.refused(answer, rerun, lostRerun);
         if (answer.kind !== "ok")
@@ -269,31 +292,39 @@ class Run {
         const status = answer.doc.status;
         const token = typeof answer.doc.token === "string" && TOKEN_SHAPE.test(answer.doc.token) ? answer.doc.token : null;
         const issued = status === "created" || status === "renewed";
-        const known = issued || status === "repository_added" || status === "already_connected";
+        const known = issued || status === "already_connected";
         // An answer about another bot than the one asked for isn't this request's answer.
         if (conn === null || conn.bot !== bot || setup === null || typeof status !== "string" || !known || (issued && token === null))
             return noAnswer(this.ctx, { kind: "failed" }, lostRerun, true);
-        const added = Array.isArray(answer.doc.added_repositories) ? answer.doc.added_repositories.filter((s) => typeof s === "string") : [];
-        return { status, conn, token, added, setup };
+        return { status, conn, token, setup };
     }
     /** End a connection this run made, so nothing is left that nobody holds a token for. Says so when that fails too. */
     async undo(connectionId) {
         const answer = await this.request("/review-connections/disconnect", { connection_id: connectionId, reason: "setup_failed" });
         return answer.kind === "ok";
     }
-    /** One command for each repository of the new CodeRabbit connection: ending it takes removing each of them, and each names its repository. */
-    undoCommands(conn, repos) {
-        const named = conn.repositories.length > 0 ? conn.repositories.map((r) => r.repository) : repos;
-        return named.map((r) => this.cmd(T.accountCommands.disconnect("coderabbit", r, "")));
-    }
-    /** A connection named VibeCommit is in CodeRabbit that this command didn't make for this account: nothing was connected, and it is left alone. `ends`: the commands that end a new token that couldn't be ended. */
-    notOurs(pick, ownerShown, rerun, tail, ends = []) {
-        const accounts = pick.elsewhere.map((a) => terminalSafe(a)).join(", ");
-        const join = (...parts) => parts.filter((x) => x !== null).join(" ");
-        if (pick.elsewhere.length > 0 && !pick.unmarked)
-            return this.failing("CODERABBIT_FAILED", T.coderabbitNotOursElsewhereWhat(ownerShown, accounts), join(T.coderabbitNotOursElsewhereWhy, tail), ends.length > 0 ? T.endFix : undefined, ends);
-        const why = join(T.coderabbitNotOursWhy, pick.elsewhere.length > 0 ? T.coderabbitAlsoElsewhere(accounts) : null, tail);
-        return this.failing("CODERABBIT_FAILED", T.coderabbitNotOursWhat(ownerShown), why, ends.length > 0 ? T.endThenRunFix : T.coderabbitNotOursFix, [...ends, rerun]);
+    /**
+     * A connection of this repository's name is in CodeRabbit that this command can't replace: nothing was connected, and it is left alone. `ends`: the
+     * commands that end a new token that couldn't be ended. Delete advice is given for one made by hand. One marked for another account or repository is
+     * to be left. One marked for this repository under another connection id may be an earlier one, or another VibeCommit organization's live one, so
+     * deleting it is only advised on that condition.
+     */
+    notOurs(pick, at, rerun, tail, ends) {
+        const join = (...parts) => parts.filter((x) => x !== null && x !== "").join(" ");
+        const what = T.coderabbitNotOursWhat(at.name, at.shown);
+        const { holder, earlier, foreign } = sortMarks(pick.marks, at);
+        const fail = (why, fixLabel, fixes) => this.failing("CODERABBIT_FAILED", what, join(why, tail), ends.length > 0 ? (fixes.length > ends.length ? T.endThenRunFix : T.endFix) : fixLabel ?? undefined, ends.length > 0 ? [...ends, ...fixes.filter((f) => !ends.includes(f))] : fixes);
+        // Another of our connections holds it: ending that one frees the name, and stops that repository until it is connected again.
+        if (holder !== null)
+            return fail(T.coderabbitInUseWhy(terminalSafe(holder)), T.coderabbitInUseFix, ends.length > 0 ? [] : [this.cmd(T.accountCommands.disconnect("coderabbit", holder))]);
+        const alsoLeave = foreign.length > 0 ? T.coderabbitAlsoElsewhere(named(foreign)) : "";
+        if (pick.ambiguous)
+            return fail(T.coderabbitTwoWhy, T.coderabbitNotOursFix, [rerun]);
+        if (pick.unmarked)
+            return fail(join(T.coderabbitNotOursWhy, alsoLeave), T.coderabbitNotOursFix, [rerun]);
+        if (earlier.length > 0)
+            return fail(join(T.coderabbitEarlierWhy(earlier.map((m) => m.connectionId).join(", "), URLS.codeRabbitIntegration), alsoLeave), T.coderabbitEarlierFix, [rerun]);
+        return fail(T.coderabbitNotOursElsewhereWhy(named(foreign), URLS.codeRabbitIntegration), null, []);
     }
     /**
      * A later step failed. A new connection is said to be ended only when ending it worked, and a renewed one is the person's own and stays. `placed`:
@@ -301,8 +332,8 @@ class Run {
      */
     stepFailed(step, status, undone, rerun, extra = null, placed = false, undoCommand = null, secretLeft = null) {
         // `secretLeft`: the token was ended but the secret that held it couldn't be deleted. The connection is gone, so no disconnect command is printed.
-        // A token that couldn't be ended is ended with commands that each stand on a line of their own, before the rerun.
-        const ends = typeof undoCommand === "string" ? [undoCommand] : undoCommand ?? [];
+        // A token that couldn't be ended is ended with a command on a line of its own, before the rerun.
+        const ends = undoCommand === null ? [] : [undoCommand];
         const notEnded = status === "created" && !undone && secretLeft === null && ends.length > 0;
         const why = status === "created" ? (undone ? T.stepFailedUndone : secretLeft !== null ? T.stepFailedSecretLeft(secretLeft) : notEnded ? T.notUndone : null) : status === "renewed" ? (placed ? T.tokenPlaced : T.stepFailedRenew) : null;
         return this.failing("INTEGRATION_STEP_FAILED", T.stepFailedWhat(step), [why, extra].filter((s) => s !== null).join(" ") || null, notEnded ? T.endThenRunFix : T.stepFailedFix, notEnded ? [...ends, rerun] : [rerun]);
@@ -355,7 +386,7 @@ class Run {
             // The whole header, on standard input.
             secretWritten = await setSecret(gh, auth, repo, secret, `${made.setup.copilot.authorizationScheme} ${hold}`);
             if (!secretWritten)
-                return this.stepFailed(T.stepSecret, made.status, made.status === "created" && (await this.undo(made.conn.id)), rerun, null, false, this.cmd(T.accountCommands.disconnect("copilot", repo, "")));
+                return this.stepFailed(T.stepSecret, made.status, made.status === "created" && (await this.undo(made.conn.id)), rerun, null, false, this.cmd(T.accountCommands.disconnect("copilot", repo)));
             say(this.ctx, line(T.secretSet(secret)));
         }
         const skill = await changeSkill(gh, auth, repo, made.setup.copilot.skill, "add");
@@ -366,7 +397,7 @@ class Run {
             const undone = ended && secretLeft === null;
             // A renewed token is already in the secret: only the pull request is left, so the rerun is a plain `connect`.
             const placed = made.status === "renewed" && secretWritten;
-            return this.stepFailed(T.stepSkill, made.status, undone, placed ? this.rerun("copilot", [repo], false) : rerun, reason, placed, this.cmd(T.accountCommands.disconnect("copilot", repo, "")), secretLeft);
+            return this.stepFailed(T.stepSkill, made.status, undone, placed ? this.rerun("copilot", [repo], false) : rerun, reason, placed, this.cmd(T.accountCommands.disconnect("copilot", repo)), secretLeft);
         }
         say(this.ctx, line(skill.kind === "opened" ? T.skillOpened(skill.url) : skill.kind === "open" ? T.skillWaiting(skill.url) : T.skillPresent));
         const c = made.setup.copilot;
@@ -381,75 +412,133 @@ class Run {
         return EXIT.ok;
     }
     async connectCodeRabbit(repos, renew) {
+        const rerun = this.rerun("coderabbit", repos, renew);
+        const owner = repos[0].split("/")[0].toLowerCase();
+        const ownerShown = terminalSafe(repos[0].split("/")[0]);
+        // One run has one API key, and a key belongs to one CodeRabbit organization.
+        if (repos.some((r) => r.split("/")[0].toLowerCase() !== owner))
+            return this.failing("INTEGRATION_ACCOUNTS_DIFFER", T.differentAccountsWhat, T.notAdminWhy);
         const key = this.ctx.env.CODERABBIT_API_KEY;
         const haveKey = typeof key === "string" && key !== "";
-        const base = codeRabbitBase(this.ctx.env);
-        const rerun = this.rerun("coderabbit", repos, renew);
         // A new connection and a new token both need CodeRabbit's key. Found out before any token is made, from what the server says now.
         const before = await this.connections(rerun);
         if (typeof before === "number")
             return before;
-        const owner = repos[0].split("/")[0].toLowerCase();
-        const ownerShown = terminalSafe(repos[0].split("/")[0]);
-        // A connection whose token ran out (`ended`: unused or expired; a disconnected one isn't listed at all) still exists, and a new token reads its
-        // repositories too: it counts for the notice, and it needs a new token.
-        const mineHere = before.conns.filter((c) => c.bot === "coderabbit" && c.githubAccount.toLowerCase() === owner);
-        const found = mineHere.find((c) => c.state !== "ended") ?? mineHere[0];
-        this.existing = renew || found !== undefined;
         const dueMs = this.ctx.now().getTime() + 14 * 24 * 60 * 60 * 1000;
-        const needsToken = found === undefined || found.state === "ended" || renew || (found.accessEndsAtMs !== null && found.accessEndsAtMs <= dueMs);
-        if (needsToken && !haveKey)
+        const planned = repos.map((repo) => {
+            const held = connectionsOf(before.conns, "coderabbit", repo)[0];
+            const others = new Map(before.conns.filter((c) => c.bot === "coderabbit" && c.id !== held?.id).map((c) => [c.id.toLowerCase(), c.repositories[0]?.repository ?? ""]));
+            const needsToken = held === undefined || held.state === "ended" || renew || (held.accessEndsAtMs !== null && held.accessEndsAtMs <= dueMs);
+            const madeAs = new Set(before.conns.filter((c) => c.bot === "coderabbit" && c.id !== held?.id && c.state !== "ended" && c.setup !== null && sameName(c.setup.repository, repo)).map((c) => c.repositories[0]?.repository ?? ""));
+            return { repo, held, needsToken, moved: held?.repositories[0]?.access === "other_account", others, madeAs };
+        });
+        const needed = planned.filter((p) => p.needsToken && !p.moved);
+        this.existing = renew || planned.some((p) => p.held !== undefined);
+        if (needed.length > 0 && !haveKey)
             return this.failing("CODERABBIT_KEY_NEEDED", T.keyNeededWhat, T.keyNeededWhy);
-        // With a key, CodeRabbit is asked BEFORE any token is made or renewed, whatever the server turns out to say: is the key for this GitHub account, and
-        // is the connection already there ours? A key belongs to one CodeRabbit organization, and a token put into another one's is lost to us and handed to them.
-        // A run that needs no token goes on without the key when it can't be confirmed, as it does with no key: nothing is sent to CodeRabbit for it.
+        // With a key, CodeRabbit is asked BEFORE any token is made or renewed: is the key for this GitHub account? A key belongs to one CodeRabbit
+        // organization, and a token put into another one's is lost to us and handed to them. A run that needs no token goes on without the key when it
+        // can't be confirmed, as it does with no key: nothing is sent to CodeRabbit for it.
+        let cr = null;
+        if (haveKey) {
+            const asked = codeRabbit(this.deps.fetch, codeRabbitBase(this.ctx.env), key);
+            const me = await asked.me();
+            const account = me.kind === "ok" ? accountOf(me.value) : null;
+            if (account === owner)
+                cr = asked;
+            else if (needed.length > 0) {
+                const why = me.kind === "refused" && isDenied(me.status)
+                    ? T.coderabbitDenied(me.status, URLS.codeRabbitIntegration, true)
+                    : `${account === null ? T.keyAccountWhyUnknown : T.keyAccountWhyOther(terminalSafe(account), ownerShown)} ${T.keyAccountHow}`;
+                return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(ownerShown), why, T.keyAccountFix(ownerShown), [rerun]);
+            }
+        }
+        if (!(await this.notice("coderabbit", repos)))
+            return EXIT.ok;
+        const asked = { renew, owner, haveKey, cr };
+        let exit = EXIT.ok;
+        const done = [];
+        const not = [];
+        for (const [i, one] of planned.entries()) {
+            this.subject = planned.length > 1 ? terminalSafe(one.repo) : null;
+            const code = await this.connectRepository(one, asked);
+            (code === EXIT.ok ? done : not).push(terminalSafe(one.repo));
+            if (code !== EXIT.ok)
+                exit = code;
+            if (!this.shared)
+                continue;
+            const rest = repos.slice(i + 1);
+            if (rest.length > 0)
+                say(this.ctx, ["", ...line(T.notTried(rest.map((r) => terminalSafe(r)).join(", "))), `    ${terminalSafe(this.rerun("coderabbit", rest, renew))}`]);
+            break;
+        }
+        // A run of several that didn't all go through ends with what was done and what wasn't.
+        if (planned.length > 1 && not.length > 0)
+            say(this.ctx, ["", ...line(T.ranSummary(done.join(", "), not.join(", ")))]);
+        return exit;
+    }
+    /** One repository: its connection here, its token, and its connection in CodeRabbit. */
+    async connectRepository(one, asked) {
+        const { repo, held, needsToken } = one;
+        const { renew, owner, haveKey, cr } = asked;
+        const shownName = terminalSafe(repo);
+        const ownerShown = terminalSafe(repo.split("/")[0]);
+        const rerun = this.rerun("coderabbit", [repo], renew);
+        const disconnect = this.cmd(T.accountCommands.disconnect("coderabbit", repo));
+        this.existing = renew || held !== undefined;
+        this.holder = [...one.others.values()].find((r) => r !== "" && one.madeAs.has(r)) ?? null;
+        // Only the disconnect is printed: a connect with the name typed here is refused until git knows the new one.
+        if (one.moved)
+            return this.failing("INTEGRATION_REPO_NOT_READY", T.notReadyWhat(shownName), T.movedWhy, T.movedFix, [disconnect]);
+        // The server's name for this repository's connection in CodeRabbit: from its connection, or, with none yet, asked for by name. Never built here.
+        let setup = held?.setup ?? null;
+        if (held === undefined) {
+            const named = await this.connections(rerun, repo);
+            if (typeof named === "number")
+                return named;
+            setup = named.repositorySetup;
+        }
+        if (setup === null)
+            return noAnswer(this.ctx, { kind: "failed" }, rerun, false);
+        const name = terminalSafe(setup.serverName);
+        const entry = { name, shown: shownName, account: owner, saved: setup.repository, others: one.others };
         let target = { kind: "create" };
         let listed = [];
         let checked = false;
-        if (haveKey) {
-            const asked = codeRabbit(this.deps.fetch, base, key, before.setup);
-            const me = await asked.me();
-            const account = me.kind === "ok" ? accountOf(me.value) : null;
-            if (account !== owner) {
-                if (needsToken) {
-                    const why = me.kind === "refused" && isDenied(me.status)
-                        ? T.coderabbitDenied(me.status, URLS.codeRabbitIntegration, true)
-                        : `${account === null ? T.keyAccountWhyUnknown : T.keyAccountWhyOther(terminalSafe(account), ownerShown)} ${T.keyAccountHow}`;
-                    return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(ownerShown), why, T.keyAccountFix(ownerShown), [rerun]);
-                }
+        if (cr !== null) {
+            const all = await cr.find(setup);
+            if (all.kind === "ok") {
+                checked = true;
+                listed = all.value;
+                target = pickConnection(all.value, owner, held?.id ?? null);
+                // A connection that isn't ours blocks only a run that needs a token.
+                if (target.kind === "blocked" && needsToken)
+                    return this.notOurs(target, entry, rerun, null, []);
             }
-            else {
-                const all = await asked.find();
-                if (all.kind === "ok") {
-                    checked = true;
-                    listed = all.value;
-                    target = pickConnection(all.value, owner);
-                    // A connection that isn't ours blocks only a run that needs a token: adding a repository to a working by-hand connection makes none.
-                    if (target.kind === "blocked" && needsToken)
-                        return this.notOurs(target, ownerShown, rerun, null);
-                }
-                else if (needsToken) {
-                    const why = all.kind === "no-answer" ? T.coderabbitBeforeNoAnswer : isDenied(all.status) ? T.coderabbitDenied(all.status, URLS.codeRabbitIntegration, false) : T.coderabbitBeforeRefused(all.status);
-                    return this.failing("CODERABBIT_FAILED", T.coderabbitFailedWhat, why, T.stepFailedFix, [rerun]);
-                }
+            else if (needsToken) {
+                if (all.kind === "refused" && (isDenied(all.status) || all.status === 429))
+                    this.shared = true;
+                const why = all.kind === "no-answer" ? T.coderabbitBeforeNoAnswer : isDenied(all.status) ? T.coderabbitDenied(all.status, URLS.codeRabbitIntegration, false) : T.coderabbitBeforeRefused(all.status);
+                return this.failing("CODERABBIT_FAILED", T.coderabbitFailedWhat, why, T.stepFailedFix, [rerun]);
             }
         }
-        // The notice names every repository the connection will read: the ones on it already and the new ones. A bot reading one reads all of them.
-        const everyone = [...new Set([...(found?.repositories.map((r) => r.repository) ?? []), ...repos])];
-        if (!(await this.notice("coderabbit", everyone)))
-            return EXIT.ok;
-        const made = await this.connectCall("coderabbit", repos, renew);
+        const made = await this.connectCall("coderabbit", [repo], renew);
         if (typeof made === "number")
             return made;
-        const names = repos.join(", ");
-        const undoWith = this.undoCommands(made.conn, repos);
-        // The server's own answer is compared with what the key was checked for: nothing is sent to CodeRabbit if the connection is for another account (the
-        // repositories moved), or if a token came for a connection that isn't ours or that was never checked. A new connection is ended again, and a renewal's
-        // old token has ended already.
+        const answered = made.conn.repositories[0]?.repository ?? "";
+        // An answer about another repository isn't this request's answer.
+        if (!sameName(answered, repo) && !sameName(made.conn.setup?.repository ?? "", repo))
+            return noAnswer(this.ctx, { kind: "failed" }, this.rerun("coderabbit", [repo], true), true);
+        // The server's own answer is compared with what was checked: nothing is sent to CodeRabbit if the connection is for another account (the repository
+        // moved), if it has another name than the one looked for, or if a token came for a connection that isn't ours or was never checked. A new
+        // connection is ended again, and a renewal's old token has ended already.
         const moved = checked && made.conn.githubAccount.toLowerCase() !== owner;
-        const unowned = made.token !== null && checked && target.kind === "blocked";
+        const renamed = made.token !== null && made.conn.setup?.serverName !== setup.serverName;
+        // Picked again with the id the server answered: a token only ever goes over the entry of its own connection.
+        const last = made.token !== null && checked ? pickConnection(listed, owner, made.conn.id) : target;
+        const unowned = made.token !== null && checked && last.kind === "blocked";
         const unchecked = made.token !== null && haveKey && !checked;
-        if (moved || unowned || unchecked) {
+        if (moved || renamed || unowned || unchecked) {
             const created = made.status === "created";
             const undone = created ? await this.undo(made.conn.id) : false;
             const stuck = created && !undone;
@@ -457,56 +546,66 @@ class Run {
             const join = (...parts) => parts.filter((x) => x !== null).join(" ");
             if (moved) {
                 const account = terminalSafe(made.conn.githubAccount.toLowerCase());
-                return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(account), join(T.keyMovedWhy(ownerShown, account), tail), stuck ? T.endFix : undefined, stuck ? undoWith : []);
+                return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(account), join(T.keyMovedWhy(ownerShown, account), tail), stuck ? T.endFix : undefined, stuck ? [disconnect] : []);
             }
+            if (renamed)
+                return this.failing("INTEGRATION_STEP_FAILED", T.stepFailedWhat(T.stepCodeRabbit), join(T.serverNameChangedWhy, tail), stuck ? T.endThenRunFix : T.stepFailedFix, stuck ? [disconnect, rerun] : [rerun]);
             if (unchecked)
-                return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(ownerShown), join(T.keyAccountWhyUnknown, T.keyAccountHow, tail), stuck ? T.endThenRunFix : T.keyAccountFix(ownerShown), stuck ? [...undoWith, rerun] : [rerun]);
-            return this.notOurs(target, ownerShown, rerun, tail, stuck ? undoWith : []);
+                return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(ownerShown), join(T.keyAccountWhyUnknown, T.keyAccountHow, tail), stuck ? T.endThenRunFix : T.keyAccountFix(ownerShown), stuck ? [disconnect, rerun] : [rerun]);
+            return this.notOurs(last, entry, rerun, tail, stuck ? [disconnect] : []);
         }
         if (made.token !== null) {
-            if (!haveKey)
-                return this.stepFailed(T.stepCodeRabbit, made.status, made.status === "created" && (await this.undo(made.conn.id)), this.rerun("coderabbit", repos, made.status === "renewed"), T.keyNeededWhy, false, undoWith);
-            const cr = codeRabbit(this.deps.fetch, base, key, made.setup);
-            const saved = await cr.save(made.token, target.kind === "replace" ? { id: target.id, updatedAt: target.updatedAt } : null, { account: owner, connectionId: made.conn.id });
+            if (cr === null)
+                return this.stepFailed(T.stepCodeRabbit, made.status, made.status === "created" && (await this.undo(made.conn.id)), this.rerun("coderabbit", [repo], made.status === "renewed"), T.keyNeededHow, false, disconnect);
+            // `renamed` above: a token goes on only when the answer carries a setup of the name that was looked for.
+            const own = made.conn.setup;
+            const saved = await cr.save(own, made.token, last.kind === "replace" ? { id: last.id, updatedAt: last.updatedAt } : null, { account: owner, repository: own.repository, connectionId: made.conn.id });
             if (saved.kind !== "ok") {
                 // The request may have been made, so a connection may be there. A new connection is ended here (and said so only when that worked); a renewed
                 // one is the person's own and stays.
                 const created = made.status === "created";
                 const undone = created ? await this.undo(made.conn.id) : false;
                 const stuck = created && !undone;
+                if (saved.kind === "refused" && (isDenied(saved.status) || saved.status === 429))
+                    this.shared = true;
                 const sentence = [
-                    saved.kind === "no-answer" ? (created ? T.coderabbitNoAnswerNew : T.coderabbitNoAnswerRenew) : T.coderabbitRefusedWhy(saved.status),
+                    saved.kind === "no-answer" ? (created ? T.coderabbitNoAnswerNew(name) : T.coderabbitNoAnswerRenew) : T.coderabbitRefusedWhy(saved.status),
                     created ? (undone ? T.stepFailedUndone : T.notUndone) : made.status === "renewed" ? T.stepFailedRenew : null,
+                    saved.kind === "refused" && isDenied(saved.status) ? T.coderabbitDeniedTodo(saved.status, URLS.codeRabbitIntegration, false) : null,
                 ];
-                const again = this.rerun("coderabbit", repos, made.status === "renewed");
-                return this.failing("CODERABBIT_FAILED", T.coderabbitFailedWhat, sentence.filter((x) => x !== null).join(" "), stuck ? T.endThenRunFix : T.stepFailedFix, stuck ? [...undoWith, again] : [again]);
+                const again = this.rerun("coderabbit", [repo], made.status === "renewed");
+                return this.failing("CODERABBIT_FAILED", T.coderabbitFailedWhat, sentence.filter((x) => x !== null).join(" "), stuck ? T.endThenRunFix : T.stepFailedFix, stuck ? [disconnect, again] : [again]);
             }
-            say(this.ctx, line(saved.value === "created" ? T.coderabbitCreated : T.coderabbitUpdated));
+            say(this.ctx, line(saved.value === "created" ? T.coderabbitCreated(name) : T.coderabbitUpdated(name)));
         }
-        // What happened is said first: a repository that was added, or a connection that was there already, is a success whatever CodeRabbit's list holds.
+        // What happened is said first: a connection that was there already is a success whatever CodeRabbit's list holds.
         const bot = T.botName("coderabbit");
         say(this.ctx, [
             "",
-            ...line(made.status === "created" ? T.connected(bot, names) : made.status === "renewed" ? T.renewed(bot) : made.status === "repository_added" ? T.repositoryAdded(made.added.join(", ")) : T.alreadyConnected(bot)),
-            ...this.steps(made.setup.coderabbit.stepsForPerson),
+            ...line(made.status === "created" ? T.connected(bot, shownName) : made.status === "renewed" ? T.renewedFor(bot, shownName) : T.alreadyConnectedTo(bot, shownName)),
+            ...this.steps((made.conn.setup ?? setup).stepsForPerson),
         ]);
-        // No token was made, so is the connection still in CodeRabbit, and is it the one this command made for this connection? With the key it is looked for
-        // there, and only a connection whose mark holds this account and this connection's id counts. Without a key, or with one that isn't confirmed, nothing
-        // is sent to CodeRabbit and it isn't checked.
-        if ((made.status === "already_connected" || made.status === "repository_added") && made.token === null) {
-            const lost = this.rerun("coderabbit", repos, true);
+        // No token was made, so is the connection still in CodeRabbit? With the key it is looked for there, and only one whose mark holds this account and
+        // this connection's id counts. Without a key, or with one that isn't confirmed, nothing is sent to CodeRabbit and it isn't checked.
+        if (made.status === "already_connected" && made.token === null) {
+            const lost = this.rerun("coderabbit", [repo], true);
             if (!checked) {
-                say(this.ctx, ["", ...line(haveKey ? T.coderabbitNotCheckedKey(ownerShown) : T.coderabbitNotChecked), `    ${terminalSafe(lost)}`]);
+                const why = cr !== null ? T.coderabbitNotCheckedList : haveKey ? T.coderabbitNotCheckedKey(ownerShown) : T.coderabbitNotChecked;
+                say(this.ctx, ["", ...line(why), `    ${terminalSafe(lost)}`]);
             }
             else if (!listed.some((f) => f.mark !== null && f.mark.account === owner && f.mark.connectionId === made.conn.id.toLowerCase())) {
-                // Only connections made by hand: it can't be told whether one is this one, and nothing says to delete it. Only another account's: none for this one
-                // here. None at all, or an old mark: the failure stays, and says the repository was added.
-                if (target.kind === "blocked" && target.unmarked)
-                    say(this.ctx, ["", ...line(T.coderabbitCannotTell)]);
-                else if (target.kind === "blocked")
-                    say(this.ctx, ["", ...line(T.coderabbitNoneForOwner(ownerShown)), `    ${terminalSafe(lost)}`]);
+                const { holder, earlier, foreign } = sortMarks(target.kind === "blocked" ? target.marks : [], entry);
+                const unmarked = target.kind === "blocked" && target.unmarked;
+                // One made by hand under this name: it can't be told whether it is this one, and nothing says to delete it.
+                if (unmarked)
+                    say(this.ctx, ["", ...line(T.coderabbitCannotTell(name))]);
+                else if (listed.length === 0)
+                    return this.failing("CODERABBIT_FAILED", T.coderabbitMissingWhat, T.coderabbitMissingWhy(shownName, name), T.stepFailedFix, [lost]);
+                // Another connection's, or another account's or repository's: it is left, nothing says to delete it, and no command that would be refused is printed.
+                else if (holder !== null || earlier.length === 0)
+                    say(this.ctx, ["", ...line(T.coderabbitNoneHere(shownName, name, holder !== null ? terminalSafe(holder) : named(foreign), URLS.codeRabbitIntegration))]);
                 else
-                    return this.failing("CODERABBIT_FAILED", T.coderabbitMissingWhat, made.status === "repository_added" ? T.coderabbitMissingWhyAdded : T.coderabbitMissingWhy, T.stepFailedFix, [lost]);
+                    return this.failing("CODERABBIT_FAILED", T.coderabbitMissingWhat, T.coderabbitEarlierWhy(earlier.map((m) => m.connectionId).join(", "), URLS.codeRabbitIntegration), T.coderabbitEarlierFix, [lost]);
             }
         }
         return EXIT.ok;
@@ -560,74 +659,58 @@ class Run {
             return noAnswer(this.ctx, answer, rerun, true);
         return fail(this.ctx, EXIT.failure, answer.kind === "unreachable" ? "RECORD_SERVICE_UNREACHABLE" : "RECORD_SERVICE_ERROR", answer.kind === "unreachable" ? T.lostUnreachableWhat : T.lostFailedWhat, T.lostWhy, T.seeWhatIsLeft, [this.cmd(T.accountCommands.list)]);
     }
-    async disconnect(bot, repo, scopeRemoved) {
-        const flags = scopeRemoved ? " --scope-removed" : "";
-        const rerun = this.cmd(T.accountCommands.disconnect(bot, repo, flags));
-        const got = await this.connections(rerun);
+    async disconnect(bot, repo) {
+        const rerun = this.cmd(T.accountCommands.disconnect(bot, repo));
+        const got = await this.connections(rerun, bot === "coderabbit" ? repo : null);
         if (typeof got === "number")
             return got;
-        const every = got.conns.filter((c) => c.bot === bot);
-        const mine = every.filter((c) => c.state !== "ended");
-        const named = (list) => list.find((r) => repo !== null && r.repository.toLowerCase() === repo.toLowerCase());
-        // After a repository moves between two GitHub accounts, two connections can list it. The one changed is the one where it is waiting for its scope
-        // (with --scope-removed); else, of those that list it, the first whose GitHub account isn't the owner in the name given (what a transfer leaves
-        // behind), else the first; a waiting one only when none lists it. A confirmation that waits nowhere changes nothing when there are several connections.
-        const listing = mine.filter((c) => named(c.repositories) !== undefined);
-        const waiting = mine.filter((c) => named(c.waitingOnScope) !== undefined);
-        const owner = repo === null ? "" : repo.split("/")[0].toLowerCase();
-        const leftBehind = bot === "coderabbit" ? listing.find((c) => c.githubAccount.toLowerCase() !== owner) : undefined;
-        const notWaiting = scopeRemoved && repo !== null && waiting.length === 0 && every.length > 1;
-        // Run-out connections count too: with one working and one run-out connection, which is meant can't be told.
-        const conn = repo === null ? (every.length === 1 ? mine[0] : undefined) : scopeRemoved ? waiting[0] ?? (notWaiting ? undefined : leftBehind ?? listing[0]) : leftBehind ?? listing[0] ?? waiting[0];
+        // A connection made under this name whose repository has another one now: named, with its command, and nothing is changed.
+        const renamedTo = bot === "coderabbit" && connectionsOf(got.conns, bot, repo).length === 0
+            ? got.conns.find((c) => c.bot === bot && c.setup !== null && sameName(c.setup.repository, repo))?.repositories[0]?.repository
+            : undefined;
+        if (renamedTo !== undefined)
+            return fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.notConnectedWhat(repo), T.renamedWhy(terminalSafe(renamedTo)), T.renamedFix, [this.cmd(T.accountCommands.disconnect(bot, renamedTo))]);
+        // A CodeRabbit connection whose token ran out is still there to be ended and cleaned up.
+        const found = connectionsOf(got.conns, bot, repo).filter((c) => bot === "coderabbit" || c.state !== "ended");
+        const conn = found[0];
+        // Two CodeRabbit connections can list one name (a repository moved between accounts). Which is meant can't be told, so neither is ended.
+        if (bot === "coderabbit" && found.length > 1) {
+            return fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.severalWhat(repo), T.severalWhy(found.map((c) => `${terminalSafe(c.githubAccount)} (connection ${c.id})`).join(", "), URLS.codeRabbitIntegration));
+        }
         if (conn === undefined) {
             // Nothing live in THIS organization: nothing is deleted. The secret or the CodeRabbit connection could belong to a live connection of another
             // VibeCommit organization, which this list can't see. If an earlier run stopped halfway, what to check is the by-hand list.
-            const byHand = bot === "copilot" ? got.setup.copilot.leftByHand : got.setup.coderabbit.leftByHand;
-            // Ambiguous only without `--repo` and with several connections; with `--repo` the answer is that this one isn't connected, and the by-hand list is for it.
-            const ambiguous = repo === null && every.length > 1;
-            const code = notWaiting
-                ? fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.notWaitingWhat(terminalSafe(repo ?? "")), T.notWaitingWhy, T.seeWhatIsLeft, [this.cmd(T.accountCommands.list)])
-                : ambiguous
-                    ? fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.moreThanOneWhat(every.map((c) => terminalSafe(c.githubAccount)).join(", ")), T.moreThanOneWhy)
-                    : fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", repo === null ? T.noConnectionWhat : T.notConnectedWhat(repo), null);
-            if (byHand.length > 0 && !ambiguous && !notWaiting)
+            const byHand = bot === "copilot" ? got.setup.copilot.leftByHand : (got.repositorySetup?.leftByHand ?? got.setup.coderabbit.leftByHand);
+            const code = fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.notConnectedWhat(repo), null);
+            if (byHand.length > 0)
                 say(this.ctx, ["", ...wrap(T.checkByHandLead, 2), ...byHand.flatMap((text, i) => wrap(T.step(i + 1, terminalSafe(text)), 4))]);
             return code;
         }
-        // A repository already removed whose scope is only now confirmed: that is the confirmation, not a second removal.
-        const confirmOnly = scopeRemoved && repo !== null && conn.waitingOnScope.some((r) => r.repository.toLowerCase() === repo.toLowerCase()) && !conn.repositories.some((r) => r.repository.toLowerCase() === repo.toLowerCase());
-        const answer = confirmOnly
-            ? await this.request("/review-connections/confirm-scope", { connection_id: conn.id, repositories: [repo] })
-            : await this.request("/review-connections/disconnect", { connection_id: conn.id, ...(repo === null ? {} : { repository: repo }), ...(scopeRemoved && repo !== null ? { scope_removed: true } : {}) });
+        const others = new Map(got.conns.filter((c) => c.bot === bot && c.id !== conn.id).map((c) => [c.id.toLowerCase(), c.repositories[0]?.repository ?? ""]));
+        return await this.end(bot, repo, conn, got.setup, rerun, others);
+    }
+    /** End one connection, then clean up what it left on the other side. */
+    async end(bot, repo, conn, listed, rerun, others) {
+        const answer = await this.request("/review-connections/disconnect", { connection_id: conn.id, repository: repo });
         if (answer.kind === "refused") {
             return answer.error === "not_allowed" || answer.error === "not_found" || answer.error === "repository_not_on_connection"
-                ? fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", repo === null ? T.noConnectionWhat : T.notConnectedWhat(repo), answer.error === "not_allowed" ? T.notAllowedWhy : null)
+                ? fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.notConnectedWhat(repo), answer.error === "not_allowed" ? T.notAllowedWhy : null)
                 : this.refused(answer, rerun);
         }
         if (answer.kind !== "ok")
             return this.lostChange(answer, rerun);
-        const status = confirmOnly ? "scope_confirmed" : answer.doc.status;
+        const status = answer.doc.status;
         const done = parseConnection(answer.doc.connection);
-        const setup = confirmOnly ? got.setup : parseSetup(answer.doc.setup);
-        if (done === null || setup === null || typeof status !== "string")
+        const setup = parseSetup(answer.doc.setup);
+        if (done === null || setup === null || (status !== "disconnected" && status !== "already_ended"))
             return this.lostChange({ kind: "failed" }, rerun);
-        const ended = status === "disconnected" || status === "already_ended";
-        const name = T.botName(bot);
-        say(this.ctx, [
-            "",
-            ...line(confirmOnly ? T.scopeConfirmed : status === "repository_removed" ? T.repositoryRemoved(repo ?? "") : status === "already_ended" ? T.alreadyEnded : T.disconnected(name, conn.repositories.map((r) => r.repository).join(", "))),
-            ...(scopeRemoved && !confirmOnly && repo !== null ? line(T.scopeConfirmed) : []),
-            ...(bot === "coderabbit" ? line(T.changedAccount(terminalSafe(conn.githubAccount))) : []),
-        ]);
+        say(this.ctx, ["", ...line(status === "already_ended" ? T.alreadyEnded : T.disconnected(T.botName(bot), terminalSafe(conn.repositories.map((r) => r.repository).join(", "))))]);
         const left = [];
-        if (bot === "copilot" && ended)
-            left.push(...(await this.cleanUpCopilot(conn.repositories[0]?.repository ?? repo ?? "", setup)));
-        if (bot === "coderabbit" && status === "disconnected")
-            left.push(...(await this.cleanUpCodeRabbit(setup, conn.githubAccount, conn.id)));
-        // Once the connection has ended there is nothing left to confirm here: a confirmation command would be one that can't run.
-        if (bot === "coderabbit" && !ended && (status === "repository_removed" || done.waitingOnScope.length > 0) && !scopeRemoved) {
-            say(this.ctx, ["", ...line(T.scopeStillWaiting), `    ${terminalSafe(this.cmd(T.accountCommands.disconnect("coderabbit", repo ?? done.waitingOnScope[0]?.repository ?? null, " --scope-removed")))}`]);
-        }
+        if (bot === "copilot")
+            left.push(...(await this.cleanUpCopilot(conn.repositories[0]?.repository ?? repo, setup)));
+        // Also when it had ended already: what it left in CodeRabbit is still there, and only an entry marked with its id is deleted.
+        else
+            left.push(...(await this.cleanUpCodeRabbit(done.setup ?? conn.setup, listed, conn.githubAccount, conn.id, others)));
         if (left.length > 0)
             say(this.ctx, ["", ...wrap(T.leftLead, 2), ...left.flatMap((text, i) => wrap(T.step(i + 1, terminalSafe(text)), 4))]);
         return EXIT.ok;
@@ -665,42 +748,50 @@ class Run {
         }
         return left;
     }
-    /** The CodeRabbit connection goes too, when the key is set; the Review scope is the person's either way. */
-    async cleanUpCodeRabbit(setup, githubAccount, connectionId) {
+    /** The repository's CodeRabbit connection goes too, when the key is set; its Review scope is the person's either way. */
+    async cleanUpCodeRabbit(own, listed, githubAccount, connectionId, others) {
         const key = this.ctx.env.CODERABBIT_API_KEY;
-        const base = codeRabbitBase(this.ctx.env);
-        const left = [...setup.coderabbit.leftAfterDisconnect];
+        const left = [...(own?.leftAfterDisconnect ?? listed.coderabbit.leftAfterDisconnect)];
         // Without the key, or when the connection couldn't be deleted: what to do by hand, not "run the command again" (nothing runs again for this).
-        if (typeof key !== "string" || key === "")
-            return [...setup.coderabbit.leftByHand];
-        const cr = codeRabbit(this.deps.fetch, base, key, setup);
+        const byHand = [...(own?.leftByHand ?? listed.coderabbit.leftByHand)];
+        if (typeof key !== "string" || key === "" || own === null)
+            return byHand;
+        const cr = codeRabbit(this.deps.fetch, codeRabbitBase(this.ctx.env), key);
         const account = githubAccount.toLowerCase();
         // Our token has ended already. The connection in CodeRabbit is deleted only when the key is confirmed to be for this account AND the connection is
         // marked as this one (its account and our connection's id). Otherwise nothing is deleted there, and the person is given the by-hand list.
         const me = await cr.me();
         if ((me.kind === "ok" ? accountOf(me.value) : null) !== account)
-            return [T.disconnectKeyAccount(terminalSafe(githubAccount)), ...setup.coderabbit.leftByHand];
-        const listed = await cr.find();
-        if (listed.kind !== "ok")
-            return [...setup.coderabbit.leftByHand];
-        if (listed.value.length === 0)
+            return [T.disconnectKeyAccount(terminalSafe(githubAccount)), ...byHand];
+        const found = await cr.find(own);
+        if (found.kind !== "ok")
+            return byHand;
+        if (found.value.length === 0)
             return left;
-        const ours = listed.value.find((f) => f.mark !== null && f.mark.account === account && f.mark.connectionId === connectionId.toLowerCase());
+        const ours = found.value.find((f) => f.mark !== null && f.mark.account === account && f.mark.connectionId === connectionId.toLowerCase());
         if (ours === undefined) {
-            // Marked for another account or connection: named, and to be left alone, with no line that says to delete it. Unmarked (made by hand): the by-hand
-            // list, which still holds the Review scope step. With both kinds, the one to leave is named first.
-            const elsewhere = [...new Set(listed.value.flatMap((f) => (f.mark === null ? [] : [f.mark.account])))].map((a) => terminalSafe(a)).join(", ");
-            const unmarked = listed.value.some((f) => f.mark === null);
-            if (elsewhere === "")
-                return [T.disconnectNotMarked, ...setup.coderabbit.leftByHand];
-            return unmarked ? [T.disconnectMarkedElsewhere(elsewhere), T.disconnectNotMarkedAlso, ...setup.coderabbit.leftByHand] : [T.disconnectMarkedElsewhere(elsewhere), ...left];
+            const name = terminalSafe(own.serverName);
+            const marks = found.value.flatMap((f) => (f.mark === null ? [] : [f.mark]));
+            const unmarked = found.value.some((f) => f.mark === null);
+            const { holder, earlier, foreign } = sortMarks(marks, { name, shown: name, account, saved: own.repository, others });
+            // Another listed connection's: nothing says to delete it, or to change its scope.
+            if (holder !== null)
+                return [T.disconnectInUse(name, terminalSafe(holder))];
+            // Made by hand: the by-hand list, which holds the Review scope step, with the ones to leave named.
+            if (unmarked)
+                return [T.disconnectNotMarked(name), ...(foreign.length > 0 ? [T.coderabbitAlsoElsewhere(named(foreign))] : []), ...byHand];
+            // This repository's under another id: only on the condition, and without the server's lines, which speak of deleting it.
+            if (earlier.length > 0)
+                return [T.disconnectEarlier(name, earlier.map((m) => m.connectionId).join(", "), URLS.codeRabbitIntegration)];
+            // Another account's or repository's: left alone, with the Review scope step.
+            return [T.disconnectMarkedElsewhere(name, named(foreign)), ...left];
         }
         const removed = await cr.remove(ours.id);
         if (removed.kind === "ok") {
             say(this.ctx, line(T.coderabbitDeleted));
             return left;
         }
-        return [...setup.coderabbit.leftByHand];
+        return byHand;
     }
 }
 /** A value at a path of keys, or undefined. */

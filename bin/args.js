@@ -64,7 +64,6 @@ export const FLAG_TABLE = {
     integrations: [
         { name: "--repo", value: true },
         { name: "--renew", value: false },
-        { name: "--scope-removed", value: false },
     ],
 };
 /**
