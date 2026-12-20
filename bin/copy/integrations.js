@@ -136,6 +136,18 @@ export const INTEGRATIONS = {
     coderabbitNotOursFix: "Delete it on CodeRabbit's connections page, then run it again:",
     coderabbitBeforeNoAnswer: "It gave no answer. Nothing was connected.",
     coderabbitBeforeRefused: (status) => `It answered ${status}. Nothing was connected.`,
+    /**
+     * CodeRabbit answered 401 or 403 before anything was made there: what a person can do. Only the status is CodeRabbit's. A 401 is a key it didn't
+     * accept (missing, unknown, deleted or expired), so the owner's role and GitHub link don't help there; they are for a 403. `askedForAccount`: the
+     * refusal was the first question, which is also what a key of CodeRabbit's EU region gets. The address is last, so nothing runs into it.
+     */
+    coderabbitDenied: (status, page, askedForAccount) => {
+        const todo = status === 401
+            ? "CodeRabbit didn't accept the key. Check that it is of type User, that it was copied whole and that it is still listed on CodeRabbit's API keys page."
+            : "Check that the key is of type User and that its owner is an admin of the CodeRabbit organization. Reconnect GitHub on CodeRabbit's API keys page.";
+        const eu = askedForAccount ? "Accounts in CodeRabbit's EU region have their own address and can't use this command. " : "";
+        return `It answered ${status}. Nothing was connected. ${todo} ${eu}If it still refuses, connect By hand on the website, which needs no key: ${page}`;
+    },
     disconnectKeyAccount: (owner) => `The CodeRabbit API key isn't confirmed to be for ${owner}, so nothing was deleted in CodeRabbit.`,
     disconnectNotMarked: "The connection named VibeCommit in CodeRabbit has no mark from this command, so it was not deleted.",
     disconnectNotMarkedAlso: "Another has no mark from this command, so it was not deleted either.",

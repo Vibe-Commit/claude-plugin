@@ -3046,6 +3046,8 @@ export const URLS = {
      * (`post.ts` `readConversationId` guarantees it), and fall back to `commits` when there is none.
      */
     conversation: (id) => `https://vibecommit.ai/app/conversations/${id}`,
+    /** CodeRabbit's page under Settings, Integrations: its By hand tab connects without a CodeRabbit API key. */
+    codeRabbitIntegration: "https://vibecommit.ai/app/settings/integrations/coderabbit",
     /**
      * The public bundle that vendors the exact binary — `CR-111d`, D20, D64.
      *

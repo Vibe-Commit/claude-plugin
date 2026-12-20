@@ -19,16 +19,16 @@
   ],
   "capture": {
     "repo": "Vibe-Commit/vibecommit-capture",
-    "commit": "999486109cd340af0c6693798921588b9c91a8b0",
+    "commit": "cb0ed4f67c4a0b8963da29b6380f959c7f536b92",
     "npmPackage": "@vibe-commit/capture",
-    "npmVersion": "0.21.0"
+    "npmVersion": "0.21.1"
   },
   "bundle": {
     "root": "bin",
     "algorithm": "sha256",
-    "digest": "ccf5b66cf564e606a501252140ff07ae59c6fa49f2d4835671b6920261bedc7f",
+    "digest": "7cdb272cb9ec8dc294ad205c250de48a89eadbc3242be72cb336bd8942854239",
     "fileCount": 183,
-    "byteCount": 3074146,
+    "byteCount": 3076033,
     "files": {
       "account_not_here.js": "c53aa1f6f1bc6734db8c2c377f9fafc83903973a201fc421b203e193287452de",
       "agent_hooks.js": "0a6793492cac7ecd0b800cb74d29efd39578b0ad207d9f5b025ae4476a1cd409",
@@ -67,7 +67,7 @@
       "commands/erase.js": "077e8c8a5e34cf3eed2e8374a0776c96d7aedaae8c41e50c638353819ad8b5ea",
       "commands/finalize.js": "c9a960a10eb5295290ec030d31fed6349b89ce04c9b8a3e7e5dbff76a8ddd3fc",
       "commands/finish_mint.js": "66c83fb45d5a0d333f232e128c5b4020b33099482b2b94dc476101650155eb77",
-      "commands/integrations.js": "aa0065ffde0955264ea669e2ef3cb58dd35487e0960f9f85801f3a6bc8ac7759",
+      "commands/integrations.js": "d408ef0a457e1685d5c49e73156b0b64abc50dbd67d16428043aad27f65fe326",
       "commands/machines.js": "ffc05701b894a5f43b6ff00da073ecea6e8fc85dbbd93169adbc96a5f9e9272a",
       "commands/notice.js": "41b5a21b0a49b7af6bd8503a3bfa7d3b9614e9b4dc7cd4840cdf85c135ea820d",
       "commands/probe.js": "fcb3915253c2828451d0a0052f1d90647cd178b67b12d1984f56fbf2428d6ef0",
@@ -99,10 +99,10 @@
       "copy/grades.js": "7ee96fa9b731bc25cd1a6aedf44212b0d6755ef9b39b2b027ac3527aa38b2b85",
       "copy/history_tools.js": "25e58bfdd49439727ce2dfb7b73b43234c3cbfc2fe4d729f2f15b77a33e9fbe8",
       "copy/index.js": "6e9152cf87e7787ed9452b2ee4709c8ac085d10c2329361309d3fb9c7d7126db",
-      "copy/integrations.js": "7430fa71ea3c2d613b28384a870af48e8048e09656e7da79d0accf08bdfd57cc",
+      "copy/integrations.js": "fb95d4574f11a6db111f0d045e15be5547d4cceb940ce1c4eb0933fa1d45a0b8",
       "copy/mcp.js": "08819c5345c2f10733fcb35ecdad04971a94dbe9d4da7468edb352f7fb6b1c68",
       "copy/sign_in.js": "e20bf771b245d6c448141620bbd6bb4e7f74c7e44f17ab3ce36ff7e12a87e8ec",
-      "copy/strings.js": "98303b28de765d6c359db0c0ca1babca2704060c8643e56f44f2ed8b24c8e5e7",
+      "copy/strings.js": "39af6ee630f690feefab89911d9129d24244088432f4610419a55f8b14bb7339",
       "copy/time.js": "01ea725f5d575d3d7833d49346d4969a70ba19cef1fa728b01001af228358133",
       "credential.js": "978bfa81b7ac428c7b536ab7654c254453a874ccacdf16ebb48b0455e7c1a258",
       "credential_meta.js": "9a115afca8406d732ed42544bda2f0ebe259de1421214f6d123e116dbea774c1",
@@ -212,7 +212,7 @@
       "verb_help.js": "52d38e61546855b496d243b45c0817d3c850280a68897eef40fe151540028c39",
       "verb_start.js": "14ed68677a67ef4b6073cc34e32d9aa954c730f336bd161a4817ce8d6859ab8c",
       "verbs.js": "9c5de9851ce5f12cd4e4bf8ce0837ef0f10595fbc619a224f2203928fe9113d4",
-      "version.js": "dce612c4335aaee85c4d9d9b996d647bd138c94de1bd961da9a79ecc362c6809"
+      "version.js": "97398310b53b17eb040fdb5a8b88cd7b346e493640aa5dd7a6d42e450a5ea5ce"
     }
   }
 }

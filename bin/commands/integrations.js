@@ -22,6 +22,7 @@
  */
 import { relativeAge, shortDate } from "../copy/index.js";
 import { INTEGRATIONS as T } from "../copy/integrations.js";
+import { URLS } from "../copy/strings.js";
 import { EXIT } from "../exit.js";
 import { channelCommand, readSignInCommandFor } from "../install.js";
 import { terminalSafe } from "../printable.js";
@@ -43,6 +44,8 @@ const MAX_CODERABBIT_REPOS = 10;
 /** What a usage error may repeat of a stray argument: a word the command knows, or the shape of a flag. Anything else could be a key someone pasted. */
 const KNOWN_WORDS = new Set(["connect", "check", "disconnect", "copilot", "coderabbit", "list"]);
 const FLAG_SHAPE = /^--?[a-z][a-z-]{0,20}$/;
+/** CodeRabbit refused the key or what it may do. */
+const isDenied = (status) => status === 401 || status === 403;
 /** The text of an argument a usage error names, or null when it can't be shown: it is not a known word or a flag. */
 function shownArgument(argument) {
     return KNOWN_WORDS.has(argument) || FLAG_SHAPE.test(argument) ? terminalSafe(shownToken(argument)) : null;
@@ -408,8 +411,12 @@ class Run {
             const me = await asked.me();
             const account = me.kind === "ok" ? accountOf(me.value) : null;
             if (account !== owner) {
-                if (needsToken)
-                    return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(ownerShown), `${account === null ? T.keyAccountWhyUnknown : T.keyAccountWhyOther(terminalSafe(account), ownerShown)} ${T.keyAccountHow}`, T.keyAccountFix(ownerShown), [rerun]);
+                if (needsToken) {
+                    const why = me.kind === "refused" && isDenied(me.status)
+                        ? T.coderabbitDenied(me.status, URLS.codeRabbitIntegration, true)
+                        : `${account === null ? T.keyAccountWhyUnknown : T.keyAccountWhyOther(terminalSafe(account), ownerShown)} ${T.keyAccountHow}`;
+                    return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(ownerShown), why, T.keyAccountFix(ownerShown), [rerun]);
+                }
             }
             else {
                 const all = await asked.find();
@@ -422,7 +429,8 @@ class Run {
                         return this.notOurs(target, ownerShown, rerun, null);
                 }
                 else if (needsToken) {
-                    return this.failing("CODERABBIT_FAILED", T.coderabbitFailedWhat, all.kind === "no-answer" ? T.coderabbitBeforeNoAnswer : T.coderabbitBeforeRefused(all.status), T.stepFailedFix, [rerun]);
+                    const why = all.kind === "no-answer" ? T.coderabbitBeforeNoAnswer : isDenied(all.status) ? T.coderabbitDenied(all.status, URLS.codeRabbitIntegration, false) : T.coderabbitBeforeRefused(all.status);
+                    return this.failing("CODERABBIT_FAILED", T.coderabbitFailedWhat, why, T.stepFailedFix, [rerun]);
                 }
             }
         }
