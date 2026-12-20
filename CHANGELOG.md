@@ -2,6 +2,14 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.6]
+
+### Changed
+
+- **The bundled client is capture 0.21.1.** `integrations connect coderabbit` says what to do when CodeRabbit
+  answers 401 or 403 before anything is made there. See the capture client's README, in the section "What to
+  do when CodeRabbit refuses the key (0.21.1)".
+
 ## [1.1.5]
 
 ### Changed
