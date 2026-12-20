@@ -5,7 +5,10 @@
  * The setup text is the server's alone (the review skill, the Copilot block, CodeRabbit's guidance, the steps left for a person). This client
  * keeps no copy of it, so a finding from the live trial changes the server and not this package.
  *
- * Contract: the review-bot build's CONTRACT.md section B.3 and B.4, retyped.
+ * CodeRabbit has one connection per repository, so its setup comes per repository (`RepoSetup`): on each connection, and, for a repository that isn't
+ * connected yet, as `repository_setup` on a list that names it. The server builds the connection's name in CodeRabbit; this client never does.
+ *
+ * Contract: the review-bot build's CONTRACT.md sections B.3, B.4 and M, retyped.
  */
 const obj = (v) => (v !== null && typeof v === "object" && !Array.isArray(v) ? v : {});
 const text = (v) => (typeof v === "string" && v !== "" ? v : null);
@@ -45,6 +48,16 @@ export function parseSetup(v) {
         coderabbit: { serverName: crName, transport: crTransport, authHeaderName: crHeader, authorizationScheme: crScheme, usageGuidance: guidance, stepsForPerson: rSteps, leftAfterDisconnect: rLeft, leftWithoutKey: rNoKey, leftByHand: rHand },
     };
 }
+export function parseRepoSetup(v) {
+    const d = obj(v);
+    const [repository, serverName, mcpUrl, transport, header, scheme, guidance] = [d.repository, d.server_name, d.mcp_url, d.transport, d.auth_header_name, d.authorization_scheme, d.usage_guidance].map(text);
+    const [steps, left, noKey, byHand] = [strings(d.steps_for_person), strings(d.left_after_disconnect), strings(d.left_without_api_key), strings(d.left_by_hand)];
+    if ([repository, serverName, mcpUrl, transport, guidance].includes(null) || !SLUG.test(repository))
+        return null;
+    if (steps === null || left === null || noKey === null || byHand === null || scheme !== "Bearer" || header !== "Authorization")
+        return null;
+    return { repository: repository, serverName: serverName, mcpUrl: mcpUrl, transport: transport, authHeaderName: header, authorizationScheme: scheme, usageGuidance: guidance, stepsForPerson: steps, leftAfterDisconnect: left, leftWithoutKey: noKey, leftByHand: byHand };
+}
 function repos(v) {
     if (!Array.isArray(v))
         return null;
@@ -65,8 +78,11 @@ export function parseConnection(v) {
     const state = text(d.state);
     const account = text(d.github_account);
     const repositories = repos(d.repositories);
-    const waiting = repos(d.waiting_on_scope);
-    if (id === null || !UUID.test(id) || (d.bot !== "copilot" && d.bot !== "coderabbit") || state === null || !STATES.has(state) || account === null || repositories === null || waiting === null)
+    if (id === null || !UUID.test(id) || (d.bot !== "copilot" && d.bot !== "coderabbit") || state === null || !STATES.has(state) || account === null || repositories === null)
+        return null;
+    // A setup that is there and isn't the contract's is not read around.
+    const setup = d.setup === null || d.setup === undefined ? null : parseRepoSetup(d.setup);
+    if (setup === null && d.setup !== null && d.setup !== undefined)
         return null;
     const read = d.last_read === null || d.last_read === undefined ? null : obj(d.last_read);
     const readAt = read === null ? null : time(read.at);
@@ -77,7 +93,7 @@ export function parseConnection(v) {
         githubAccount: account,
         state: state,
         repositories,
-        waitingOnScope: waiting,
+        setup,
         createdAtMs: time(d.created_at),
         lastRead: read === null || readAt === null ? null : { atMs: readAt, pullRequest: typeof read.pull_request === "number" && Number.isSafeInteger(read.pull_request) ? read.pull_request : null },
         accessEndsAtMs: time(d.access_ends_at),
