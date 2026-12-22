@@ -94,7 +94,7 @@ export const ERROR_CODES = {
     INTEGRATION_NOT_ADMIN: { summary: "The signed-in person is not an admin of the repository on GitHub." },
     INTEGRATION_REPO_PUBLIC: { summary: "A public repository can't be connected to a review bot." },
     INTEGRATION_REPO_NOT_READY: { summary: "The repository isn't covered by the GitHub App, or hasn't been confirmed private lately." },
-    INTEGRATION_ACCOUNTS_DIFFER: { summary: "One connect run named CodeRabbit repositories of more than one GitHub account." },
+    INTEGRATION_ACCOUNTS_DIFFER: { summary: "The repositories of one CodeRabbit connection belong to more than one GitHub account." },
     INTEGRATION_GITHUB_DOWN: { summary: "GitHub could not confirm that the person is an admin of the repository." },
     INTEGRATION_STEP_FAILED: { summary: "A step of connecting a review bot failed after the connection was made." },
     INTEGRATION_NOT_CONNECTED: { summary: "No review bot connection matches, or the person may not change it." },
