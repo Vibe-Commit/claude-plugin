@@ -2,6 +2,16 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.8]
+
+### Changed
+
+- **The bundled client is capture 0.23.0.** CodeRabbit's repositories share one connection again. If
+  CodeRabbit uses it in a public repository, VibeCommit can't block it. Version 0.22.0 can remove a
+  repository but not confirm its Review scope: confirm it on CodeRabbit's page.
+- With version 0.22.0, removing the last repository ends the token and says to delete the connection in
+  CodeRabbit by hand. Until it is deleted there, 0.23.0 does not write over it.
+
 ## [1.1.7]
 
 ### Changed
