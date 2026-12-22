@@ -127,7 +127,7 @@ VibeCommit's own repos, stays behind the project deploy gate.
 
 ## Version
 
-Plugin version is pinned at `1.1.7` in `.claude-plugin/plugin.json`. You only
+Plugin version is pinned at `1.1.8` in `.claude-plugin/plugin.json`. You only
 receive updates when this field is bumped — no surprise rebuilds on every commit.
 
 ## License
