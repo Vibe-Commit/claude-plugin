@@ -185,7 +185,7 @@ function probeTree(top, commonDir) {
 /** The order the agents are shown in, and the keys every count record carries. */
 const AGENT_ORDER = DIALECTS.map((dialect) => dialect.id);
 function emptyAgents() {
-    return { "claude-code": 0, "codex-cli": 0, cursor: 0 };
+    return { "claude-code": 0, "codex-cli": 0, cursor: 0, antigravity: 0 };
 }
 /**
  * Scan this machine. Pure of ambient state: `home` and `env` arrive as data, so a

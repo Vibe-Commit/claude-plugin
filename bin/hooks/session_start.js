@@ -276,7 +276,8 @@ export async function sessionStartPayload(ctx) {
     // Code and Codex quiet. State 6 stays owed (`installOnce`) for the next hook that can speak — Cursor's first
     // `stop`. Ahead of the state-9 branch for the same reason. And it makes no GET: the answer would be a notice nobody sees,
     // and the stale mark stays for a hook that can speak.
-    if (ctx.agentId === "cursor") {
+    // Antigravity's has a field, but it goes to the model and not to the person.
+    if (ctx.agentId === "cursor" || ctx.agentId === "antigravity") {
         if (isCaptureAllowed(ctx.home, keys, slugOf))
             installOnce(ctx, keys);
         return null;

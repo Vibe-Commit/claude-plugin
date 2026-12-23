@@ -66,6 +66,8 @@
  * `CODEX_HOME` and Codex parsed it, recognised the event and clamped the
  * timeout — which it could only do having read the inner entry.
  *
+ * Antigravity's is a third (`NAMED_HOOK`): measured with `agy` 1.6.3, which ran the flat entries under a hook of any name, in seconds.
+ *
  * ⚠ **Writing the wrong shape does not error.** It produces a file that parses,
  * registers nothing, and reports success — the same matches-nothing failure as
  * an unrecognised event name, relocated to the document level.
@@ -85,6 +87,30 @@ import { basename, dirname, join } from "node:path";
 export const AGENT_HOOK_MARKER = "vibecommit-capture-hook v1";
 /** The field carrying it. Leading underscore: a hint that it is not the agent's. */
 const MARKER_KEY = "_vibecommit";
+/**
+ * Antigravity's file is a set of NAMED hooks, `{"<name>": {"<Event>": [{type, command, timeout}]}}`, with no `hooks` key. Everything of ours sits under
+ * one name, so no other hook is ever touched, and the entries carry no marker: the name and the anchored command say whose they are.
+ */
+const NAMED_HOOK = "vibecommit";
+/** The key of the document that holds our events. */
+const containerOf = (shape) => (shape === "antigravity" ? NAMED_HOOK : "hooks");
+/** Our events' entries in a parsed document, or `undefined`. */
+function entriesIn(doc, shape, event) {
+    const container = isRecord(doc) ? doc[containerOf(shape)] : undefined;
+    return isRecord(container) ? container[event] : undefined;
+}
+/**
+ * Why a hook that already has our name in Antigravity's file is left alone, or `null` when it is one this client wrote. ⛔ The name is not proof: a
+ * person can have called their own hook that. And one they turned off stays off.
+ */
+function namedHookRefusal(hook) {
+    const { enabled, ...events } = hook;
+    if (enabled === false)
+        return `its \`${NAMED_HOOK}\` hook is turned off (\`"enabled": false\`)`;
+    const written = (entry) => isRecord(entry) && hasOnlyKeys(entry, ["type", "command", "timeout"]) && typeof entry.command === "string" && parseOurCommand(entry.command)?.verb === "hook --agent=antigravity";
+    const ours = Object.values(events).every((entries) => Array.isArray(entries) && entries.every(written));
+    return ours ? null : `it already has a hook named \`${NAMED_HOOK}\` that VibeCommit didn't write`;
+}
 /** The `version` we mint when CREATING a `cursor` document. */
 const CURSOR_CONFIG_VERSION = 1;
 /**
@@ -202,12 +228,16 @@ binaryExists = () => true) {
     if (shape === "cursor" && doc.version === undefined) {
         doc.version = CURSOR_CONFIG_VERSION;
     }
-    const existingHooks = doc.hooks;
+    const container = containerOf(shape);
+    const existingHooks = doc[container];
     if (existingHooks !== undefined) {
-        if (existingHooks === null || typeof existingHooks !== "object" || Array.isArray(existingHooks)) {
+        if (!isRecord(existingHooks)) {
             // Present and not an object: we cannot merge into it without destroying it.
-            return { kind: "refused", why: "`hooks` is present but is not an object" };
+            return { kind: "refused", why: `\`${container}\` is present but is not an object` };
         }
+        const why = shape === "antigravity" ? namedHookRefusal(existingHooks) : null;
+        if (why !== null)
+            return { kind: "refused", why };
     }
     const hooks = {
         ...(existingHooks ?? {}),
@@ -219,7 +249,7 @@ binaryExists = () => true) {
         if (current !== undefined && !Array.isArray(current)) {
             return {
                 kind: "refused",
-                why: `\`hooks.${registration.event}\` is present but is not an array`,
+                why: `\`${container}.${registration.event}\` is present but is not an array`,
             };
         }
         const entries = [...(current ?? [])];
@@ -256,7 +286,7 @@ binaryExists = () => true) {
         const own = registrations.filter((registration) => registration.event === event);
         foreign += hooks[event].filter((entry) => !own.some((registration) => isOurs(entry, shape, registration, binaryExists))).length;
     }
-    doc.hooks = hooks;
+    doc[container] = hooks;
     return { kind: "merged", text: `${JSON.stringify(doc, null, 2)}\n`, added, updated, foreign };
 }
 /**
@@ -290,6 +320,9 @@ function isOurs(entry, shape, registration, binaryExists) {
         return false;
     if (entry[MARKER_KEY] === AGENT_HOOK_MARKER)
         return true;
+    if (shape === "antigravity") {
+        return hasOnlyKeys(entry, ["type", "command", "timeout"]) && typeof entry.command === "string" && commandIsOurs(entry.command, registration.command, binaryExists);
+    }
     if (shape === "cursor") {
         return (hasOnlyKeys(entry, registration.matcher === undefined ? ["command", "timeout"] : ["matcher", "command", "timeout"]) &&
             typeof entry.command === "string" &&
@@ -323,9 +356,7 @@ export function hasRegistration(raw, shape, registration, binaryExists = existsS
     catch {
         return false;
     }
-    if (!isRecord(doc) || !isRecord(doc.hooks))
-        return false;
-    const entries = doc.hooks[registration.event];
+    const entries = entriesIn(doc, shape, registration.event);
     return Array.isArray(entries) && entries.some((e) => isOurs(e, shape, registration, binaryExists));
 }
 /**
@@ -345,9 +376,7 @@ export function registrationStale(raw, shape, registration, binaryExists = exist
     catch {
         return false;
     }
-    if (!isRecord(doc) || !isRecord(doc.hooks))
-        return false;
-    const entries = doc.hooks[registration.event];
+    const entries = entriesIn(doc, shape, registration.event);
     const mine = parseOurCommand(registration.command);
     if (!Array.isArray(entries) || mine === null)
         return false;
@@ -363,7 +392,7 @@ export function registrationStale(raw, shape, registration, binaryExists = exist
 function commandOf(entry, shape) {
     if (!isRecord(entry))
         return null;
-    if (shape === "cursor")
+    if (shape !== "claude")
         return typeof entry.command === "string" ? entry.command : null;
     if (!Array.isArray(entry.hooks))
         return null;
@@ -424,6 +453,8 @@ function hasOnlyKeys(value, allowed) {
 }
 /** Our entry, in the shape that agent's reader actually validates. */
 function entryFor(shape, registration) {
+    if (shape === "antigravity")
+        return { type: "command", command: registration.command, timeout: registration.timeoutSec };
     if (shape === "cursor") {
         // ⛔ FLAT. `zWu` validates `hooks[event]` as an array of hook SCRIPTS, and
         // `HWu` requires a `command` on each — so a nested `{ hooks: [...] }` object

@@ -57,7 +57,7 @@ export const CODEX_INDEX_SQL = `SELECT ${CODEX_INDEX_COLUMNS.join(", ")} FROM th
 /** How long a locked index is waited for before the adapter gives up (eng review D2). */
 const CODEX_BUSY_TIMEOUT_MS = 1_000;
 /**
- * `node:sqlite`, loaded here and nowhere else, with ITS warning and only its
+ * `node:sqlite`, loaded here and nowhere else (the Antigravity adapter calls this), with ITS warning and only its
  * warning dropped — eng review D2 · A.
  *
  * Node 22 prints `ExperimentalWarning: SQLite is an experimental feature…` to
@@ -73,7 +73,7 @@ const CODEX_BUSY_TIMEOUT_MS = 1_000;
  * something else could emit a warning inside. Lazy: a machine with no Codex
  * never loads the module at all.
  */
-function loadSqlite() {
+export function loadSqlite() {
     const original = process.emitWarning;
     process.emitWarning = ((warning, ...rest) => {
         const type = typeof warning === "string" ? rest[0] : warning.name;
@@ -95,7 +95,7 @@ function hasIndexColumns(db) {
     return CODEX_INDEX_COLUMNS.every((column) => present.has(column));
 }
 /** A locked database is a different line from an unrecognised one. */
-function readFailure(err) {
+export function readFailure(err) {
     return /locked|busy/i.test(err instanceof Error ? err.message : "")
         ? "index locked"
         : "unreadable";

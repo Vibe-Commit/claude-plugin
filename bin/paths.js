@@ -15,7 +15,7 @@
  */
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync } from "node:fs";
-import { dirname, join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { physicalPath } from "./physical_path.js";
 /** Root of the client's own state. Never Claude Code's — see the plan's keychain note. */
 export function rootDir(home) {
@@ -528,6 +528,38 @@ export function isCursorTranscript(root, path) {
     // `<workspace>` / `agent-transcripts` / at least one thing under it.
     return segments.length >= 3 && segments[1] === CURSOR_TRANSCRIPTS_DIR;
 }
+/** Where Antigravity and its three apps keep everything (D236). ⛔ Sign-in files too: `isAntigravityTranscript` is what makes this a safe root. */
+export function antigravityRoot(home) {
+    return join(home, ".gemini");
+}
+/** The terminal's folder, the desktop app's and the IDE's, each with a `brain/` of its own. */
+export const ANTIGRAVITY_APPS = ["antigravity-cli", "antigravity", "antigravity-ide"];
+const ANTIGRAVITY_LOG = [".system_generated", "logs", "transcript_full.jsonl"];
+const CONVERSATION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+/** `<app>/brain/<id>/.system_generated/logs/transcript_full.jsonl`, or null for an id that is not one: it can come from a file, and it goes into a path. */
+export function antigravityTranscript(appDir, id) {
+    return CONVERSATION_ID.test(id) ? join(appDir, "brain", id, ...ANTIGRAVITY_LOG) : null;
+}
+/** The conversation a path of that shape belongs to: its folder's name. Every such file has the same name of its own. */
+export function antigravityConversationOf(path) {
+    const segments = path.split(sep).slice(-5);
+    const id = segments[1] ?? "";
+    return segments[0] === "brain" && CONVERSATION_ID.test(id) && ANTIGRAVITY_LOG.every((name, i) => segments[i + 2] === name) ? id : null;
+}
+/**
+ * Is `path` a transcript under `~/.gemini`? ⛔ One exact shape, on the RESOLVED path: that folder also holds sign-in files, settings and whatever a
+ * conversation saved, and none of them may be opened.
+ */
+export function isAntigravityTranscript(root, path) {
+    if (!isInside(root, path))
+        return false;
+    const realRoot = physicalPath(root, "fail");
+    const realPath = physicalPath(path, "fail");
+    if (realRoot === null || realPath === null || antigravityConversationOf(realPath) === null)
+        return false;
+    const segments = realPath.slice(realRoot.length + 1).split(sep);
+    return segments.length === 6 && ANTIGRAVITY_APPS.includes(segments[0] ?? "");
+}
 /**
  * Where Claude Code writes DELEGATED work — `CR-124`, D76.
  *
@@ -614,14 +646,17 @@ export function subagentFileKey(fileName) {
  * `agent-x` → `agent-agent-x` stay distinct, where "prefix only if missing"
  * maps both onto `agent-x` — two streams sharing one offset ledger.
  *
+ * An Antigravity child's file has the same name as every other conversation's, so its
+ * `<childId>` is the conversation FOLDER's name, still taken from the path alone.
+ *
  * Null when the key would breach the server's 1..128 bound, exactly as
  * `subagentFileKey` is, and null for an empty `<childId>`: a bare `agent-` is
  * REJECTED by `cr008`'s CHECK (`like 'agent-_%'`), and its C5 cell pins that.
  */
-export function announcedSubagentFileKey(fileName) {
-    if (!fileName.endsWith(TRANSCRIPT_SUFFIX))
+export function announcedSubagentFileKey(path) {
+    if (!path.endsWith(TRANSCRIPT_SUFFIX))
         return null;
-    const childId = fileName.slice(0, -TRANSCRIPT_SUFFIX.length);
+    const childId = antigravityConversationOf(path) ?? basename(path, TRANSCRIPT_SUFFIX);
     if (childId === "")
         return null;
     const key = `agent-${childId}`;
@@ -859,5 +894,9 @@ export function codexHooksPath(home, env) {
 }
 export function cursorHooksPath(home) {
     return join(home, ".cursor", "hooks.json");
+}
+/** The file Antigravity's documentation names for hooks that run in every project. */
+export function antigravityHooksPath(home) {
+    return join(antigravityRoot(home), "config", "hooks.json");
 }
 //# sourceMappingURL=paths.js.map

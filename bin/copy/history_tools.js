@@ -1,8 +1,8 @@
 /** What `connect` and `backfill` say about VibeCommit's history tools, and what to ask an agent once it has them. */
 /** What each agent is called in a sentence. */
-export const AGENT_NAMES = { "claude-code": "Claude Code", "codex-cli": "Codex", cursor: "Cursor" };
+export const AGENT_NAMES = { "claude-code": "Claude Code", "codex-cli": "Codex", cursor: "Cursor", antigravity: "Antigravity" };
 /** What `--agents` is given for it in a printed command. */
-export const AGENT_FLAG_NAMES = { "claude-code": "claude-code", "codex-cli": "codex", cursor: "cursor" };
+export const AGENT_FLAG_NAMES = { "claude-code": "claude-code", "codex-cli": "codex", cursor: "cursor", antigravity: "antigravity" };
 export const HISTORY_TOOLS = {
     // --- the question, at a terminal ---
     heading: "Which agents get VibeCommit's history tools?",
@@ -35,7 +35,7 @@ export const HISTORY_TOOLS = {
     canRead: (agent) => `From its next session on, ${agent} can read every session you can read.`,
     undo: (agent, command) => `To take the history tools out of ${agent} again: ${command}`,
     undoInFile: (agent, file) => `To take the history tools out of ${agent} again, remove "vibecommit" from ${file}.`,
-    anyAgent: "<claude-code|codex|cursor>",
+    anyAgent: "<claude-code|codex|cursor|antigravity>",
     leftOut: (agent, command) => `${agent} does not have VibeCommit's history tools. To add them: ${command}`,
     notRecognized: (command) => `No agent got VibeCommit's history tools, because none was recognized as running this. To add them: ${command}`,
     // --- what next ---
