@@ -2,6 +2,14 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.9]
+
+### Changed
+
+- **The bundled client is capture 0.24.0.** It also records Google Antigravity's terminal, `agy`. This plugin sets up Claude Code
+  only: to record Antigravity, install the CLI and run `vibecommit connect`. See the capture client's README, in the section
+  "Google Antigravity (0.24.0)".
+
 ## [1.1.8]
 
 ### Changed
