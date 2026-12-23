@@ -21,7 +21,7 @@ import { emitKeypressEvents } from "node:readline";
 import { GROUP_CAP, notListedBlock, } from "./picker.js";
 import { SCAN, PICKER, shortDate } from "./copy/index.js";
 import { CURSOR, WRAP_COLUMNS, clipDisplay, paint, truncateMiddle, wrap } from "./term.js";
-const AGENTS = ["claude-code", "codex-cli", "cursor"];
+const AGENTS = ["claude-code", "codex-cli", "cursor", "antigravity"];
 /** 4.6: at most this many selectable rows are drawn, and rows plus their group headings take at most `MAX_LINES` lines. */
 const MAX_ROWS = 12;
 const MAX_LINES = 15;

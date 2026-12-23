@@ -45,7 +45,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { admitsTranscript, canonicalHookEvent, dialectFor } from "./agents/registry.js";
+import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor } from "./agents/registry.js";
 import { loadCredential } from "./credential.js";
 import { forgetFirings, readCursor, readFirings } from "./firing.js";
 import { CAPTURE_NOT_APPROVED } from "./post.js";
@@ -55,7 +55,7 @@ import { DRAIN_IDLE_MS } from "./policy.js";
 import { SESSION_END_EVENT } from "./hooks/session_end.js";
 import { sessionFileStem, sessionFiringsPath, uploaderDrainHourPath } from "./paths.js";
 import { REQUEST_TIMEOUT_MS, SESSION_BEAT_MS, SESSION_LOCK_STALE_MS, closeForSeal, sealGuardAllows, sealOutcome, servesThisAccount } from "./replay.js";
-import { dialectIsolates, listTargetRecords, loadTargetRecord, resolveTargets, stopKeyOf, LockLostError } from "./session_targets.js";
+import { dialectIsolates, findSubagentTranscriptsChecked, listTargetRecords, loadTargetRecord, resolveTargets, stopKeyOf, LockLostError } from "./session_targets.js";
 import { fileState, loadSessionState, pruneDeliveredEndHold, sealIsCurrent, trimEndHold } from "./state.js";
 import { queueAccount } from "./upload_account.js";
 /** Bytes the drain may send in one worker's life (plan §3.9). */
@@ -335,10 +335,22 @@ function cappedSubSize(cap, ledger, file) {
     return Math.min(file.size, withEndHold(ledger, file.fileKey, cap.sub[file.fileKey] ?? 0));
 }
 /**
+ * Antigravity has no event for the end of a session, and its last `Stop` says "busy" when a command was left running or a sub-agent was cut off. Its
+ * session counts as over once its sub-agents have been quiet for `DRAIN_IDLE_MS` too (the caller asks the same of the main file). ⚠ One that wakes
+ * after that gets the rest of its turn as a turn of its own; without this the turn would never be filed.
+ */
+function quietWithNoEnd(cfg, transcript, nowMs) {
+    if (dialectFor(agentForTranscript(cfg.home, cfg.env, transcript)).eventNames.SessionEnd !== null)
+        return false;
+    const { found, listFailed } = findSubagentTranscriptsChecked(cfg.home, cfg.env, transcript, "sizes");
+    return !listFailed && found.every((file) => nowMs - file.mtimeMs >= DRAIN_IDLE_MS);
+}
+/**
  * R8 · THE DRAIN SEAL'S PRECONDITIONS. A session the worker's own seal missed: it ended (the LAST firing is a `SessionEnd`, so no resume is known to the log),
  * every live target is not yet sealed by the `state.ts` comparison (no receipt at or after the last delivery), the transcript has been quiet for
  * `DRAIN_IDLE_MS`, and the TRANSCRIPT's dialect says what grew since that firing is not a conversation (`growthAllowsSeal`). A session whose last firing is a
  * `Stop` is NOT sealed here, however long it has been idle: that is the rejected "idle seal" (D2), which would split the turn of a live session that wakes.
+ * The one exception is an agent with NO event for a session's end (`quietWithNoEnd`): there, no later hook can ever close it.
  * Pure but for reads. `null` when any condition fails: the drain does what it always did.
  */
 function sealCandidate(cfg, record, transcript, size, live, nowMs, cap) {
@@ -347,7 +359,7 @@ function sealCandidate(cfg, record, transcript, size, live, nowMs, cap) {
     if (cap.kind !== "capped")
         return null;
     const last = cap.last;
-    if (canonicalHookEvent(dialectFor(last.agent), last.event) !== SESSION_END_EVENT)
+    if (canonicalHookEvent(dialectFor(last.agent), last.event) !== SESSION_END_EVENT && !quietWithNoEnd(cfg, transcript, nowMs))
         return null;
     let modifiedAt;
     try {
@@ -445,7 +457,9 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             continue;
         }
         // C28: a dialect that cannot isolate is never owed; it delivers only the repo each turn ends in, on that turn's own firing.
-        if (!dialectIsolates(cfg.home, cfg.env, transcript)) {
+        // An agent with no event for a session's end is served for ONE thing, the seal of its last turn, in the repo that turn's own firing ended in.
+        const sealOnly = !dialectIsolates(cfg.home, cfg.env, transcript);
+        if (sealOnly && dialectFor(agentForTranscript(cfg.home, cfg.env, transcript)).eventNames.SessionEnd !== null) {
             forgetIfOld();
             continue;
         }
@@ -492,6 +506,10 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
         });
         // R8: an ended session the worker's seal missed is sealed here, even when nothing is behind.
         const sealing = sealCandidate(cfg, record, transcript, size, live, now, cap);
+        if (sealOnly && sealing === null) {
+            forgetIfOld();
+            continue;
+        }
         if (!behind && record.settled && sealing === null) {
             rotate();
             continue;
@@ -517,6 +535,11 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             continue;
         }
         sealingNow = sealCandidate(cfg, record, transcript, size, live, now, lockedCap);
+        if (sealOnly && sealingNow === null) {
+            claim.release();
+            rotate();
+            continue;
+        }
         const lockedEof = lockedCap.kind === "capped" ? Math.min(size, lockedCap.eof) : size;
         const startedAt = nowMs();
         // The lock goes stale in four beats, not in a request timeout: a timer keeps it alive through a long request (as `replayStep`'s does).
@@ -534,7 +557,7 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                     env: cfg.env,
                     sessionId: record.sessionId,
                     transcriptPath: transcript,
-                    turnEndCwd: null,
+                    turnEndCwd: sealOnly && lockedCap.kind === "capped" ? lockedCap.last.cwd : null,
                     mode: "turn",
                     nowMs: nowMs(),
                     drain: true,

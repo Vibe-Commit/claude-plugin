@@ -12,6 +12,8 @@ const KINDS = [
     ["claudecode", "claude_code"],
     ["codex", "codex_cli"],
     ["cursor", "cursor"],
+    // `antigravity-client`.
+    ["antigravity", "antigravity"],
     ["visualstudiocode", "vscode_copilot"],
     ["vscode", "vscode_copilot"],
     ["windsurf", "windsurf"],

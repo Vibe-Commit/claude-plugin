@@ -36,7 +36,7 @@ export const GROUP_CAP = 8;
 const GAP = 3;
 /** The width of the lead before a name: a right-aligned number and two spaces, or a cursor and a tick box. */
 const LEAD = 8;
-const AGENT_ORDER = ["claude-code", "codex-cli", "cursor"];
+const AGENT_ORDER = ["claude-code", "codex-cli", "cursor", "antigravity"];
 export const NO_CHANGE = {
     addOwners: [],
     addRepos: [],
@@ -116,7 +116,7 @@ function splitSlug(slug) {
     return { owner, name: owner === "" ? slug : slug.slice(owner.length + 1) };
 }
 function emptyAgents() {
-    return { "claude-code": 0, "codex-cli": 0, cursor: 0 };
+    return { "claude-code": 0, "codex-cli": 0, cursor: 0, antigravity: 0 };
 }
 export function buildModel(input) {
     const { grants } = input;

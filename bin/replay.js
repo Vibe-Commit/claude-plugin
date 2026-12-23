@@ -32,6 +32,7 @@ import { SEAL_GROWTH_MAX_BYTES, UNKNOWN_AGENT_ID } from "./agents/types.js";
 import { DEFAULT_HOOK_BUDGET_MS, deliverFiring, fileSize, scannedOffsets, turnEndCwd, wait, } from "./hooks/entry.js";
 import { claimSessionWriter } from "./hooks/fire_lock.js";
 import { closeSync, openSync, readSync } from "node:fs";
+import { antigravityFinished } from "./agents/antigravity.js";
 import { SESSION_END_EVENT, settleDelayMs, settledSize } from "./hooks/session_end.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint } from "./post.js";
 import { sessionFileStem } from "./paths.js";
@@ -184,7 +185,10 @@ async function deliverOne(cfg, read, heartbeat, isLastLine, sealStem) {
         eventName: f.event,
         ...(f.announced === undefined ? {} : { agentTranscriptPath: f.announced }),
     };
-    const event = canonicalHookEvent(dialectFor(f.agent), f.event);
+    const named = canonicalHookEvent(dialectFor(f.agent), f.event);
+    // Antigravity: a turn with sub-agents can end without a Stop that says so. Only the log's last line is asked: a later one knows more.
+    const finished = named === "Stop" && isLastLine && dialectFor(agentForTranscript(cfg.home, cfg.env, f.transcript)).id === "antigravity" && antigravityFinished(f.transcript);
+    const event = finished ? SESSION_END_EVENT : named;
     const isSessionEnd = event === SESSION_END_EVENT;
     // `SessionEnd` is settled HERE, not in the hook: the hook no longer waits (plan §3.1 step 6). Never smaller than the size it recorded.
     //

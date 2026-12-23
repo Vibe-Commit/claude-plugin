@@ -27,6 +27,7 @@
  * boundary.
  */
 import { isInside, isInsideAny } from "../paths.js";
+import { ANTIGRAVITY } from "./antigravity.js";
 import { CLAUDE_CODE } from "./claude_code.js";
 import { CODEX_CLI } from "./codex_cli.js";
 import { CURSOR } from "./cursor.js";
@@ -41,7 +42,7 @@ import { HOOK_EVENTS, UNKNOWN_AGENT_ID, } from "./types.js";
  * does not recognise it, the default extractor runs, and the row lands `unknown`
  * permanently with no error anywhere.
  */
-export const DIALECTS = [CLAUDE_CODE, CODEX_CLI, CURSOR];
+export const DIALECTS = [CLAUDE_CODE, CODEX_CLI, CURSOR, ANTIGRAVITY];
 /**
  * What an invocation with no `--agent=` is.
  *

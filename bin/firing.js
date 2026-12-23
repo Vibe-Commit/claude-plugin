@@ -410,10 +410,10 @@ export function stampLive(home, key, atMs, agent) {
     }
 }
 /**
- * The agents a `.live` stamp may name. `Record<AgentId, true>` so a fourth agent is a COMPILE error here until it is listed: a stamp naming an agent
+ * The agents a `.live` stamp may name. `Record<AgentId, true>` so another agent is a COMPILE error here until it is listed: a stamp naming an agent
  * this client does not know reads as "unknown", the same as no field.
  */
-const KNOWN_AGENTS = { "claude-code": true, "codex-cli": true, cursor: true };
+const KNOWN_AGENTS = { "claude-code": true, "codex-cli": true, cursor: true, antigravity: true };
 /** The `.live` stamp at `path`, or null when absent, unreadable or `at` is not a positive number. Unknown fields are ignored; an unknown `agent` reads as null. */
 export function readLiveStamp(path) {
     try {

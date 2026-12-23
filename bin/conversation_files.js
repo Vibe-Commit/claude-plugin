@@ -1296,7 +1296,7 @@ export function programNamesConversationFolder(source) {
 // Keyed inputs
 // ---------------------------------------------------------------------------
 /** Keys whose string (or strings) is a shell command. */
-const SHELL_KEYS = new Set(["command", "cmd"]);
+const SHELL_KEYS = new Set(["command", "cmd", "CommandLine"]);
 /** Keys whose string is a path a tool may expand as a glob (and, for the redactor, a path). */
 const PATH_KEYS = new Set(["path", "file_path", "notebook_path", "glob", "paths"]);
 /** How a key's string is read, for `tool`: as a shell command, as a path a tool expands, or literally. */

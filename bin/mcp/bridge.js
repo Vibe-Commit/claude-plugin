@@ -31,6 +31,11 @@ const RPC = { parse: -32700, invalidRequest: -32600, methodNotFound: -32601, inv
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const isId = (value) => typeof value === "string" || typeof value === "number";
 const text = (value, fallback) => (typeof value === "string" && value !== "" ? value : fallback);
+/** The session a call says it comes from: Codex's `sessionId`, or Antigravity's root conversation, the one its sub-agents are recorded under. */
+function sessionIn(meta) {
+    const id = isObject(meta) ? (meta.sessionId ?? meta["antigravity.google/root_conversation_id"]) : null;
+    return typeof id === "string" ? id : null;
+}
 const toolError = (message) => ({ content: [{ type: "text", text: message }], isError: true });
 /** The server's result without the two fields only its own protocol version has. */
 function agentResult(result) {
@@ -125,7 +130,7 @@ export function createBridge(deps) {
         const reply = (result) => deps.send({ jsonrpc: "2.0", id, result });
         if (deps.endpoint === null)
             return reply(toolError(MCP.badAddress));
-        const sessionId = isObject(given._meta) && typeof given._meta.sessionId === "string" ? given._meta.sessionId : null;
+        const sessionId = sessionIn(given._meta);
         const cancel = new AbortController();
         const limitMs = deps.callTimeoutMs ?? CALL_TIMEOUT_MS;
         const late = AbortSignal.timeout(limitMs);

@@ -24,7 +24,7 @@ import { INGEST_TOKEN_PREFIX } from "../credential.js";
 /** `--help` copy. The `why` line is verbatim-approved (D61 §PS6) — do not reword. */
 export const HELP = {
     usage: "vibecommit <command> [options]",
-    tagline: "Record coding-agent sessions (Claude Code, Codex, Cursor) against the commits they produced.",
+    tagline: "Record coding-agent sessions (Claude Code, Codex, Cursor, Antigravity) against the commits they produced.",
     /**
      * PR-A T14 (plan 4.3): the one-line descriptions the TOP-LEVEL help lists. `commands` below stays the full sentence each
      * verb's own `--help` opens with. `off` and `auth` keep today's meanings until PR-B and PR-C (ENG-7).
@@ -94,7 +94,7 @@ export const HELP = {
         connect: {
             usage: "vibecommit connect [owner/repo | owner/ | .]... [--agents <list>] [--github <account>] [--device] [--sign-in] [--no-backfill] [--typed]",
             options: [
-                ["--agents", "The agents that get VibeCommit's history tools: claude-code, codex, cursor, or several with commas. They can read every session you can read."],
+                ["--agents", "The agents that get VibeCommit's history tools: claude-code, codex, cursor, antigravity, or several with commas. They can read every session you can read."],
                 ["--github", "The GitHub account to sign in as. A machine signed in as another one switches to it."],
                 ["--device", "Sign in with a code approved on another device, for a machine with no browser."],
                 // T7 (4.9, DX-12 as amended by ENG-16): the amended line. DX-12's own "Send nothing written before this run" overclaimed (a session
@@ -1221,7 +1221,7 @@ export const SCAN = {
     sessions: (count) => `${count} ${count === 1 ? "session" : "sessions"}`,
     since: (date) => `since ${date}`,
     /** What an agent is called on a repo's second line. The ids are wire values, not labels. */
-    agent: { "claude-code": "Claude Code", "codex-cli": "Codex", cursor: "Cursor" },
+    agent: { "claude-code": "Claude Code", "codex-cli": "Codex", cursor: "Cursor", antigravity: "Antigravity" },
     notListed: "Not listed here:",
     noRemote: (count, connect) => count === 1 ? `1 repo with no remote: run \`${connect}\` inside it` : `${count} repos with no remote: run \`${connect}\` inside each`,
     /**
@@ -1479,7 +1479,7 @@ export const PICKER = {
     emptyNone: "No coding-agent sessions were found on this machine.",
     emptyExpected: 
     // P7 ruling (2026-11-22): with the empty screen's separate Codex trust line removed (4bfd207), the limit is in the claim itself.
-    "That's expected on a new machine. Type the owners or repos to capture. Every clone of them is captured once Claude Code, Codex or Cursor runs in it; Codex runs new hooks only after you trust them.",
+    "That's expected on a new machine. Type the owners or repos to capture. Every clone of them is captured once Claude Code, Codex, Cursor or Antigravity runs in it; Codex runs new hooks only after you trust them.",
     emptyType: "Type owner/ or owner/repo, for example your-org/.",
     /** Sessions exist but none could be listed (the `Not listed here:` block is not empty): scan's own wording. */
     emptyListable: "Type owner/ or owner/repo, for example your-org/, to capture a repository that is not listed.",
@@ -1597,7 +1597,7 @@ export const PICKER = {
     /** "Capture is on" (D18 · 12A, D19 · 13A). */
     onFor: (summary) => `Capture is on for ${summary} on this machine.`,
     // T8: the proof is built by `AGENT_HOOKS.proof`, from the agents that were set up. This string is kept for its other callers.
-    onProof: "The next Claude Code, Codex or Cursor session in any of them is captured. In Claude Code, its first reply then shows \"VibeCommit captured this session.\"",
+    onProof: "The next Claude Code, Codex, Cursor or Antigravity session in any of them is captured. In Claude Code, its first reply then shows \"VibeCommit captured this session.\"",
     stopOne: "To stop one repo, run inside it:",
     onNewLaptop: (names) => `Capture is on for ${names} on this machine.`,
     onNewLaptopProof: "No clone of it is here yet. Clone one and open a coding agent in it; that session is captured.",

@@ -49,11 +49,14 @@ import { STAMP_EVENT, STAMP_REGISTERED_TIMEOUT_MS, STAMPED_TOOL_NAMES } from "./
  * Every event this client registers, in one agent's own vocabulary: the lifecycle events for every agent, and what tells a history search
  * which session it comes from. In Claude Code that is the caller-session stamp (`hooks/stamp.ts`), one `PreToolUse` entry per stamped tool
  * name with that exact name as its matcher. In Cursor it is one `beforeMCPExecution` entry that leaves a note for `vibecommit mcp`
- * (`hooks/cursor_stamp.ts`). Codex needs none: the server reads its `_meta.sessionId`.
+ * (`hooks/cursor_stamp.ts`). Codex and Antigravity need none: each names its session in the call's `_meta` (`mcp/bridge.ts`).
  */
 export function registrationsFor(dialect, binPath) {
-    const lifecycle = HOOK_EVENTS.map((event) => ({
-        event: dialect.eventNames[event],
+    const lifecycle = HOOK_EVENTS.flatMap((event) => {
+        const name = dialect.eventNames[event];
+        return name === null ? [] : [{ event, name }];
+    }).map(({ event, name }) => ({
+        event: name,
         command: hookCommand(binPath, dialect.id),
         // ⛔ SECONDS, from the registry's milliseconds. Every one of the three
         // configs takes seconds; `EventBudget` is in milliseconds because the

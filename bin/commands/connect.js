@@ -1294,6 +1294,7 @@ const AGENT_LABELS = {
     "claude-code": "Claude Code",
     "codex-cli": "Codex CLI",
     cursor: "Cursor",
+    antigravity: "Antigravity",
 };
 /** Pin the test capture's transcript for `projectKey`, judging its age now. Reads only. */
 export function pinTestTranscript(ctx, projectKey) {

@@ -52,6 +52,7 @@ import { dialectIsolates, evidenceSpecFor, findSubagentTranscripts, findSubagent
 import { readSpoolUnion } from "../spool_union.js";
 import { fileState, loadSessionState, saveSessionState, withFileState } from "../state.js";
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor, } from "../agents/registry.js";
+import { antigravityHookInput } from "../agents/antigravity.js";
 import { UNKNOWN_AGENT_ID } from "../agents/types.js";
 import { FIRING_VERSION, MAX_FIRING_SUB_FILES, capRoots, recordFiring, liveAtOf, liveStampKeys, stampLive } from "../firing.js";
 import { uploadIdentity } from "../upload_account.js";
@@ -166,6 +167,8 @@ export function parseHookInput(raw) {
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
         return null;
     const o = parsed;
+    if (o.conversationId !== undefined && o.session_id === undefined)
+        return antigravityHookInput(o);
     const sessionId = o.session_id;
     const transcriptPath = o.transcript_path;
     const cwd = o.cwd;
@@ -200,11 +203,14 @@ export function parseHookInput(raw) {
  * Cursor transcript) whose hook cwd is not a work tree, the turn-end folder is the first workspace root that is. Everything after is unchanged:
  * `resolveProjectKeys` -> `isCaptureAllowed` -> the transcript confinement. A root only NAMES a repo; consent and confinement still decide.
  */
+/** The agents whose hook message lists the folders they have open. */
+const namesItsFolders = (agent) => agent === "cursor" || agent === "antigravity";
 export function turnEndCwd(ctx, input) {
     const roots = input.workspaceRoots;
     if (roots === undefined || roots.length === 0)
         return input.cwd;
-    if (agentForTranscript(ctx.home, ctx.env, input.transcriptPath) !== "cursor")
+    const agent = agentForTranscript(ctx.home, ctx.env, input.transcriptPath);
+    if (!namesItsFolders(agent))
         return input.cwd;
     // The hook's own folder is kept ONLY when its work tree is one of the workspace's (a project-level hook runs IN the workspace). A work tree that is not
     // among the roots is a config folder under git (people version `~/.claude` or keep $HOME in git): filing a Cursor transcript under that repository would
@@ -214,6 +220,9 @@ export function turnEndCwd(ctx, input) {
     // spawn reads as "not a work tree". The caller resolves the full keys once, for the folder this returns. The WORKER calls this same function for a
     // firing whose hook came up empty (`replay.ts`), with no window armed.
     const own = gitToplevel(input.cwd);
+    // Antigravity's message carries its own `cwd`, so a work tree there is the answer. The workspace is asked only when it is none.
+    if (agent === "antigravity" && own !== null)
+        return input.cwd;
     let firstRoot = null;
     for (const root of roots) {
         const top = gitToplevel(root);
@@ -378,7 +387,9 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     // session-keyed states can fire BEFORE a project has been resolved at all —
     // `unsupported_runtime` fires before anything else runs. Only
     // `capture_confirmed` needs one, and only it supplies one.
-    const notice = (state, repoKey = null, rejected, endsAt, cloneKey, account) => renderNotice({
+    const notice = (state, repoKey = null, rejected, endsAt, cloneKey, account) => 
+    // Antigravity reads a hook's output as instructions of its own and shows the person none of ours. Silent, and nothing is claimed (`status` says it).
+    ctx.agentId === "antigravity" ? null : renderNotice({
         home: ctx.home,
         sessionId: input.sessionId,
         nodeVersion: ctx.nodeVersion,
@@ -526,7 +537,7 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
         ...subSizesOf(ctx, input),
         // U11 (recovery): a Cursor hook that parsed workspace roots and still resolved NO repo (its spawn window refused or timed out a `git` call, or none of
         // the roots is a work tree) hands the roots to the worker, which has no window and re-runs `turnEndCwd` before it settles the session. Never when keys resolved.
-        ...(keys === null && input.workspaceRoots !== undefined && agentForTranscript(ctx.home, ctx.env, input.transcriptPath) === "cursor" ? { roots: capRoots(input.workspaceRoots) } : {}),
+        ...(keys === null && input.workspaceRoots !== undefined && namesItsFolders(agentForTranscript(ctx.home, ctx.env, input.transcriptPath)) ? { roots: capRoots(input.workspaceRoots) } : {}),
     };
     // recordFiring, never appendFiring: an over-cap line is retried without its sub-agent map instead of being lost. Pinned by
     // test/firing.test.ts "the hook records its firing through recordFiring (the retry without the sub-agent map), never appendFiring directly".
@@ -1043,10 +1054,10 @@ export async function deliverSubagents(opts) {
     // a fallback chain. Written this way so `findSubagentFiles` is byte-unchanged
     // and `CR-204`'s root-derived gating (pinned by `test/wire-agent.test.ts` G4)
     // keeps its meaning.
-    const discovered = [
-        ...findSubagentFiles(ctx, input.transcriptPath),
-        ...announcedSubagentFiles(ctx, input),
-    ];
+    //
+    // Antigravity is the exception: its index lists the child a hook announces as well, and the list has it once.
+    const found = findSubagentFiles(ctx, input.transcriptPath);
+    const discovered = [...found, ...announcedSubagentFiles(ctx, input).filter((file) => !found.some((f) => f.fileKey === file.fileKey))];
     const key = { repoKey: projectKey, sessionId: input.sessionId };
     const before = loadSessionState(ctx.home, key);
     // ⛔ A FILE SHORTER THAN WHAT WAS SENT OF IT WAS REPLACED, and what it holds now has never been sent. `nextSpan` sends such a file again from byte 0, as it
@@ -1331,7 +1342,7 @@ function announcedSubagentFiles(ctx, input) {
     // main transcript, which was gated separately and says nothing about this one.
     if (!admitsTranscript(ctx.home, ctx.env, announced))
         return [];
-    const fileKey = announcedSubagentFileKey(basename(announced));
+    const fileKey = announcedSubagentFileKey(announced);
     if (fileKey === null)
         return [];
     try {

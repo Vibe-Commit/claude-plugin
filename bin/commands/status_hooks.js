@@ -23,6 +23,7 @@ const AGENT_LABELS = {
     "claude-code": "Claude Code",
     "codex-cli": "Codex CLI",
     cursor: "Cursor",
+    antigravity: "Antigravity",
 };
 /**
  * T8 (D-CODEX): does this machine hold any of our Codex hooks? The Codex trust line in `status` prints only then. Read-only.

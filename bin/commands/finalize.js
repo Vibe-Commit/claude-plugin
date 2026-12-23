@@ -54,7 +54,7 @@ import { recordedAccount, uploadIdentity } from "../upload_account.js";
 import { REQUEST_TIMEOUT_MS, replayAllUnderLock, waitsForAccount } from "../replay.js";
 import { FOLDER_REPOSITORY_FORBIDDEN } from "../policy.js";
 import { LockLostError, dialectIsolates, resolveTargets, stopKeyOf, stopTarget } from "../session_targets.js";
-import { credentialsPath, repoSessionsDir, sessionStatePath } from "../paths.js";
+import { ANTIGRAVITY_APPS, antigravityRoot, antigravityTranscript, credentialsPath, repoSessionsDir, sessionStatePath } from "../paths.js";
 import { ingestUrl } from "../post.js";
 import { resolveProjectKeys } from "../project.js";
 import { loadSessionState, openTailForRepo, stuckForRepo } from "../state.js";
@@ -916,6 +916,8 @@ function recentSessions(home, repoKey, nowMs) {
 /**
  * `<root>/<project dir>/<session>.jsonl` under any of the agents' transcript roots, confined as a hook's is.
  *
+ * Then an Antigravity conversation, which is a folder of that name.
+ *
  * 0.17.8: when that finds nothing, a Codex rollout by thread id (`findCodexRollout`: the id is checked before any path is built, and
  * several rollouts throw `AmbiguousCodexSession` rather than one being picked), admitted by the same registry gate. The loop above is
  * unchanged, so a Claude Code session resolves exactly as before. Exported for the paired-test harness, which waits on the file this
@@ -935,6 +937,11 @@ export function findTranscript(home, env, sessionId) {
             if (existsSync(candidate) && admitsTranscript(home, env, candidate))
                 return candidate;
         }
+    }
+    for (const app of ANTIGRAVITY_APPS) {
+        const candidate = antigravityTranscript(join(antigravityRoot(home), app), sessionId);
+        if (candidate !== null && admitsTranscript(home, env, candidate))
+            return candidate;
     }
     const rollout = findCodexRollout(home, env, sessionId);
     return rollout !== null && admitsTranscript(home, env, rollout) ? rollout : null;

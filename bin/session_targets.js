@@ -25,9 +25,10 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { antigravityChildren } from "./agents/antigravity.js";
 import { findCodexChildren } from "./agents/codex_children.js";
 import { codexThreadIdOf } from "./agents/codex_cli.js";
-import { agentForTranscript, DIALECTS, dialectFor, transcriptRoots } from "./agents/registry.js";
+import { admitsTranscript, agentForTranscript, DIALECTS, dialectFor, transcriptRoots } from "./agents/registry.js";
 import { CALL_LOG_BUDGET_BYTES, DIR_OVERHEAD_BYTES, boundedId, bytesOf, storedBytes } from "./bounded_id.js";
 import { nearestExistingPhysical, pathTooLong, physicalPath } from "./physical_path.js";
 import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
@@ -36,7 +37,7 @@ import { writeFileAtomic } from "./atomic_write.js";
 import { captureStanding, normalizeSlug } from "./consent.js";
 import { folderStandingOf } from "./folder_grants.js";
 import { strictRepoSlug } from "./git.js";
-import { isInside, isInsideAny, repoKeyDigest, sessionFileStem, sessionsRoot, sessionStatePath, sessionTargetsPath, subagentFileKey, subagentsDir, targetsDir, } from "./paths.js";
+import { announcedSubagentFileKey, isInside, isInsideAny, repoKeyDigest, sessionFileStem, sessionsRoot, sessionStatePath, sessionTargetsPath, subagentFileKey, subagentsDir, targetsDir, } from "./paths.js";
 import { confinementRoots, resolveProjectKeys } from "./project.js";
 import { rulesFor, rulesForTranscript } from "./redact.js";
 import { resolveCaps } from "./policy.js";
@@ -798,6 +799,18 @@ export function findSubagentTranscriptsChecked(home, env, transcriptPath, purpos
         const sessionId = codexThreadIdOf(transcriptPath);
         const found = purpose === "firing-cap" ? listing.found : sessionId === null ? [] : listing.found.filter((child) => codexChildMayFold(home, env, sessionId, child));
         return { found: found.map(({ path, fileKey, size, mtimeMs }) => ({ path, fileKey, size, mtimeMs })), listFailed: listing.listFailed };
+    }
+    // Antigravity: its index names each sub-agent's parent. Read only to send, after consent; before that a hook knows the child it announced.
+    if (dialect.id === "antigravity" && (purpose === "deliver" || purpose === "sizes")) {
+        const children = antigravityChildren(transcriptPath);
+        if (children === null)
+            return { found: [], listFailed: true };
+        const found = children.flatMap(({ path }) => {
+            const fileKey = announcedSubagentFileKey(path);
+            const stat = admitsTranscript(home, env, path) ? statSync(path, { throwIfNoEntry: false }) : undefined;
+            return fileKey === null || stat === undefined || (stat.size === 0 && purpose !== "sizes") ? [] : [{ path, fileKey, size: stat.size, mtimeMs: stat.mtimeMs }];
+        });
+        return { found: found.sort((a, b) => a.mtimeMs - b.mtimeMs), listFailed: false };
     }
     if (mechanism !== "discover")
         return { found: [], listFailed: false };

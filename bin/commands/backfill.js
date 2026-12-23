@@ -28,7 +28,7 @@
  * transcript: the `cwd` of the first record that carries one (`firstRecordedCwd`). It uploads only if that path is
  * absolute, exists, is a git work tree, and is the same clone (common dir) the folder was matched to. This is an exception
  * to D60 §D6 (the client may display transcripts but not analyze them), exception 1: the scan, the picker and the offer open
- * no transcript, and nothing else is read from this one. Codex needs no folder check (its index already holds the real `cwd`);
+ * no transcript, and nothing else is read from this one. Codex and Antigravity need no folder check (their indexes already hold the real folder);
  * its exception 2 (P11, 2026-12-04, `paths.ts`) reads a rollout's FIRST LINE, after the same yes and checks, only to tell a
  * session of its own from a sub-agent that travels under its parent's (`codexAdmission`). Cursor records no folder at all (measured, STATIC), so its sessions are never uploaded and are counted instead.
  */
@@ -46,7 +46,7 @@ import { EXIT } from "../exit.js";
 import { firstReflogSeconds, onceStrictRepoSlug } from "../git.js";
 import { FOLDER_REPOSITORY_FORBIDDEN } from "../policy.js";
 import { CAPTURE_NOT_APPROVED, ingestUrl } from "../post.js";
-import { isCodexFoldId } from "../paths.js";
+import { antigravityConversationOf, isCodexFoldId } from "../paths.js";
 import { readAncestry } from "../process_ancestry.js";
 import { resolveProjectKeys } from "../project.js";
 import { TOP_LEVEL_CWD_ONLY, codexFoldSkipOf, findSubagentTranscriptsChecked, forgetCodexFoldSkips, groupKey, loadTargetRecord, scanTranscriptKeys, stopKeyOf, stopTarget } from "../session_targets.js";
@@ -87,6 +87,8 @@ function sessionIdOf(agent, path) {
         // `rollout-<timestamp>-<thread id>.jsonl`: the thread id is the trailing UUID (measured: it is the hook's `session_id`).
         return codexThreadIdOf(path);
     }
+    if (agent === "antigravity")
+        return antigravityConversationOf(path);
     // Claude Code: `<session id>.jsonl`. Cursor: `<conversation id>/<conversation id>.jsonl`.
     return stem === "" ? null : stem;
 }
@@ -350,7 +352,7 @@ const AGENT_ORDER = DIALECTS.map((dialect) => dialect.id);
 function folderRows(repo) {
     const byDir = new Map();
     for (const candidate of repo.candidates) {
-        const counts = byDir.get(candidate.dir) ?? { "claude-code": 0, "codex-cli": 0, cursor: 0 };
+        const counts = byDir.get(candidate.dir) ?? { "claude-code": 0, "codex-cli": 0, cursor: 0, antigravity: 0 };
         counts[candidate.agent] += 1;
         byDir.set(candidate.dir, counts);
     }

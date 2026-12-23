@@ -1,6 +1,6 @@
 /**
  * VibeCommit's history tools in the agents on this machine: an entry named `vibecommit` in each agent's own MCP setup, which starts
- * `vibecommit mcp`. Claude Code and Codex are changed through their own commands, and Cursor, which has none for this, through its file.
+ * `vibecommit mcp`. Claude Code, Codex and Antigravity are changed through their own commands, and Cursor, which has none for this, through its file.
  *
  * The entry names Node and this package by their full paths: an agent opened from the desktop does not have the PATH of the person's shell.
  * So it is only written from a copy that stays where it is. npx's copy is deleted when npm likes, and the plugin's folder changes with
@@ -17,7 +17,7 @@ import { claudeConfigPath } from "./paths.js";
 import { runProgram } from "./run_program.js";
 /** The entry's name in every agent's setup, and the plugin's own name. */
 const NAME = "vibecommit";
-/** `claude` and `codex` start in well under a second. One that hangs must not hang `connect`. */
+/** `claude`, `codex` and `agy` start in well under a second. One that hangs must not hang `connect`. */
 const PROGRAM_TIMEOUT_MS = 20_000;
 // ---------------------------------------------------------------------------
 // What is there
@@ -26,7 +26,7 @@ export function readTools(m, agentId) {
     const present = agentPresent(dialectFor(agentId), m.home, m.env);
     if (agentId === "claude-code" && pluginBringsTools(m))
         return { agentId, present, state: "plugin", entry: claudeEntry(m) };
-    const found = agentId === "claude-code" ? claudeEntry(m) : agentId === "codex-cli" ? codexEntry(m) : jsonEntry(readJson(cursorFile(m.home)));
+    const found = agentId === "claude-code" ? claudeEntry(m) : agentId === "codex-cli" ? codexEntry(m) : jsonEntry(readJson(agentId === "cursor" ? cursorFile(m.home) : antigravityFile(m)));
     return { agentId, present, state: found === null ? "none" : startsMcp(found) ? "added" : "old", entry: found };
 }
 const startsMcp = (entry) => entry.args.includes("mcp");
@@ -61,6 +61,8 @@ function pluginBringsTools(m) {
 }
 const claudeFolder = (m) => dirname(dialectFor("claude-code").hookConfig.path(m.home, m.env));
 const cursorFile = (home) => join(home, ".cursor", "mcp.json");
+/** Where `agy mcp add` writes. */
+const antigravityFile = (m) => join(dirname(dialectFor("antigravity").hookConfig.path(m.home, m.env)), "mcp_config.json");
 const codexFile = (m) => join(dirname(dialectFor("codex-cli").hookConfig.path(m.home, m.env)), "config.toml");
 /**
  * Codex's entry, as `codex mcp add` writes it: a `[mcp_servers.vibecommit]` table. Read by hand, because this package has no TOML reader.
@@ -160,7 +162,7 @@ export async function addTools(m, agentId) {
     }
     const add = addCommand(agentId, entry);
     const failed = { kind: "failed", byHand: add.map(quoted).join(" "), file: null };
-    if (agentId === "codex-cli") {
+    if (agentId === "codex-cli" || agentId === "antigravity") {
         if (sameEntry(now.entry, entry))
             return { kind: "already" };
         // It replaces an entry of the same name.
@@ -188,10 +190,12 @@ export async function removeTools(m, agentId) {
 export function undoTools(m, agentId) {
     return agentId === "cursor" ? { file: cursorFile(m.home) } : { command: removeCommand(agentId).join(" ") };
 }
+/** The command each of these agents is started with. */
+const PROGRAM = { "claude-code": "claude", "codex-cli": "codex", antigravity: "agy" };
 const addCommand = (agentId, entry) => agentId === "claude-code"
-    ? ["claude", "mcp", "add", "--scope", "user", NAME, "--", entry.command, ...entry.args]
-    : ["codex", "mcp", "add", NAME, "--", entry.command, ...entry.args];
-const removeCommand = (agentId, scope = "user") => agentId === "claude-code" ? ["claude", "mcp", "remove", "--scope", scope, NAME] : ["codex", "mcp", "remove", NAME];
+    ? [PROGRAM[agentId], "mcp", "add", "--scope", "user", NAME, "--", entry.command, ...entry.args]
+    : [PROGRAM[agentId], "mcp", "add", NAME, "--", entry.command, ...entry.args];
+const removeCommand = (agentId, scope = "user") => agentId === "claude-code" ? [PROGRAM[agentId], "mcp", "remove", "--scope", scope, NAME] : [PROGRAM[agentId], "mcp", "remove", NAME];
 const quoted = (arg) => (/^[A-Za-z0-9._/:=@+,-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`);
 /**
  * ⛔ By its full path, and with only full paths in its PATH: this starts it in the person's project folders, where a relative entry (`.`,

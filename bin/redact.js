@@ -369,10 +369,24 @@ const CURSOR_RULES = {
     nestedJsonKeys: new Set(),
     patchKeys: new Set(),
 };
+/**
+ * `antigravity`: measured with `agy` 1.6.3 (2026-12-23), 17 calls. `read_file`, `write_file` and `edit_file` each name their file in `Path`, absolute every
+ * time; `Edits` is a list of `{Target, Replacement}`, reached by the verdict its parent hands down. `args` is a real object, so nothing is nested.
+ * ⚠ `run_command` names no folder, so its `CommandLine` and its output are sent as they are, as Cursor's are.
+ */
+const ANTIGRAVITY_RULES = {
+    pathKeys: new Set(["Path"]),
+    contentKeys: new Set(["Content", "Target", "Replacement"]),
+    nestedJsonKeys: new Set(),
+    patchKeys: new Set(),
+    callsByPosition: true,
+    withholdsUnreadable: true,
+};
 const RULES = {
     "claude-code": CLAUDE_CODE_RULES,
     "codex-cli": CODEX_CLI_RULES,
     cursor: CURSOR_RULES,
+    antigravity: ANTIGRAVITY_RULES,
 };
 /**
  * The rules a profile LABEL names.
@@ -425,6 +439,8 @@ const STRICTEST_RULES = {
         return null;
     },
     withheldKeys: (key) => Object.values(RULES).some((rules) => rules.withheldKeys?.(key) === true),
+    callsByPosition: true,
+    withholdsUnreadable: true,
 };
 function unionOf(pick) {
     return new Set(Object.values(RULES).flatMap((rules) => [...pick(rules)]));
@@ -523,6 +539,11 @@ span) {
         parsed = JSON.parse(line);
     }
     catch {
+        if (rules.withholdsUnreadable === true) {
+            if (span !== undefined)
+                span.waiting = null;
+            return { line: withheldLine(line), redacted: 1, skipped: 0 };
+        }
         // A partial line at a span boundary lands here, and so does anything else
         // that is not JSON. Unchanged is the only honest answer.
         return { line, ...NONE };
@@ -686,7 +707,7 @@ export function redactSpan(span, projectRoots, rules, scope,
 spanStart = 0) {
     const resolver = containment();
     const counts = { redacted: 0, skipped: 0 };
-    const conversationCalls = { ids: new Set(), held: new Set(), turn: null, sessions: new Set(), cells: new Set() };
+    const conversationCalls = { ids: new Set(), held: new Set(), turn: null, sessions: new Set(), cells: new Set(), waiting: null };
     const NEWLINE = 0x0a;
     const out = [];
     let start = 0;
@@ -771,6 +792,8 @@ function scrubRecord(node, ctx) {
     if (node === null || typeof node !== "object" || Array.isArray(node))
         return;
     const record = node;
+    if (ctx.rules.callsByPosition === true && ctx.span !== undefined)
+        scrubByPosition(record, ctx, ctx.span);
     const message = record.message;
     if (message === null || typeof message !== "object")
         return;
@@ -813,6 +836,25 @@ function scrubRecord(node, ctx) {
     // The record's structured copy of the same result (an image Read's `toolUseResult.file.base64`) goes with it; the selector paths and `type` stay.
     if (condemned && record.toolUseResult !== null && typeof record.toolUseResult === "object")
         withholdResultLeavesExcept(record.toolUseResult, ctx, ctx.rules.pathKeys);
+}
+/**
+ * `callsByPosition`: note the calls a step makes, and withhold a result whose call names a file outside the tree. A step number that comes again (a rewind)
+ * replaces what was waiting.
+ */
+function scrubByPosition(record, ctx, span) {
+    const step = record.step_index;
+    if (typeof step !== "number")
+        return;
+    if (Array.isArray(record.tool_calls)) {
+        const skip = callSkipKeys(ctx.rules.contentKeys);
+        // RU2 too: a call that names the folder `vibecommit read` writes to brings back somebody's recorded conversation.
+        span.waiting = { step, outOfTree: record.tool_calls.map((call) => namesOutOfTree(call, ctx) || inputNamesConversationFolder(call, skip, ctx.rules.nestedJsonKeys)) };
+        return;
+    }
+    if (record.type !== "GENERIC" || span.waiting?.outOfTree[step - span.waiting.step - 1] !== true)
+        return;
+    for (const key of ["content", "error"])
+        withholdLeaf(record, key, ctx);
 }
 /** `withholdResultLeaves`, keeping the strings under `kept` keys too (the selector paths of a result). */
 function withholdResultLeavesExcept(node, ctx, kept) {
