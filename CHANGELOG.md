@@ -2,6 +2,16 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.10]
+
+### Changed
+
+- **The bundled client is capture 0.24.1.** `vibecommit integrations disconnect copilot` no longer deletes a Copilot secret or removes a
+  review skill that another VibeCommit organization may be using. When it can't be sure they are this connection's, it deletes nothing and
+  prints what to check.
+- **Every organization can connect GitHub Copilot or CodeRabbit,** Personal accounts included. The server decides this, so an earlier
+  version can too.
+
 ## [1.1.9]
 
 ### Changed
