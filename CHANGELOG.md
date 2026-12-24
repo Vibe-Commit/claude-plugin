@@ -2,6 +2,15 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.14]
+
+### Changed
+
+- **The bundled client is capture 0.26.1. An upload that was already running before an update no longer uploads a conversation you continued
+  with `vibecommit resume`.** Such an upload keeps the old version for up to an hour, and one from before 0.26.0 doesn't know that the
+  loaded part stays on the computer. It now leaves new turns alone. They are uploaded after the next turn that ends. If only an older copy
+  of the client is used afterwards, they stay on the computer, so update every copy.
+
 ## [1.1.13]
 
 ### Changed
