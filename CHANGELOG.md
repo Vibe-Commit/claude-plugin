@@ -2,6 +2,16 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.18]
+
+### Changed
+
+- **The bundled client is capture 0.28.1. It finds more secrets.** A password or key named by a quoted name is now also overwritten before
+  upload when it stands inside another quoted value, or right behind one.
+- `vibecommit backfill` no longer stops its whole run at one old session that the server refuses. It goes on with the others.
+- The wait before a refused upload is sent again now runs from the server's answer. After a long upload the next try could come at once.
+- If the npm package is installed on the same computer, update it too.
+
 ## [1.1.17]
 
 ### Changed
