@@ -52,7 +52,7 @@ import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, sticky
 import { FOLDER_REPOSITORY_FORBIDDEN, markSkipped, replayDecision } from "../policy.js";
 import { dialectIsolates, evidenceSpecFor, findSubagentTranscripts, findSubagentTranscriptsChecked, isolationOf, loadTargetRecord, pastCursorOf, redactionScopeFor, stopTarget, } from "../session_targets.js";
 import { readSpoolUnion } from "../spool_union.js";
-import { fileState, loadSessionState, saveSessionState, withFileState } from "../state.js";
+import { fileState, loadSessionState, saveSessionState, sessionLostBytes, withFileState } from "../state.js";
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor, } from "../agents/registry.js";
 import { antigravityHookInput } from "../agents/antigravity.js";
 import { UNKNOWN_AGENT_ID } from "../agents/types.js";
@@ -573,8 +573,11 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
         }
         // `capture_confirmed`: one turn later, and only on a hook of the session the outcome NAMES, still claimed once per (repo, day). The copy says
         // "captured this session", so showing it in another session, possibly in a declined repo, would be false and would use up the claim.
+        // ⛔ AND NEVER FOR A SESSION THAT LOST BYTES, however well its later turns went: an outcome speaks for one firing, and the next worker's list starts empty,
+        // so the session's ledgers are asked.
         const stem = sessionFileStem(input.sessionId);
-        if (turnEndAllowed && keys !== null && status !== null && status.outcomes.some((o) => o.session === stem && o.class === "done:delivered")) {
+        const delivered = turnEndAllowed && keys !== null && status !== null && status.outcomes.some((o) => o.session === stem && o.class === "done:delivered");
+        if (delivered && !sessionLostBytes(ctx.home, input.sessionId)) {
             return notice("capture_confirmed", keys.worktree);
         }
         return null;

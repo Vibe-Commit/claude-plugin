@@ -22,6 +22,7 @@ import { loadTargetRecord } from "./session_targets.js";
 import { fileState, loadSessionState } from "./state.js";
 import { labelled } from "./term.js";
 import { readUploaderStatus } from "./uploader_status.js";
+/** What the server confirmed. ⛔ Not `done:written-off` or `drain:written-off`: some of those bytes were never taken. */
 const DELIVERED = new Set(["done:delivered", "drain:delivered", "more"]);
 function problemOf(klass) {
     if (klass === "later" || klass === "drain:later")

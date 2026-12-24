@@ -24,7 +24,7 @@ import { authCommandFor, channelCommand } from "../install.js";
 import { loadCredential } from "../credential.js";
 import { machineCapture, machineSummary, refusedFoldersNow, undecidedNow } from "../machine_state.js";
 import { normalizeSlug } from "../consent.js";
-import { lastSendOnMachine } from "../state.js";
+import { lastSendOnMachine, writtenOffOnMachine } from "../state.js";
 import { uploaderJson, uploaderRows, uploaderView } from "../uploader_view.js";
 import { LABEL_GUTTER, WRAP_COLUMNS, glyph, labelled, paint, tildePath, truncatePath, wrap } from "../term.js";
 import { writeFailure, writeLines } from "./context.js";
@@ -139,6 +139,7 @@ export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, accou
     const last = lastSendOnMachine(ctx.home);
     const nowMs = ctx.now().getTime();
     const upload = uploaderView(ctx.home, ctx.env, nowMs);
+    const writtenOff = writtenOffOnMachine(ctx.home);
     if (argv.includes("--json")) {
         if (load.kind !== "ok" && load.kind !== "absent") {
             writeFailure(ctx, credentialProblemBlock(load, authCommandFor(ctx.env, ctx.selfPath)), "status");
@@ -177,6 +178,8 @@ export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, accou
             pending: view === null ? 0 : view.pending,
             pending_rejected: view === null ? 0 : view.pendingRejected,
             last_send: last === null ? null : { at_ms: last.at, seq: last.seq },
+            // The same object as a repository's document, zeros included, summed over the machine. ⛔ A contract change, recorded in `status-machine.test.ts`.
+            written_off: { bytes: writtenOff.bytes, gaps: writtenOff.gaps, sessions: writtenOff.sessions },
             dashboard: URLS.dashboard,
             credential: load.kind === "ok" ? load.credential.source : null,
             // CR-PRB T9a (DX-1): present only when branch (a) holds.
@@ -184,8 +187,8 @@ export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, accou
         });
         return on ? EXIT.ok : EXIT.notConnected;
     }
-    // `ok` only when something is on; `warn` for "nothing is" and for an unreadable file (§13.2 glyph).
-    const kind = capture.kind === "on" && !unfinished ? "ok" : "warn";
+    // `ok` only when something is on and nothing was lost, as in a repository; `warn` for "nothing is" and for an unreadable file (§13.2 glyph).
+    const kind = capture.kind === "on" && !unfinished && writtenOff.gaps === 0 ? "ok" : "warn";
     const heading = unfinished
         ? STATUS.setupUnfinishedHeading
         : capture.kind === "on"
@@ -223,6 +226,8 @@ export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, accou
         lines.push(labelled(ROW_INDENT, STATUS.lastSuccessLabel, relativeAge(last.at, nowMs)));
     lines.push(...uploaderRows(upload, nowMs, ROW_INDENT));
     lines.push(labelled(ROW_INDENT, STATUS.dashboardLabel, paint(ctx.colour, "accent", URLS.dashboard)));
+    if (writtenOff.gaps > 0)
+        lines.push("", ...wrap(STATUS.writtenOff(writtenOff.bytes, writtenOff.sessions), 2));
     // Codex runs no user-level hook until the user trusts it. T8 (D-CODEX): said only where Codex hooks exist on this machine.
     if (capture.kind === "on" && codexHooksHere(ctx))
         lines.push("", ...wrap(AGENT_HOOKS.codexTrust, 2));

@@ -15,6 +15,8 @@
  *
  *   lock-lost > fatal > later > not-progressed > more-owed > done
  *
+ * One `later` ranks lower: a range a 400 refused without saying it was final (`Delivery.refusalHeld`) waits by itself, so `more-owed` goes before it.
+ *
  * A target that is `held` (not approved, stopped, an unterminated record that may still grow, a forbidden folder) or `never` counts as done
  * FOR THIS FIRING, and never holds back another target: its bytes stay owed in its ledger and ride its next delivery.
  *
@@ -38,7 +40,7 @@ import { CAPTURE_NOT_APPROVED, credentialFingerprint } from "./post.js";
 import { sessionFileStem } from "./paths.js";
 import { promptBegins } from "./pending_bound.js";
 import { LockLostError, resolveTargets } from "./session_targets.js";
-import { fileState, loadSessionState } from "./state.js";
+import { fileState, gapsOf, loadSessionState } from "./state.js";
 import { gitToplevel } from "./project.js";
 import { isRecordedCredential, otherAccountOf, uploadIdentity } from "./upload_account.js";
 /** The request timeout of the worker (plan §3.12): finite, longer than the slowest request observed (44 s), shorter than undici's own. */
@@ -96,6 +98,8 @@ export async function replayStep(cfg, stem) {
         lock.release();
     }
 }
+/** The cursor could not be saved. `upload_worker.ts` backs off on it. */
+const CURSOR_UNWRITABLE = "cursor-unwritable";
 async function stepUnderLock(cfg, stem, lock, sealAtEnd) {
     const startedAt = Date.now();
     const elapsed = () => Date.now() - startedAt;
@@ -105,29 +109,59 @@ async function stepUnderLock(cfg, stem, lock, sealAtEnd) {
     const first = read.firings[0];
     if (first === undefined)
         return read.blockedByNewer ? { kind: "newer" } : { kind: "idle" };
-    const finish = (klass, requested, roots) => {
+    // The cursor as this step last wrote it: `rememberHoles` adds the ledgers' holes to it, and a throw after that must keep them.
+    let current = cursor;
+    const holesIn = (ledgerKey) => gapsOf(cfg.home, { repoKey: ledgerKey, sessionId: first.firing.sid });
+    /**
+     * ⛔ BEFORE THE FIRST REQUEST: write down the holes each target's ledger already has. A firing can take several steps (one target refused, another answered
+     * 503) and a worker can die between them, so what this firing lost is the difference from here, not what its last step saw. A ledger met later is added then.
+     */
+    const rememberHoles = (targets) => {
+        const known = current.gaps ?? {};
+        const added = targets.filter((target) => known[target.ledgerKey] === undefined);
+        if (added.length === 0)
+            return "saved";
+        const next = { ...current, gaps: { ...known, ...Object.fromEntries(added.map((target) => [target.ledgerKey, holesIn(target.ledgerKey)])) } };
+        if (!lock.refresh())
+            return "lock-lost";
+        if (!writeCursor(cfg.home, stem, next))
+            return "unwritable";
+        current = next;
+        return "saved";
+    };
+    const closes = {
+        ended: cursor.closed ?? [],
+        remember: (ledgerKeys) => {
+            if (ledgerKeys.length === 0 || !lock.refresh())
+                return;
+            const next = { ...current, closed: [...new Set([...(current.closed ?? []), ...ledgerKeys])] };
+            // Not saved: they are asked once more, which the server answers with `already`.
+            if (writeCursor(cfg.home, stem, next))
+                current = next;
+        },
+    };
+    /** The ONE place a firing is consumed. */
+    const finish = (klass, opts = {}) => {
+        const lost = opts.refused === true || Object.entries(current.gaps ?? {}).some(([ledgerKey, before]) => holesIn(ledgerKey) > before);
+        // The worker paces a `written-off` step as it would have paced the class it replaces: a delivery always, a hold when it made a request.
+        const requested = opts.requested === true || (lost && klass === "delivered");
         // ⛔ Beat first: a holder that lost the lock must not move the cursor of the session's new owner.
         if (!lock.refresh())
             return { kind: "lost" };
-        return writeCursor(cfg.home, stem, advanced(cursor, first.end))
-            ? { kind: "done", class: klass, elapsedMs: elapsed(), ...(requested === true ? { requested: true } : {}), ...(roots === undefined ? {} : { roots }) }
-            : { kind: "threw", class: "cursor-unwritable", elapsedMs: elapsed() };
+        return writeCursor(cfg.home, stem, advanced(current, first.end))
+            ? { kind: "done", class: lost ? "written-off" : klass, elapsedMs: elapsed(), ...(requested ? { requested: true } : {}), ...(opts.roots === undefined ? {} : { roots: opts.roots }) }
+            : { kind: "threw", class: CURSOR_UNWRITABLE, elapsedMs: elapsed() };
     };
     if (first.firing.id !== cfg.identity) {
         // A session's lines can name two identities (it resumed under another token). One cursor per session: skip this line only when a later
         // line of OURS exists, since a firing only sets an EOF and the later one covers those bytes. Otherwise leave the session as it is.
         return read.firings.some((r) => r.firing.id === cfg.identity) ? finish("skipped-other-identity") : { kind: "foreign" };
     }
-    if (shouldSkip(cursor)) {
-        if (!lock.refresh())
-            return { kind: "lost" };
-        return writeCursor(cfg.home, stem, advanced(cursor, first.end))
-            ? { kind: "done", class: "skipped-throws", elapsedMs: elapsed() }
-            : { kind: "threw", class: "cursor-unwritable", elapsedMs: elapsed() };
-    }
+    if (shouldSkip(cursor))
+        return finish("skipped-throws");
     let outcome;
     try {
-        outcome = await deliverOne(cfg, first, () => lock.refresh(), read.firings.length === 1, sealAtEnd ? stem : null);
+        outcome = await deliverOne(cfg, first, () => lock.refresh(), rememberHoles, read.firings.length === 1, sealAtEnd ? stem : null, closes);
     }
     catch (error) {
         if (error instanceof LockLostError)
@@ -135,29 +169,32 @@ async function stepUnderLock(cfg, stem, lock, sealAtEnd) {
         // An uncaught throw is counted on the firing it happened on (not on the session), and its CLASS is kept: a message could carry a path.
         if (!lock.refresh())
             return { kind: "lost" };
-        writeCursor(cfg.home, stem, threw(cursor));
+        writeCursor(cfg.home, stem, threw(current));
         return { kind: "threw", class: error instanceof Error ? error.name : "non-error", elapsedMs: elapsed() };
     }
     cfg.beforeCursorWrite?.();
     switch (outcome.kind) {
         case "done":
-            return finish(outcome.class, outcome.requested, outcome.roots);
+            return finish(outcome.class, outcome);
         case "more":
-            return { kind: "more", elapsedMs: elapsed() };
+            return { kind: "more", elapsedMs: elapsed(), ...(outcome.skippedOnly === true ? { skippedOnly: true } : {}) };
         case "later":
-            return { kind: "later", elapsedMs: elapsed(), ...(outcome.retryAfterMs === undefined ? {} : { retryAfterMs: outcome.retryAfterMs }) };
+            return { kind: "later", elapsedMs: elapsed(), ...(outcome.retryAfterMs === undefined ? {} : { retryAfterMs: outcome.retryAfterMs }), ...(outcome.refusalHeld === true ? { refusalHeld: true } : {}) };
         case "fatal":
             return { kind: "fatal", why: outcome.why, elapsedMs: elapsed(), ...(outcome.fingerprint === undefined ? {} : { fingerprint: outcome.fingerprint }) };
         case "lost":
             return { kind: "lost" };
         case "threw":
+            // Nothing was sent, and it is no fault of the firing: it is not counted toward the skip, as in `finish`. The worker backs off.
+            if (outcome.class === CURSOR_UNWRITABLE)
+                return { kind: "threw", class: CURSOR_UNWRITABLE, elapsedMs: elapsed() };
             if (!lock.refresh())
                 return { kind: "lost" };
-            writeCursor(cfg.home, stem, threw(cursor));
+            writeCursor(cfg.home, stem, threw(current));
             return { kind: "threw", class: outcome.class, elapsedMs: elapsed() };
     }
 }
-async function deliverOne(cfg, read, heartbeat, isLastLine, sealStem) {
+async function deliverOne(cfg, read, heartbeat, rememberHoles, isLastLine, sealStem, closes) {
     const f = read.firing;
     // ⛔ RE-CONFINED on every replay, as the idle drain re-confines a path read from state: a firing is a file on disk, and the transcript it
     // names may have been replaced since the hook wrote it.
@@ -246,6 +283,12 @@ async function deliverOne(cfg, read, heartbeat, isLastLine, sealStem) {
             stampLive(cfg.home, { repoKey: top, sessionId: f.sid }, f.at, root === UNKNOWN_AGENT_ID ? undefined : root);
         }
     }
+    // The RECORD's targets: they stay when one is stopped or its consent withdrawn between two steps. With no baseline nothing is sent: a loss could not be told.
+    const holes = rememberHoles(resolution.record.targets);
+    if (holes === "lock-lost")
+        return { kind: "lost" };
+    if (holes === "unwritable")
+        return { kind: "threw", class: CURSOR_UNWRITABLE };
     const results = await deliverFiring({
         ctx,
         input,
@@ -262,14 +305,23 @@ async function deliverOne(cfg, read, heartbeat, isLastLine, sealStem) {
     const fingerprint = credentialFingerprint(load.credential);
     noteExpiry(cfg, fingerprint, results);
     const folded = foldResults(results);
-    const withNote = (o) => (rootsNote !== undefined && o.kind === "done" ? { ...o, roots: rootsNote } : o);
+    const refused = results.flatMap((r) => [r.delivery, ...r.subagents.deliveries]).some((d) => d.kind === "attempted" && d.disposition === "never");
+    const withNote = (o) => (o.kind === "done" ? { ...o, ...(rootsNote === undefined ? {} : { roots: rootsNote }), ...(refused ? { refused } : {}) } : o);
     // ⛔ THE SEAL PHASE (last-turn seal plan, D2): a settled last-line SessionEnd says THIS process wrote its last record, so the worker asks the server to
     // file the last turn. Inside this function, BEFORE the cursor moves (A1): a failed seal must not consume the SessionEnd line. Only the worker's own step
     // (`sealStem`); `finalize` and `backfill` replay through the same step with no seal, because they close the session themselves (A12).
     if (folded.kind === "done" && sealStem !== null && settle && (folded.class === "delivered" || folded.class === "noop")) {
-        const sealed = await sealPhase({ cfg, stem: sealStem, read, results, resolution, credential: load.credential, cwd: turnEnd, heartbeat });
+        const sealed = await sealPhase({ cfg, stem: sealStem, read, results, resolution, credential: load.credential, cwd: turnEnd, heartbeat, closes });
         if (sealed !== null)
             return withNote(sealed);
+    }
+    // A target whose bytes are refused keeps the SessionEnd line, but its siblings are done and are sealed now, once.
+    if (folded.kind === "later" && folded.refusalHeld === true && sealStem !== null && settle) {
+        const sealed = await sealPhase({ cfg, stem: sealStem, read, results, resolution, credential: load.credential, cwd: turnEnd, heartbeat, closes, waiting: true });
+        if (sealed !== null && sealed.kind !== "done" && !(sealed.kind === "later" && sealed.refusalHeld === true))
+            return sealed;
+        if (sealed?.kind === "later")
+            return { ...folded, retryAfterMs: Math.min(folded.retryAfterMs ?? 0, sealed.retryAfterMs ?? 0) };
     }
     // The fingerprint (a hash, never the credential) lets the next hook say "revoked" only about the credential it is about to use.
     return folded.kind === "fatal" && folded.why === "rejected" ? { ...folded, fingerprint } : withNote(folded);
@@ -310,6 +362,18 @@ function readGrowth(path, from, size) {
             }
         }
     }
+}
+/**
+ * How long until the soonest of these refused ranges may be asked again, or null when none of them is held by a refusal (`Delivery.refusalHeld`).
+ * The soonest, not the longest: a range that is not due makes no request, so asking early costs nothing.
+ */
+export function refusalHolds(deliveries) {
+    const waits = deliveries.flatMap((d) => (d.kind === "attempted" && d.refusalHeld === true ? [d.retryAfterMs ?? 0] : []));
+    return waits.length === 0 ? null : Math.min(...waits);
+}
+/** The same for one close. */
+export function refusalHoldOf(closed) {
+    return "delivery" in closed ? refusalHolds([closed.delivery]) : null;
 }
 /** How one target's close came out, in the step's terms (OV5). `null`: this target is done with nothing to report. */
 export function sealOutcome(closed) {
@@ -425,7 +489,12 @@ async function sealPhase(args) {
     if (!sealGuardAllows(cfg, f.transcript, f.eof, size))
         return null;
     let requested = false;
-    for (const { target } of caughtUp) {
+    let refusedMs;
+    const ended = [];
+    for (const { target, delivery } of caughtUp) {
+        // Its close ended in an earlier step of this firing, and this step sent nothing new for it.
+        if (args.closes.ended.includes(target.ledgerKey) && delivery.kind !== "attempted")
+            continue;
         const closed = await closeForSeal({
             cfg,
             target,
@@ -440,15 +509,25 @@ async function sealPhase(args) {
             allowNeverCaptured: false,
             heartbeat,
         });
-        const step = sealOutcome(closed);
-        if (step === null)
-            continue;
-        if (step.kind === "sealed") {
-            requested = true;
+        // A refused target waits by itself: the ones after it are sealed now, and the SessionEnd line stays for it.
+        const refusal = refusalHoldOf(closed);
+        if (refusal !== null) {
+            refusedMs = Math.min(refusedMs ?? Infinity, refusal);
             continue;
         }
-        return step;
+        const step = sealOutcome(closed);
+        if (step !== null && step.kind !== "sealed") {
+            args.closes.remember(ended);
+            return step;
+        }
+        ended.push(target.ledgerKey);
+        if (step !== null)
+            requested = true;
     }
+    if (refusedMs !== undefined || args.waiting === true)
+        args.closes.remember(ended);
+    if (refusedMs !== undefined)
+        return { kind: "later", retryAfterMs: refusedMs, refusalHeld: true };
     // An acknowledged seal put a request on the wire: it is reported as delivered with `requested`, so the worker paces it even after a `noop`.
     return requested ? { kind: "done", class: "delivered", requested: true } : null;
 }
@@ -488,10 +567,19 @@ export function foldResults(results) {
     if (reasons.includes("fatal") || subFatal)
         return { kind: "fatal", why: "rejected" };
     // A sub-agent file the server has not approved is a RECORDED hold (its bytes stay owed), not a failure to back off from.
-    const subLater = subagents.some((d) => d.kind === "attempted" && d.disposition === "later" && d.detail?.code !== CAPTURE_NOT_APPROVED);
-    if (reasons.includes("later") || subLater) {
+    const every = [...results.map((r) => r.delivery), ...subagents];
+    const later = every.some((d) => d.kind === "attempted" && d.disposition === "later" && d.refusalHeld !== true && d.detail?.code !== CAPTURE_NOT_APPROVED);
+    const refusedMs = refusalHolds(every);
+    // `more` on any delivery, main included: a `never` that skipped one range (too large, or refused to the last try) says so when bytes follow it.
+    const more = reasons.includes("more-owed") || every.some((d) => d.kind === "attempted" && d.more === true);
+    const goOn = every.some((d) => d.kind === "attempted" && d.disposition === "ok") ? { kind: "more" } : { kind: "more", skippedOnly: true };
+    // A range refused by a 400 keeps this firing, but not its siblings: while one of them has more to send the step goes on at once, and the refused
+    // range makes no request until it is due (`deliverChunk`).
+    if (!later && refusedMs !== null)
+        return more ? goOn : { kind: "later", retryAfterMs: refusedMs, refusalHeld: true };
+    if (later) {
         // The server's `Retry-After`, the LARGEST one seen in this step (main or sub-agent): asking sooner re-sends a body of up to 8 MiB to the VM that just throttled us.
-        const waits = [...results.map((r) => r.delivery), ...subagents].flatMap((d) => (d.kind === "attempted" && d.disposition === "later" && d.retryAfterMs !== undefined ? [d.retryAfterMs] : []));
+        const waits = every.flatMap((d) => (d.kind === "attempted" && d.disposition === "later" && d.refusalHeld !== true && d.retryAfterMs !== undefined ? [d.retryAfterMs] : []));
         return waits.length === 0 ? { kind: "later" } : { kind: "later", retryAfterMs: Math.max(...waits) };
     }
     const notProgressed = results.find((r) => r.reason.kind === "not-progressed");
@@ -500,11 +588,10 @@ export function foldResults(results) {
     const subStuck = subagents.find((d) => d.kind === "nothing-to-send" && (d.why === "read-failed" || d.why === "unwritable"));
     if (subStuck !== undefined && subStuck.kind === "nothing-to-send")
         return { kind: "threw", class: `not-progressed:sub-${subStuck.why}` };
-    const subMore = subagents.some((d) => d.kind === "attempted" && d.more === true);
-    if (reasons.includes("more-owed") || subMore)
-        return { kind: "more" };
+    if (more)
+        return goOn;
     // Nothing was attempted anywhere (main or sub-agent) => this firing delivered nothing new.
-    const attempted = [...results.map((r) => r.delivery), ...subagents].some((d) => d.kind === "attempted");
+    const attempted = every.some((d) => d.kind === "attempted");
     if (reasons.length > 0 && reasons.every((kind) => kind === "held"))
         return { kind: "done", class: "held", ...(attempted ? { requested: true } : {}) };
     if (!attempted)
