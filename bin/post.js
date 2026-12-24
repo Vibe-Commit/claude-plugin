@@ -708,7 +708,9 @@ function holdLean(ctx, key, session, current, span, caps) {
  * is the one that has confined `transcript_path` to the Claude Code root
  * (`/cso` finding 1). This module never opens a file.
  */
-async function deliverChunk(ctx, eof, readBody, cutter, over) {
+async function deliverChunk(ctx, eof, readBody, cutter, over, 
+/** `ctx.nowMs`, moved on by what the call has taken so far. */
+now) {
     // `CR-017d`. The consent gate already refuses a `cwd` outside a work tree, so
     // the hook cannot reach this — but the ledger's isolation must not rest on a
     // check in another module, the same discipline `consent.ts` states about its
@@ -758,7 +760,7 @@ async function deliverChunk(ctx, eof, readBody, cutter, over) {
     // `finalize`. An empty closing request that used up its tries is answered here as the refusal it was.
     const refused = refusalOf(current, span);
     if (refused !== null) {
-        const waitMs = refusalWaitMs(refused, ctx.nowMs);
+        const waitMs = refusalWaitMs(refused, now());
         if (waitMs > 0) {
             const none = { detail: null, finalAck: null, inferredStored: null, inferredSetAsidePairs: 0 };
             return refused.tries >= REFUSAL_TRIES
@@ -961,8 +963,10 @@ async function deliverChunk(ctx, eof, readBody, cutter, over) {
     if (ctx.beforeRequest !== undefined && !ctx.beforeRequest())
         return { kind: "nothing-to-send", why: "lock-lost" };
     // The bounded retry of a 400 that may not be final: the record of it decides, and its last try is the write-off a final one gets at once.
+    // Its wait runs from the answer, which can come minutes after the call began: a long upload, or the deltas before this one.
+    const answeredAt = now();
     const refusal = isUnprovenRefusal(outcome)
-        ? nextRefusal(current, span, ctx.nowMs, (tries) => Math.min(BACKOFF_MAX_MS, Math.max(scaledMs(backoffMs(tries, () => 0.5)), (outcome.kind === "response" ? outcome.retryAfterMs : null) ?? 0)))
+        ? nextRefusal(current, span, answeredAt, (tries) => Math.min(BACKOFF_MAX_MS, Math.max(scaledMs(backoffMs(tries, () => 0.5)), (outcome.kind === "response" ? outcome.retryAfterMs : null) ?? 0)))
         : null;
     const disposition = refusal !== null && refusal.tries >= REFUSAL_TRIES ? "never" : classify(outcome);
     // A range given up: on its last try, or when the retry of a held one gets the final code (it was cut to what was refused before, so bytes can follow it).
@@ -1173,7 +1177,10 @@ async function deliverChunk(ctx, eof, readBody, cutter, over) {
             };
             break;
     }
-    saveSessionState(ctx.home, key, next);
+    // A cap of the backlog can shed the refused range in the same write (it was held for something else before): given up, not held. Said as such, or
+    // the caller would take it for a server that is down and stop for every other session too. Not saved, the range is still owed: held.
+    const saved = saveSessionState(ctx.home, key, next);
+    const shedByCap = saved && refusal !== null && disposition === "later" && fileState(next, ctx.fileKey).refused === undefined;
     // Slice 2: the server's grants epoch rides every credential-lane ingest answer. A different one than this machine last recorded marks
     // `grants-account.json` stale, which is all SessionStart's one bounded GET waits for — nothing else changes, and nothing here reads
     // a body. A write only on a change, `grants-account.json` only (never `grants.json`), and `noteGrantEpoch` cannot throw.
@@ -1189,7 +1196,7 @@ async function deliverChunk(ctx, eof, readBody, cutter, over) {
     // error body, so this is a pass-through and not a second decision.
     return {
         kind: "attempted",
-        disposition,
+        disposition: shedByCap ? "never" : disposition,
         detail,
         finalAck: outcome.kind === "response" ? outcome.finalAck : null,
         inferredStored: outcome.kind === "response" ? outcome.inferredStored : null,
@@ -1200,13 +1207,12 @@ async function deliverChunk(ctx, eof, readBody, cutter, over) {
             ? { conversationId: outcome.conversationId }
             : {}),
         ...(outcome.kind === "unreachable" ? { unreachable: true } : {}),
-        // Not when a cap of the backlog shed the range in the same write: nothing is held then.
-        ...(refusal !== null && disposition === "later" && fileState(next, ctx.fileKey).refused !== undefined
-            ? { retryAfterMs: refusal.retryAt - ctx.nowMs, refusalHeld: true }
-            : outcome.kind === "response" && disposition === "later" && typeof outcome.retryAfterMs === "number"
+        ...(refusal !== null && disposition === "later" && !shedByCap
+            ? { retryAfterMs: refusal.retryAt - answeredAt, refusalHeld: true }
+            : outcome.kind === "response" && disposition === "later" && !shedByCap && typeof outcome.retryAfterMs === "number"
                 ? { retryAfterMs: outcome.retryAfterMs }
                 : {}),
-        ...(rangeGivenUp ? { refusalGivenUp: true } : {}),
+        ...(rangeGivenUp || shedByCap ? { refusalGivenUp: true } : {}),
         // PR 4a: a 413 that no split could shrink was skipped by the `never` arm above; say so, so the caller can count it.
         ...(splitTooLarge && disposition === "never" ? { recordsTooLarge: 1 } : {}),
     };
@@ -1294,8 +1300,11 @@ export async function deliver(ctx, eof, readBody, cutter) {
     catch {
         return { kind: "nothing-to-send", why: "read-failed" };
     }
+    const clock = ctx.clock ?? Date.now;
+    const startedAt = clock();
+    const now = () => ctx.nowMs + clock() - startedAt;
     if (cutter === undefined)
-        return deliverChunk(ctx, eof, readBody, undefined, over);
+        return deliverChunk(ctx, eof, readBody, undefined, over, now);
     let chunkCtx = ctx;
     let conversationId;
     let tooLarge = 0;
@@ -1316,7 +1325,7 @@ export async function deliver(ctx, eof, readBody, cutter) {
         const before = reached > eof ? 0 : reached;
         let delivery;
         try {
-            delivery = await deliverChunk(chunkCtx, eof, readBody, cutter, over);
+            delivery = await deliverChunk(chunkCtx, eof, readBody, cutter, over, now);
         }
         catch {
             // The cutter reads the file and a read can fail. That must read as "could not tell where the record ends", never as
