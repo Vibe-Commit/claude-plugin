@@ -2,6 +2,16 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.15]
+
+### Changed
+
+- **The bundled client is capture 0.26.2. An upload that the server answers with a 400 is sent again before its bytes are given up.** When an
+  upload broke off partway, the server could answer 400, and earlier versions then skipped that part of the transcript for good. It is now
+  sent up to 8 times over about ten minutes, unless the server says that the refusal is final.
+- A session that lost part of its transcript no longer gets "VibeCommit captured this session.", and `vibecommit status` outside a
+  repository counts the bytes that were given up.
+
 ## [1.1.14]
 
 ### Changed
