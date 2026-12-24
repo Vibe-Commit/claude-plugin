@@ -22,8 +22,13 @@ import { appendFileSync, chmodSync, closeSync, fstatSync, mkdirSync, openSync, r
 import { dirname, isAbsolute } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionLivePath, targetsDir } from "./paths.js";
-/** The line format this build writes and reads. A reader sees a NEWER `v` as a stop sign, never as garbage (§3.14). */
-export const FIRING_VERSION = 1;
+/**
+ * The line format this build writes; it reads every version up to it. A reader sees a NEWER `v` as a stop sign, never as garbage (§3.14).
+ *
+ * 2 has the fields of 1. It says that the line needs a worker that knows which part of a continued session is not sent (`resume/carried_over.ts`, 0.26.0):
+ * a worker of an older build can outlive the update by up to an hour, and would send that part. It stops at such a line instead.
+ */
+export const FIRING_VERSION = 2;
 /** A line longer than this is not written: a firing is ~300 bytes, and one `O_APPEND` write of a small buffer is what keeps hooks lock-free. */
 export const MAX_FIRING_BYTES = 32 * 1024;
 /** After this many uncaught throws on one firing, the worker skips it. A firing only sets an EOF, so the next one still covers its bytes. */

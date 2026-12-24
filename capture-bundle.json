@@ -19,16 +19,16 @@
   ],
   "capture": {
     "repo": "Vibe-Commit/vibecommit-capture",
-    "commit": "37ae970fbe22745cc6dd5aedcee4114cbb2ded53",
+    "commit": "115221ec59ed21a1b31620e8efcafd379cba4494",
     "npmPackage": "@vibe-commit/capture",
-    "npmVersion": "0.26.0"
+    "npmVersion": "0.26.1"
   },
   "bundle": {
     "root": "bin",
     "algorithm": "sha256",
-    "digest": "d0908a3fa9334a899c1e9d45887b11da6f126a4824d75a895e4671334c133e4a",
+    "digest": "dc9245225f85bceb48a338720b422383559665ee39ce58549391d86100c4ff00",
     "fileCount": 197,
-    "byteCount": 3336731,
+    "byteCount": 3337047,
     "files": {
       "account_not_here.js": "c53aa1f6f1bc6734db8c2c377f9fafc83903973a201fc421b203e193287452de",
       "agent_hooks.js": "d3e0543724b9a53fb2cc7bd6dbca214c659ffe3ce0696602408299fbb39c9687",
@@ -115,7 +115,7 @@
       "dropped_tally.js": "f33ccc8212425fcec4d2a1cab26d432a40992155adcb5914495c20b51b6d269b",
       "event_tally.js": "cf8f3851aa13cffec1b81c6d1afacd9c5bf00439b17ab415f2fb743ce3cdf64d",
       "exit.js": "c7c811bf33fd7626636e045c874ddc502e0de065bb5080757c4bba9e8f13a83d",
-      "firing.js": "d6a8e976d1a5dfc3e117cb9628c8e73d7ad9416273d9f1a0a381a4296d0fbf0f",
+      "firing.js": "64fa4ed269e91cd9a51f12a5fbfbe30f9f7f44f247d9eafcd481e6390eec2455",
       "folder_grants.js": "2e2fd1ecc39b1da0fe14211b79f6a8ea186817fa3b807dc716ce9f23fb146e1f",
       "git.js": "79be7a91632c3fee12e3b2cf271da00e62b0bd6086b9e124747ebe6a51664cff",
       "github_account.js": "a9aa741a3471d62f5ce8e04e5370b2403500ec7f5e519fd8502daf3bc26ba535",
@@ -226,7 +226,7 @@
       "verb_help.js": "52d38e61546855b496d243b45c0817d3c850280a68897eef40fe151540028c39",
       "verb_start.js": "14ed68677a67ef4b6073cc34e32d9aa954c730f336bd161a4817ce8d6859ab8c",
       "verbs.js": "baef09977478c92588b8cd163b0ef23593756801ef33d546b52a1a91bb20522b",
-      "version.js": "709fad88198ba733e8e5a36106f41de41123bb1a5c55850bbf226dae4337572d"
+      "version.js": "78e9f3b0047e6026a9627d573be70944c6a3fa825c5af7ce4bc05e56b3a551ff"
     }
   }
 }
