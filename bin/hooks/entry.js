@@ -60,7 +60,7 @@ import { readUploaderStatus } from "../uploader_status.js";
 import { uploaderAlive } from "./fire_lock.js";
 import { spawnUploader } from "../uploader_wake.js";
 import { checkoutKeyHeaderFor } from "../line_keys.js";
-import { announcedSubagentFileKey, sessionFileStem, sessionLivePath, sessionStatePath, subagentFileKey, } from "../paths.js";
+import { announcedSubagentFileKey, planFolders, sessionFileStem, sessionLivePath, sessionStatePath, subagentFileKey, } from "../paths.js";
 import { gitToplevel, resolveProjectKeys } from "../project.js";
 export { confinementRoots } from "../project.js";
 import { startSpawnBudget } from "../spawn_budget.js";
@@ -1452,7 +1452,7 @@ streamKey) {
         baseScope !== undefined && fileKey === "main"
             ? Object.defineProperties({ withheldName: (kind, name) => void (usableSessionName(name) ? (names[kind] = name) : undefined) }, Object.getOwnPropertyDescriptors(baseScope))
             : baseScope;
-        const redacted = redactSpan(raw, projectRoots, rulesForTranscript(home, env, path), scope, from);
+        const redacted = redactSpan(raw, projectRoots, rulesForTranscript(home, env, path), scope, from, planFolders(home, env));
         isolation?.past?.end(fileKey, to);
         const body = zstdCompressSync(redacted.bytes);
         rememberSessionName(body, names);

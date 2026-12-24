@@ -56,7 +56,7 @@
 import { Buffer } from "node:buffer";
 import { DIALECTS } from "./agents/registry.js";
 import { REDACTION } from "./copy/index.js";
-import { isInside, isInsideAny } from "./paths.js";
+import { isInside, isInsideAny, isPlanFile } from "./paths.js";
 import { codexCallNamesConversationFolder, codexEventNamesConversationFolder, codexPollsOf, codexStartedBy, outputIdOf } from "./codex_folders.js";
 import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, namesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
 import { physicalPath } from "./physical_path.js";
@@ -704,8 +704,16 @@ function withheldLine(line) {
  */
 export function redactSpan(span, projectRoots, rules, scope, 
 /** The absolute offset of `span[0]` in its file (`scope.at` is told each segment's). */
-spanStart = 0) {
-    const resolver = containment();
+spanStart = 0, 
+/**
+ * The folders agents save plans to (`planFolders`). A Markdown file in one is judged IN TREE wherever the repository is: a plan is part of the
+ * conversation, and the session that builds from it is linked by its text (Alexander, 2026-12-23: "we should upload plans even if they are outside
+ * the repo"). It changes the PATH verdict and nothing else: a record withheld by kind, by origin (`foreignRecord`) or by a hole stays withheld. A
+ * transcript no single dialect owns (the strictest profile) gets no plan folders. Neither does Codex: it reads a plan with a shell command, and what
+ * that prints is sent already, and its patches are placed by the files they name, so a patch to a plan could not be told apart by repository.
+ */
+plans = []) {
+    const resolver = containment(rules === STRICTEST_RULES || rules === CODEX_CLI_RULES ? [] : plans);
     const counts = { redacted: 0, skipped: 0 };
     const conversationCalls = { ids: new Set(), held: new Set(), turn: null, sessions: new Set(), cells: new Set(), waiting: null };
     const NEWLINE = 0x0a;
@@ -1514,7 +1522,7 @@ export function markerFor(original) {
  * separator it always was — a POSIX path cannot contain one — with the lengths
  * as the belt to its braces.
  */
-function containment() {
+function containment(plans = []) {
     const seen = new Map();
     return (roots, candidate) => {
         const prefix = roots.map((root) => `${root.length} ${root}`).join("");
@@ -1524,7 +1532,7 @@ function containment() {
             return hit;
         // RU2: a file under the conversation folder is judged OUTSIDE every root, as written or once its links are resolved (a link into the folder).
         // One physical walk per distinct path, cached with the verdict; a path that cannot be resolved was already outside.
-        const inside = isInsideAny(roots, candidate) && !conversationFile(candidate);
+        const inside = (isInsideAny(roots, candidate) || isPlanFile(plans, candidate)) && !conversationFile(candidate);
         seen.set(key, inside);
         return inside;
     };

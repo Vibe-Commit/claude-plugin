@@ -19,16 +19,16 @@
   ],
   "capture": {
     "repo": "Vibe-Commit/vibecommit-capture",
-    "commit": "b64aaa5f6c4e07d0461706cd52824c281987f5f9",
+    "commit": "84f7dd836b23794160649903862581848d3b1114",
     "npmPackage": "@vibe-commit/capture",
-    "npmVersion": "0.24.1"
+    "npmVersion": "0.24.2"
   },
   "bundle": {
     "root": "bin",
     "algorithm": "sha256",
-    "digest": "252489243b7b2ff3d2ac3408bc125bfaa67a05f098c1ef0820a6f9b07f1fd4b7",
+    "digest": "0767d9319756d04979245174832470f23586e20c62616ae514386124b5c2f756",
     "fileCount": 184,
-    "byteCount": 3112380,
+    "byteCount": 3115369,
     "files": {
       "account_not_here.js": "c53aa1f6f1bc6734db8c2c377f9fafc83903973a201fc421b203e193287452de",
       "agent_hooks.js": "d3e0543724b9a53fb2cc7bd6dbca214c659ffe3ce0696602408299fbb39c9687",
@@ -124,7 +124,7 @@
       "header_safety.js": "d43aa55e711d2969602cf131d82b5c18fe4983e83d0b152c63665b9770ff12b7",
       "history_tools.js": "ae3b52489c4c218221d8b7dccd09b9a70ed7e429b9708a8a4f7d6b03f325246b",
       "hooks/cursor_stamp.js": "1770f358ec4059c392f0ecce81c3f4c32ae03da37b88ea85c566e453deac4f3c",
-      "hooks/entry.js": "9809f2f014cee42e5a301fca609f078da93bd9016876ebc2a431cc072b7e62b9",
+      "hooks/entry.js": "243b5bef2493f2fe02d0cc7a8c9b82c4f295aef28ae85ede193574c43587e36c",
       "hooks/fire_lock.js": "8be614a00bc68427ac61e02057a65e7bec88463c2b2ae7cc31d4c8fa23377f0d",
       "hooks/post_commit.js": "be533eed8c62207d4ecb83904bf63a1f7c5d78c57a7b61b83ba02651dcd79664",
       "hooks/post_rewrite.js": "f94e0970d92784bf62675276a4598c4bb3db7353036b724210e6ff002cb4cd20",
@@ -171,7 +171,7 @@
       "oauth/ssh_signin.js": "c13ca909b3f50399927f27ec676589d7577ad52fed89e12a0b0f315b5763b7bc",
       "oauth/token.js": "9d567ccf0dd0afe77a2e73e2bedef47a211aabe7cfe12f5581428295dedeb75a",
       "oauth/whoami.js": "0cce3bb7010da0f147b162ca8f1f7554e0684ba5fe7a9c1efa0bf52d25448953",
-      "paths.js": "5492471563a588eeda9aa0ab2b1e42425165ad63642fa280610e3fe283274622",
+      "paths.js": "cee48fad6dd097aa130822c6e66f155d50a7fbd27fb67212c22fa01320fe847b",
       "pending_bound.js": "2459767c1fca071b37d69b898a4fa19f567220a5806152af61fc5974371ea88a",
       "pending_prune.js": "d716590904d25aa488158579998971d1ec2dd7a957ddf3e41c3fa5a50ce1b3cd",
       "pending_revoke.js": "f00f55b5a2fa250681ebb0e9117318769fd92d19aef7ec4468d389952da4c19c",
@@ -185,7 +185,7 @@
       "process_ancestry.js": "dea1f75a4ca0631edb69ec40fd3c1c20a85d90fdea588238b0c3ffec40f99a91",
       "project.js": "36d3e0a584d852220e2cacc4c36de0879a5263bd8410204c56131814561adee6",
       "reading_end.js": "6fd38e29452a3cb6915e7be1768922b8114c6eb4b8531745884f059ce368c0c5",
-      "redact.js": "175f1a55178e2349b3a82493b58539addedef595088d7f540d8e513a6fd795a0",
+      "redact.js": "daca4a75619d76308a63198a3438e30217cb75a5f7d4a282ddb1051d5d42fcb5",
       "replay.js": "e6d4bb566b6011dbf87fbec4587c1b18caf4f0425b14bfdea4829d2c07b43932",
       "run_program.js": "e12b4394d9fe57eb6436b523c71f22ae2c2a1eba2ff8f5ef48e1d750d13a974e",
       "runtime.js": "b9b3b798b0736564843907658248f47638eec419e6ff7cd6ff6af55dad4859f9",
@@ -213,7 +213,7 @@
       "verb_help.js": "52d38e61546855b496d243b45c0817d3c850280a68897eef40fe151540028c39",
       "verb_start.js": "14ed68677a67ef4b6073cc34e32d9aa954c730f336bd161a4817ce8d6859ab8c",
       "verbs.js": "9c5de9851ce5f12cd4e4bf8ce0837ef0f10595fbc619a224f2203928fe9113d4",
-      "version.js": "3053c33346576b44fa7215b2382f9404feb5ed5bd3be7eb3f800c894f5489a2b"
+      "version.js": "bd7b0c6487a7092183030d7b672b6438ab8c26c359a41baecec61336e2a0bc9d"
     }
   }
 }

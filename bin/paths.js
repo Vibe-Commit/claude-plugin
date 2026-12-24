@@ -14,8 +14,8 @@
  * @provenance vibecommit-schema ingest_sessions.file_key — CHECK bound 1..128, retyped
  */
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readSync } from "node:fs";
-import { basename, dirname, join, sep } from "node:path";
+import { closeSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { physicalPath } from "./physical_path.js";
 /** Root of the client's own state. Never Claude Code's — see the plan's keychain note. */
 export function rootDir(home) {
@@ -802,6 +802,43 @@ export function isInside(root, candidate) {
  */
 export function isInsideAny(roots, candidate) {
     return roots.some((root) => isInside(root, candidate));
+}
+/**
+ * Where agents save plans when the plan is not in the repository: Claude Code's `<config>/plans` (its `plansDirectory` setting only takes a folder inside
+ * the project, which is in tree already) and Cursor's `~/.cursor/plans`. We know of none for Codex or Antigravity: what they plan is in the transcript.
+ * A transcript is given both, whichever agent wrote it, because one agent often builds from another's plan (`redactSpan` leaves Codex out, and says why).
+ *
+ * Each config folder is listed as written and as its links resolve (a `~/.claude` linked to a dotfiles folder). The `plans` folder itself is never
+ * resolved: `isPlanFile` refuses one that is a link. A `CLAUDE_CONFIG_DIR` that is relative or holds `..` gives no plan folder.
+ */
+export function planFolders(home, env) {
+    const configured = env.CLAUDE_CONFIG_DIR?.trim() ?? "";
+    const roots = [configured !== "" ? configured : join(home, ".claude"), join(home, ".cursor")].filter(isPlainAbsolute);
+    return [...new Set(roots.flatMap((root) => [root, realFolder(root) ?? root]).map((root) => join(root, "plans")))];
+}
+/** Where the kernel says `folder` is, or null when it isn't there. */
+function realFolder(folder) {
+    try {
+        return realpathSync.native(folder);
+    }
+    catch {
+        return null;
+    }
+}
+const isPlainAbsolute = (path) => isAbsolute(path) && !path.split(sep).includes("..");
+/**
+ * Is `candidate` a plan: an existing, regular `.md` file sitting directly in a plan folder, NAMED by its path there? Decided by the path as written, never by
+ * where links lead: a file reached another way, a link in the folder, a plan folder that is a link, a path with `..` and a file that is gone are not plans.
+ */
+export function isPlanFile(folders, candidate) {
+    if (!candidate.endsWith(".md") || !isPlainAbsolute(candidate) || !folders.includes(dirname(candidate)))
+        return false;
+    try {
+        return lstatSync(dirname(candidate)).isDirectory() && lstatSync(candidate).isFile();
+    }
+    catch {
+        return false;
+    }
 }
 /**
  * Reduce an untrusted id to a filename component.
