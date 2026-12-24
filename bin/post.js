@@ -27,8 +27,9 @@ import { noteGrantEpoch, recordRefused } from "./consent.js";
 import { headerSafe, sessionIdSafe } from "./header_safety.js";
 import { recordInferredSkipped } from "./inferred_tally.js";
 import { COMMIT_FILES_HEADER, planTrailer } from "./commit_files.js";
-import { MAX_DELTA_FRAME_BYTES, MAX_DELTA_RAW_BYTES, REPOSITORY_EXCLUDED, classify, markDelivered, markHeld, markSkipped, nextSpan, planChunk, resolveCaps, splitPoint, } from "./policy.js";
+import { MAX_DELTA_FRAME_BYTES, MAX_DELTA_RAW_BYTES, BACKOFF_MAX_MS, REFUSAL_TRIES, REPOSITORY_EXCLUDED, backoffMs, classify, heldPast, isUnprovenRefusal, markDelivered, markHeld, markSkipped, nextRefusal, nextSpan, planChunk, refusalOf, refusalWaitMs, resolveCaps, splitPoint, } from "./policy.js";
 import { carriedOver } from "./resume/carried_over.js";
+import { scaledMs } from "./timer_scale.js";
 import { sessionNameHeader } from "./session_name.js";
 import { fileState, isStopped, loadSessionState, saveSessionState, withFileState, } from "./state.js";
 import { INFERRED_SET_ASIDE_AFTER, dropInferredGroups, dropRewrites, settleSpooledLines, dropSpooled, isFullSha, recordInferredAttempt, setAsideInferredGroup, settleSpooled, } from "./spool.js";
@@ -754,6 +755,25 @@ async function deliverChunk(ctx, eof, readBody, cutter, { held, retold }) {
     }
     if (span === null)
         return { kind: "nothing-to-send" };
+    // A 400 refused these bytes and did not say it was final. Until it is time to ask again nobody does: not a sibling's next step, not a second
+    // `finalize`. An empty closing request that used up its tries is answered here as the refusal it was.
+    const refused = refusalOf(current, span);
+    if (refused !== null) {
+        const waitMs = refusalWaitMs(refused, ctx.nowMs);
+        if (waitMs > 0) {
+            const none = { detail: null, finalAck: null, inferredStored: null, inferredSetAsidePairs: 0 };
+            return refused.tries >= REFUSAL_TRIES
+                ? { kind: "attempted", disposition: "never", ...none }
+                : { kind: "attempted", disposition: "later", ...none, retryAfterMs: waitMs, refusalHeld: true };
+        }
+        // ⛔ ASK FOR THE SAME BYTES AGAIN, never for more: what arrived since would be written off with them on the last try. Cut at a record's end; when
+        // the refused range has none (one record, still being written then) the whole span goes and starts its own count.
+        if (span.to > refused.to) {
+            const end = cutter === undefined ? refused.to : cutter.lastBoundary(span.from, refused.to);
+            if (end !== null && end > span.from)
+                span = { from: span.from, to: end };
+        }
+    }
     const caps = resolveCaps(ctx.env);
     const limits = ctx.limits ?? { rawBytes: MAX_DELTA_RAW_BYTES, frameBytes: MAX_DELTA_FRAME_BYTES };
     // ⭐ PR 4a — ONE DELTA, NOT THE WHOLE SPAN TO EOF. Without a `cutter` this is the old single-span path, byte for byte.
@@ -941,7 +961,15 @@ async function deliverChunk(ctx, eof, readBody, cutter, { held, retold }) {
     // (an idempotent re-send on the server, mcp #165). Hooks hold their lock for the whole call and set no beat.
     if (ctx.beforeRequest !== undefined && !ctx.beforeRequest())
         return { kind: "nothing-to-send", why: "lock-lost" };
-    const disposition = classify(outcome);
+    // The bounded retry of a 400 that may not be final: the record of it decides, and its last try is the write-off a final one gets at once.
+    const refusal = isUnprovenRefusal(outcome)
+        ? nextRefusal(current, span, ctx.nowMs, (tries) => Math.min(BACKOFF_MAX_MS, Math.max(scaledMs(backoffMs(tries, () => 0.5)), (outcome.kind === "response" ? outcome.retryAfterMs : null) ?? 0)))
+        : null;
+    const disposition = refusal !== null && refusal.tries >= REFUSAL_TRIES ? "never" : classify(outcome);
+    // A range given up: on its last try, or when the retry of a held one gets the final code (it was cut to what was refused before, so bytes can follow it).
+    const rangeGivenUp = disposition === "never" && span.to > span.from && (refusal !== null || (refused !== null && outcome.kind === "response" && outcome.status === 400));
+    // Such a 400 names nothing: a code in it that belongs to a 403 must not pin, stop or exclude anything.
+    const detail = outcome.kind === "response" && refusal === null ? outcome.detail : null;
     let next = ctx.byHook
         ? { ...session, seq, liveAt: ctx.nowMs }
         : ctx.liveAtMs !== undefined
@@ -1121,12 +1149,18 @@ async function deliverChunk(ctx, eof, readBody, cutter, { held, retold }) {
         case "later":
             // A78: an older server's approval 403 is a HOLD that is never shed, whatever the age or size cap ("Nothing is lost").
             next = withFileState(next, ctx.fileKey, {
-                ...markHeld(current, span, ctx.nowMs, caps, outcome.kind === "response" && outcome.detail?.code === CAPTURE_NOT_APPROVED),
+                ...markHeld(refusal === null ? current : { ...current, refused: refusal }, span, ctx.nowMs, caps, detail?.code === CAPTURE_NOT_APPROVED),
                 lean,
             });
             break;
         case "never":
-            next = withFileState(next, ctx.fileKey, { ...markSkipped(current, span.from, span.to), lean });
+            next = withFileState(next, ctx.fileKey, {
+                ...markSkipped(current, span.from, span.to),
+                ...(rangeGivenUp ? { backlog: heldPast(current, span.to) } : {}),
+                lean,
+                // An empty closing request moves no offset, so its record stays: without it the next step would start its tries again.
+                ...(refusal !== null && span.to === span.from ? { refused: refusal } : {}),
+            });
             break;
         case "fatal":
             // Credential-level, not payload-level: the offset does NOT advance, because
@@ -1146,18 +1180,18 @@ async function deliverChunk(ctx, eof, readBody, cutter, { held, retold }) {
     // a body. A write only on a change, `grants-account.json` only (never `grants.json`), and `noteGrantEpoch` cannot throw.
     if (outcome.kind === "response")
         noteGrantEpoch(ctx.home, outcome.grantEpoch);
-    if (disposition === "never" && outcome.kind === "response" && outcome.detail?.code === REPOSITORY_EXCLUDED) {
+    if (disposition === "never" && detail?.code === REPOSITORY_EXCLUDED) {
         // Slice 2: the account turned this repo off. Remember it in `grants-account.json` — NEVER `grants.json`, which a hook does not
         // write (`consent.ts`) — so the next hook's gate stops before it reads this repo's transcript. Same rule as above: the slug is
         // the client's. `recordRefused` cannot throw.
         recordRefused(ctx.home, ctx.repoSlug);
     }
-    // `outcome.detail` is null on every path except a non-2xx with a parseable
+    // `detail` is null on every path except a non-2xx with a parseable
     // error body, so this is a pass-through and not a second decision.
     return {
         kind: "attempted",
         disposition,
-        detail: outcome.kind === "response" ? outcome.detail : null,
+        detail,
         finalAck: outcome.kind === "response" ? outcome.finalAck : null,
         inferredStored: outcome.kind === "response" ? outcome.inferredStored : null,
         inferredSetAsidePairs,
@@ -1167,7 +1201,13 @@ async function deliverChunk(ctx, eof, readBody, cutter, { held, retold }) {
             ? { conversationId: outcome.conversationId }
             : {}),
         ...(outcome.kind === "unreachable" ? { unreachable: true } : {}),
-        ...(outcome.kind === "response" && disposition === "later" && typeof outcome.retryAfterMs === "number" ? { retryAfterMs: outcome.retryAfterMs } : {}),
+        // Not when a cap of the backlog shed the range in the same write: nothing is held then.
+        ...(refusal !== null && disposition === "later" && fileState(next, ctx.fileKey).refused !== undefined
+            ? { retryAfterMs: refusal.retryAt - ctx.nowMs, refusalHeld: true }
+            : outcome.kind === "response" && disposition === "later" && typeof outcome.retryAfterMs === "number"
+                ? { retryAfterMs: outcome.retryAfterMs }
+                : {}),
+        ...(rangeGivenUp ? { refusalGivenUp: true } : {}),
         // PR 4a: a 413 that no split could shrink was skipped by the `never` arm above; say so, so the caller can count it.
         ...(splitTooLarge && disposition === "never" ? { recordsTooLarge: 1 } : {}),
     };
@@ -1287,8 +1327,8 @@ export async function deliver(ctx, eof, readBody, cutter) {
         deltas += 1;
         tooLarge += delivery.recordsTooLarge ?? 0;
         conversationId ??= delivery.conversationId;
-        // `ok`, or a record skipped as too large, moved the offset on; anything else is a stop, and its outcome is the answer.
-        if (delivery.disposition !== "ok" && delivery.recordsTooLarge === undefined)
+        // `ok`, a record skipped as too large, or a refused range given up moved the offset on; anything else is a stop, and its outcome is the answer.
+        if (delivery.disposition !== "ok" && delivery.recordsTooLarge === undefined && delivery.refusalGivenUp !== true)
             return carry(delivery);
         const after = fileState(loadSessionState(ctx.home, key), ctx.fileKey).sentOffset;
         // No progress is a bug somewhere below; end the loop rather than spin on it.
@@ -1301,7 +1341,7 @@ export async function deliver(ctx, eof, readBody, cutter) {
         // `deliverChunk` sends the empty delta that carries them (`isLast` is true for an empty span). Without this a
         // `finalize` whose last record was oversize reported `notDelivered` after every byte had been sent or written off.
         // Hooks never set `final`, and their commits ride the next event as they always did.
-        const tailSkipped = delivery.recordsTooLarge !== undefined && after >= eof && ctx.final === true;
+        const tailSkipped = (delivery.recordsTooLarge !== undefined || delivery.refusalGivenUp === true) && after >= eof && ctx.final === true;
         if (after >= eof && !tailSkipped)
             return carry(delivery);
         if (ctx.oneDelta === true || budgetLeftMs(ctx) < MIN_NEXT_DELTA_BUDGET_MS || (ctx.mayContinue !== undefined && !ctx.mayContinue()))

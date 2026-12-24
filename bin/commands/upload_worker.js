@@ -43,12 +43,11 @@ import { unboundedPaceMs } from "../hooks/entry.js";
 import { claimUploader, UPLOADER_BEAT_MS } from "../hooks/fire_lock.js";
 import { uploadIdentity } from "../upload_account.js";
 import { uploaderStatusPath } from "../paths.js";
+import { BACKOFF_FIRST_MS, BACKOFF_MAX_MS, backoffMs } from "../policy.js";
 import { ingestUrl } from "../post.js";
 import { scaledMs, setTimerScaleFromEnv } from "../timer_scale.js";
 import { replayStep, REQUEST_TIMEOUT_MS } from "../replay.js";
-/** Backoff on `later` (plan §3.12). */
-export const BACKOFF_FIRST_MS = 5_000;
-export const BACKOFF_MAX_MS = 5 * 60_000;
+export { BACKOFF_FIRST_MS, BACKOFF_MAX_MS, backoffMs };
 /** Pacing (D9): sleep after a step that made requests. The constants and `unboundedPaceMs` live in `hooks/entry.ts`, beside the loops that must honour them. */
 /** Yield after a step that held a session lock: longer than `WRITER_POLL_MS` (20 ms) so a waiter can win. */
 export const YIELD_MS = 25;
@@ -66,11 +65,6 @@ const KEY_TRY_MS = 5 * 60 * 1000;
 const realSleep = (ms) => new Promise((resolve) => {
     setTimeout(resolve, ms);
 });
-/** `5 s, 10 s, ... 5 min`, with ±25 % jitter. Pure given `random`. */
-export function backoffMs(failures, random) {
-    const base = Math.min(BACKOFF_MAX_MS, BACKOFF_FIRST_MS * 2 ** Math.max(0, failures - 1));
-    return Math.floor(base * (0.75 + random() * 0.5));
-}
 /** `Retry-After` wins when it is longer than our own backoff, and nothing waits past the backoff ceiling. Pure. */
 export function waitAfterLaterMs(failures, retryAfterMs, random) {
     return Math.min(BACKOFF_MAX_MS, Math.max(backoffMs(failures, random), retryAfterMs ?? 0));
@@ -96,8 +90,8 @@ function madeRequests(step) {
         case "fatal":
             return step.why === "rejected";
         case "done":
-            // U6b (F2b): a HELD step that put a request on the wire (a 403 capture_not_approved) is paced like any other; `requested` says so.
-            return step.class === "delivered" || (step.class === "held" && step.requested === true);
+            // U6b (F2b): a HELD step that put a request on the wire (a 403 capture_not_approved) is paced like any other; `requested` says so, for a write-off too.
+            return step.class === "delivered" || ((step.class === "held" || step.class === "written-off") && step.requested === true);
         default:
             return false;
     }
@@ -275,12 +269,20 @@ export async function runUploadWorker(opts) {
                             lastProgressAt = now();
                             break;
                         case "more":
-                            record(stem, "more", step.elapsedMs);
+                            // Not `more` when bytes were only given up: `status` reads that class as the server's last answer to a delivery.
+                            record(stem, step.skippedOnly === true ? "more:written-off" : "more", step.elapsedMs);
                             failures.delete(stem);
                             worked = true;
                             lastProgressAt = now();
                             break;
                         case "later": {
+                            if (step.refusalHeld === true) {
+                                // The range has its own count and its own time, saved with it. Failures of the session before it say nothing about it.
+                                notBefore.set(stem, now() + (step.retryAfterMs ?? 0));
+                                record(stem, "later", step.elapsedMs);
+                                waiting = true;
+                                break;
+                            }
                             const n = (failures.get(stem) ?? 0) + 1;
                             failures.set(stem, n);
                             notBefore.set(stem, now() + scaledWaitAfterLaterMs(n, step.retryAfterMs, random));
@@ -407,7 +409,7 @@ export async function runUploadWorker(opts) {
                         const step = await drainIdleStep(cfg, drain, now);
                         switch (step.kind) {
                             case "delivered":
-                                record("drain", "drain:delivered", step.elapsedMs);
+                                record("drain", step.wroteOff === true ? "drain:written-off" : "drain:delivered", step.elapsedMs);
                                 drainFailures = 0;
                                 worked = true;
                                 lastProgressAt = now();
@@ -442,7 +444,19 @@ export async function runUploadWorker(opts) {
                                 scannedLast = true;
                                 await sleep(YIELD_MS);
                                 break;
+                            case "refused":
+                                // The range was refused, not the server unavailable: only this session waits (`DrainState.refusedUntil`), and the next one is served now.
+                                record("drain", "drain:refused", step.elapsedMs);
+                                worked = true;
+                                writeStatus("running");
+                                await sleep(paceMs(step.elapsedMs));
+                                break;
                             case "idle":
+                                // Only refused sessions are left: stay for the first of them, and list the line again then rather than on every poll.
+                                if (step.waitMs !== undefined) {
+                                    drainNotBefore = now() + step.waitMs;
+                                    waiting = true;
+                                }
                                 break;
                         }
                         if (exit !== null)

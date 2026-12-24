@@ -54,9 +54,9 @@ import { claimPath, claimSessionWriter } from "./hooks/fire_lock.js";
 import { DRAIN_IDLE_MS } from "./policy.js";
 import { SESSION_END_EVENT } from "./hooks/session_end.js";
 import { sessionFileStem, sessionFiringsPath, uploaderDrainHourPath } from "./paths.js";
-import { REQUEST_TIMEOUT_MS, SESSION_BEAT_MS, SESSION_LOCK_STALE_MS, closeForSeal, sealGuardAllows, sealOutcome, servesThisAccount } from "./replay.js";
+import { REQUEST_TIMEOUT_MS, SESSION_BEAT_MS, SESSION_LOCK_STALE_MS, closeForSeal, refusalHoldOf, refusalHolds, sealGuardAllows, sealOutcome, servesThisAccount } from "./replay.js";
 import { dialectIsolates, findSubagentTranscriptsChecked, listTargetRecords, loadTargetRecord, resolveTargets, stopKeyOf, LockLostError } from "./session_targets.js";
-import { fileState, loadSessionState, pruneDeliveredEndHold, sealIsCurrent, trimEndHold } from "./state.js";
+import { fileState, gapsOf, loadSessionState, pruneDeliveredEndHold, sealIsCurrent, trimEndHold } from "./state.js";
 import { queueAccount } from "./upload_account.js";
 /** Bytes the drain may send in one worker's life (plan §3.9). */
 export const DRAIN_CAP_BYTES = 64 * 1024 * 1024;
@@ -391,13 +391,18 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
         sentBack: new Set(),
     });
     state.pass ??= listed();
-    let pending = state.pass.order.filter((entry) => !state.pass.examined.has(entry.path));
+    const refusedUntil = (state.refusedUntil ??= new Map());
+    for (const [path, until] of refusedUntil)
+        if (until <= nowMs())
+            refusedUntil.delete(path);
+    const unexamined = () => state.pass.order.filter((entry) => !state.pass.examined.has(entry.path) && !refusedUntil.has(entry.path));
+    let pending = unexamined();
     // All that is left of the pass is sessions it sent to the back (held, later): the pass ends here and the line is listed again, so a
     // record examined earlier in it (under ten minutes idle then, a busy writer, no targets yet) or created since is reached in this worker
     // life. A session that keeps failing is rotated last and paced by the worker's backoff, as before.
     if (pending.length > 0 && pending.every((entry) => state.pass.sentBack.has(entry.path))) {
         state.pass = listed();
-        pending = state.pass.order.filter((entry) => !state.pass.examined.has(entry.path));
+        pending = unexamined();
     }
     const pass = state.pass;
     const batch = pending.slice(0, DRAIN_EXAMINE_MAX);
@@ -409,6 +414,10 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
         const at = pass.order.findIndex((entry) => entry.path === path);
         if (at !== -1)
             pass.order.push(...pass.order.splice(at, 1));
+    };
+    const refusedFor = (path, waitMs) => {
+        refusedUntil.set(path, nowMs() + waitMs);
+        toBack(path);
     };
     const moved = (bytes) => {
         state.bytes += bytes;
@@ -575,6 +584,11 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             }
             const input = { sessionId: record.sessionId, transcriptPath: transcript, cwd: "", eventName: "Stop" };
             const subs = findSubagentFiles(ctx, transcript);
+            // Counted before anything below can give bytes up: the trim, the seal and the ordinary step.
+            const targets = resolution.targets;
+            const holes = () => targets.reduce((sum, target) => sum + gapsOf(cfg.home, { repoKey: target.ledgerKey, sessionId: record.sessionId }), 0);
+            const holesBefore = holes();
+            const delivered = (bytes) => ({ kind: "delivered", bytes, elapsedMs: nowMs() - startedAt, ...(holes() > holesBefore ? { wroteOff: true } : {}) });
             // What a hold claims past the end of its file can never be sent: written off here, ahead of the seal and the ordinary step alike.
             if (heartbeat()) {
                 const sizes = quietSizes(transcript, findSubagentFiles(ctx, transcript, "sizes"), now);
@@ -595,6 +609,8 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                 let unacknowledged = false;
                 let requested = false;
                 let paused = false;
+                // The soonest a refused target may be asked again. The others are still sealed.
+                let refusedMs;
                 for (const target of resolution.targets) {
                     const closed = await closeForSeal({
                         cfg,
@@ -621,6 +637,11 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                         requested = true;
                         continue;
                     }
+                    const refusal = refusalHoldOf(closed);
+                    if (refusal !== null) {
+                        refusedMs = Math.min(refusedMs ?? Infinity, refusal);
+                        continue;
+                    }
                     const o = sealOutcome(closed);
                     if (o === null)
                         continue;
@@ -642,13 +663,18 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                 // A15: always to the back. A server that does not acknowledge leaves the condition true for ever; the worker backs the drain off, so it does not spin.
                 rotate();
                 if (paused)
-                    return movedBySeal > 0 ? { kind: "delivered", bytes: movedBySeal, elapsedMs: nowMs() - startedAt } : { kind: "idle" };
+                    return movedBySeal > 0 ? delivered(movedBySeal) : { kind: "idle" };
+                if (refusedMs !== undefined) {
+                    refusedFor(path, refusedMs);
+                    // What did move is what this step reports: it may have written bytes off. The session still waits for its refused range.
+                    return movedBySeal > 0 ? delivered(movedBySeal) : { kind: "refused", session: record.sessionId, elapsedMs: nowMs() - startedAt };
+                }
                 if (unacknowledged) {
                     toBack(path);
                     return { kind: "held", session: record.sessionId, elapsedMs: nowMs() - startedAt };
                 }
                 if (requested)
-                    return { kind: "delivered", bytes: movedBySeal, elapsedMs: nowMs() - startedAt };
+                    return delivered(movedBySeal);
                 continue;
             }
             const results = await deliverFiring({
@@ -686,17 +712,23 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             if (results.some((r) => r.reason.kind === "fatal") || deliveries.some((d) => d.kind === "attempted" && d.disposition === "fatal")) {
                 return { kind: "fatal", elapsedMs: nowMs() - startedAt };
             }
-            if (results.some((r) => r.reason.kind === "later") || deliveries.some((d) => d.kind === "attempted" && d.disposition === "later" && d.detail?.code !== CAPTURE_NOT_APPROVED)) {
+            const refusals = refusalHolds(deliveries);
+            if (deliveries.some((d) => d.kind === "attempted" && d.disposition === "later" && d.refusalHeld !== true && d.detail?.code !== CAPTURE_NOT_APPROVED)) {
                 // To the back of the line: a session that keeps failing must not stand in front of the ones behind it.
                 rotate();
                 toBack(path);
-                const waits = deliveries.flatMap((d) => (d.kind === "attempted" && d.disposition === "later" && d.retryAfterMs !== undefined ? [d.retryAfterMs] : []));
+                const waits = deliveries.flatMap((d) => (d.kind === "attempted" && d.disposition === "later" && d.refusalHeld !== true && d.retryAfterMs !== undefined ? [d.retryAfterMs] : []));
                 return { kind: "later", session: record.sessionId, elapsedMs: nowMs() - startedAt, ...(waits.length === 0 ? {} : { retryAfterMs: Math.max(...waits) }) };
             }
             if (delta > 0) {
-                // Served again by the next step until it has nothing left (it is then examined like any other record).
+                // Served again by the next step until it has nothing left (it is then examined like any other record). A refused stream of it asks for nothing until it is due.
                 pass.examined.delete(path);
-                return { kind: "delivered", bytes: delta, elapsedMs: nowMs() - startedAt };
+                return delivered(delta);
+            }
+            if (refusals !== null) {
+                rotate();
+                refusedFor(path, refusals);
+                return { kind: "refused", session: record.sessionId, elapsedMs: nowMs() - startedAt };
             }
             // Nothing moved and nothing failed. If a request WAS made, the server held this session (403 capture_not_approved): rotate it to the back
             // and RETURN, so one step is one request (F2a: the old loop went on to the next held session inside the same step, up to
@@ -714,8 +746,8 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
     }
     if (pending.length > batch.length)
         return { kind: "scanned" };
-    // Every record of this pass is examined: the next step lists the line again.
+    // Every record of this pass is examined or waiting out a refusal: the next step lists the line again.
     state.pass = undefined;
-    return { kind: "idle" };
+    return refusedUntil.size === 0 ? { kind: "idle" } : { kind: "idle", waitMs: Math.max(0, Math.min(...refusedUntil.values()) - nowMs()) };
 }
 //# sourceMappingURL=drain.js.map

@@ -13,8 +13,7 @@
  *           org-approval-pending, which means later, not failed (D60 §D12).
  *   never   Advance PAST the failing bytes and stamp a gap, so the record shows
  *           an honest hole instead of pretending nothing happened. Per-PAYLOAD:
- *           resending the identical bytes cannot work (413, structurally
- *           malformed 4xx).
+ *           resending the identical bytes cannot work (413, a 400 that says so).
  *   fatal   Stop attempting further sends for this session until the user
  *           reconnects. Per-CREDENTIAL, which is the whole difference from
  *           `never`: 401 does not describe these bytes, it describes the token.
@@ -48,8 +47,10 @@ import { ERRORS } from "./copy/index.js";
  * a status we have not reasoned about is not one we discard data for.
  */
 export const STATUS_CLASSES = new Map([
-    // Structurally malformed request. Identical bytes will be rejected identically.
-    [400, "never"],
+    // A 400 does not say whether the same bytes would be refused again: a body cut off or damaged on the way gets one too, sometimes from Node's
+    // HTTP parser or a proxy, with no body at all. So it holds, for a bounded number of tries (`nextRefusal`), and only the code that says the
+    // request can never be accepted is `never` at once (`INVALID_UPLOAD_HEADERS`, in `classify`).
+    [400, "later"],
     // The credential, not the payload. Terminal until the user reconnects.
     [401, "fatal"],
     // Org approval pending (D60 §D12). Capture has not stopped; it is waiting.
@@ -100,6 +101,12 @@ export const REPOSITORY_EXCLUDED = "repository_excluded";
  */
 export const FOLDER_REPOSITORY_FORBIDDEN = "folder_repository_forbidden";
 /**
+ * The server's code for an upload whose address headers it will always refuse (`400 { error: "invalid_upload_headers" }`). The same upload
+ * gets the same answer every time, so it is `never`. An older server sends `invalid_request` for this AND for a body it can't decode, which
+ * can be damage on the way, so that code proves nothing and holds.
+ */
+export const INVALID_UPLOAD_HEADERS = "invalid_upload_headers";
+/**
  * Classify one attempt, response or not.
  *
  * ⛔ **TWO 403s ARE `never` (`repository_excluded`, `folder_repository_forbidden`), AND EACH IS IDENTIFIED BY THE ERROR CODE ALONE** (`ErrorDetail.code` is the only thing a caller may
@@ -114,7 +121,52 @@ export function classify(outcome) {
     if (outcome.status === 403 && (outcome.detail?.code === REPOSITORY_EXCLUDED || outcome.detail?.code === FOLDER_REPOSITORY_FORBIDDEN)) {
         return "never";
     }
+    if (outcome.status === 400 && outcome.detail?.code === INVALID_UPLOAD_HEADERS)
+        return "never";
     return classifyStatus(outcome.status);
+}
+// ---------------------------------------------------------------------------
+// The bounded retry of a 400 that does not say it is final.
+// ---------------------------------------------------------------------------
+/** Backoff on `later` (plan §3.12): the upload worker's, and the wait between tries of a refused range. */
+export const BACKOFF_FIRST_MS = 5_000;
+export const BACKOFF_MAX_MS = 5 * 60_000;
+/** `5 s, 10 s, ... 5 min`, with ±25 % jitter. Pure given `random`. */
+export function backoffMs(failures, random) {
+    const base = Math.min(BACKOFF_MAX_MS, BACKOFF_FIRST_MS * 2 ** Math.max(0, failures - 1));
+    return Math.floor(base * (0.75 + random() * 0.5));
+}
+/**
+ * How many times one range of bytes is sent before a 400 that may not be final is taken as final. With `backoffMs` the tries spread over about ten
+ * minutes: long enough for a proxy or a deploy to recover, short enough that a range the server really cannot take does not hold its session for good.
+ */
+export const REFUSAL_TRIES = 8;
+/** After an EMPTY closing request was given up, how long before it may be asked once more. Nothing is lost while it waits: it carries no bytes. */
+export const REFUSED_CLOSE_RETRY_MS = 60 * 60_000;
+const isEmpty = (span) => span.from === span.to;
+/** A 400 that does not say it is final. Its body names nothing this client may act on, a code that belongs to a 403 included. */
+export function isUnprovenRefusal(outcome) {
+    return outcome.kind === "response" && outcome.status === 400 && classify(outcome) === "later";
+}
+/** The refusal on record that speaks for a span starting where this one does, or null. An empty request and one with bytes never speak for each other. */
+export function refusalOf(state, span) {
+    const refused = state.refused;
+    return refused !== undefined && refused.from === span.from && isEmpty(refused) === isEmpty(span) ? refused : null;
+}
+/** How long until the refused range may be asked again; 0 when it may be now. A wait longer than any this module sets is a clock that moved back. */
+export function refusalWaitMs(refused, nowMs) {
+    const wait = refused.retryAt - nowMs;
+    return wait > 0 && wait <= Math.max(BACKOFF_MAX_MS, REFUSED_CLOSE_RETRY_MS) ? wait : 0;
+}
+/**
+ * The record after one more refusal of `span`. The count goes on only for bytes that were in every earlier try: a span that reaches past the
+ * recorded range starts its own count, so bytes that arrived since are never given up on the strength of tries they were not part of.
+ */
+export function nextRefusal(state, span, nowMs, waitMs) {
+    const before = refusalOf(state, span);
+    const tries = before !== null && span.to <= before.to ? Math.min(before.tries + 1, REFUSAL_TRIES) : 1;
+    const wait = tries >= REFUSAL_TRIES ? REFUSED_CLOSE_RETRY_MS : waitMs(tries);
+    return { from: span.from, to: span.to, tries, retryAt: nowMs + wait };
 }
 /**
  * The §13.6 copy for a class.
@@ -268,7 +320,8 @@ export function markDelivered(state, to, nowMs) {
         const trimmed = e.from < to ? { ...e, from: to } : e;
         return trimmed.pinned === true ? trimmed : { ...trimmed, at: nowMs };
     });
-    return { ...state, sentOffset: to, backlog, lastSentAt: nowMs };
+    const { refused: _settled, ...rest } = state;
+    return { ...rest, sentOffset: to, backlog, lastSentAt: nowMs };
 }
 /**
  * `never` — advance PAST the attempted span exactly once, stamping a gap.
@@ -294,6 +347,10 @@ export function markSkipped(state, from, to) {
         lean: state.lean,
         ...(state.resumeRetold === true ? { resumeRetold: true } : {}),
     };
+}
+/** What stays held once a refused RANGE is given up up to `to`: the bytes behind it, which nobody refused. A pinned hold among them stays pinned (A78). */
+export function heldPast(state, to) {
+    return state.backlog.filter((e) => e.to > to).map((e) => (e.from < to ? { ...e, from: to } : e));
 }
 /**
  * The file ends at `size`, short of bytes still owed (it was truncated or replaced): what lay past its end can never be sent. Counted as one gap and
@@ -370,7 +427,17 @@ export function enforceCaps(state, nowMs, caps) {
         gapCount += 1;
         backlog = backlog.slice(1);
     }
-    return { sentOffset, backlog, gapBytes, gapCount, lastSentAt: state.lastSentAt, lean: state.lean, ...(state.resumeRetold === true ? { resumeRetold: true } : {}) };
+    return {
+        sentOffset,
+        backlog,
+        gapBytes,
+        gapCount,
+        lastSentAt: state.lastSentAt,
+        lean: state.lean,
+        ...(state.resumeRetold === true ? { resumeRetold: true } : {}),
+        // A hold for another reason (a 503, a 431) keeps the count of an earlier 400; a span shed here takes its count with it.
+        ...(state.refused !== undefined && state.refused.from === sentOffset ? { refused: state.refused } : {}),
+    };
 }
 /**
  * A session with no firing of its own for this long is IDLE: another session's firing may finish its owed bytes (R19 · D22), the drain may seal an ended one

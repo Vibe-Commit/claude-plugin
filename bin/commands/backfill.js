@@ -531,6 +531,9 @@ function classify(outcome) {
                 if (delivery.detail?.code === "repository_forbidden") {
                     return { kind: "failed", reason: BACKFILL.repositoryForbidden };
                 }
+                // A 400 that may not be final is about this session's bytes, not about the server: this session failed for now, and the run goes on.
+                if (delivery.refusalHeld === true)
+                    return { kind: "failed", reason: BACKFILL.refusedByServer };
                 return { kind: "stopped", unreachable: delivery.unreachable === true };
             }
             return { kind: "failed", reason: BACKFILL.refusedByServer };

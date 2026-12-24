@@ -8,7 +8,8 @@
  *
  * ## What it owns
  *  - `<sid>.firings.jsonl` — append-only, one `O_APPEND` write per line, no lock (hooks never wait).
- *  - `<sid>.firings.cursor` — the worker's progress: a byte offset, and how many times the firing at that offset made the worker THROW.
+ *  - `<sid>.firings.cursor` — the worker's progress: a byte offset, how many times the firing at that offset made the worker THROW, and the holes its
+ *    ledgers had before it was delivered (`gaps`).
  *    Written atomically, and only by a holder of the session's writer lock.
  *  - `<repo digest>/<sid>.live` — the hook-only liveness stamp, and the ONE function that reads liveness (`liveAtOf`).
  *
@@ -360,11 +361,18 @@ export function readCursor(home, sessionId) {
         const throws = raw.throws;
         if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
             return START_OF_LOG;
-        return { offset, throws: typeof throws === "number" && Number.isSafeInteger(throws) && throws > 0 ? throws : 0 };
+        const gaps = gapsIn(raw.gaps);
+        return { offset, throws: typeof throws === "number" && Number.isSafeInteger(throws) && throws > 0 ? throws : 0, ...(gaps === undefined ? {} : { gaps }), ...(Array.isArray(raw.closed) ? { closed: raw.closed.filter((key) => typeof key === "string") } : {}) };
     }
     catch {
         return START_OF_LOG;
     }
+}
+/** `FiringCursor.gaps` as read from disk: the entries that are counts, or nothing. */
+function gapsIn(raw) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw))
+        return undefined;
+    return Object.fromEntries(Object.entries(raw).filter((entry) => Number.isSafeInteger(entry[1]) && entry[1] >= 0));
 }
 /**
  * Persist the cursor atomically. ⛔ ONLY A HOLDER OF THE SESSION'S WRITER LOCK may call this, and only after a heartbeat that said the
@@ -374,17 +382,17 @@ export function writeCursor(home, sessionId, cursor) {
     try {
         const path = sessionFiringsCursorPath(home, sessionId);
         mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-        writeFileAtomic(path, `${JSON.stringify({ v: 1, offset: cursor.offset, throws: cursor.throws })}\n`, 0o600);
+        writeFileAtomic(path, `${JSON.stringify({ v: 1, offset: cursor.offset, throws: cursor.throws, gaps: cursor.gaps, closed: cursor.closed })}\n`, 0o600);
         return true;
     }
     catch {
         return false;
     }
 }
-/** Move the cursor to `offset`; the throw count belongs to the firing it left, so it resets. */
+/** Move the cursor to `offset`; the throw count and the ledgers' holes belong to the firing it left, so they go. */
 export const advanced = (cursor, offset) => ({ offset: Math.max(cursor.offset, offset), throws: 0 });
 /** The firing at the cursor made the worker throw once more. */
-export const threw = (cursor) => ({ offset: cursor.offset, throws: cursor.throws + 1 });
+export const threw = (cursor) => ({ ...cursor, throws: cursor.throws + 1 });
 /** Skip the firing at the cursor: it has thrown `MAX_FIRING_THROWS` times. */
 export const shouldSkip = (cursor) => cursor.throws >= MAX_FIRING_THROWS;
 // --- liveness ------------------------------------------------------------------------------------------------------------------

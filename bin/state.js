@@ -35,13 +35,13 @@
  * resync — so this is left unlocked rather than paying for a lockfile on the
  * hook's wall-clock budget.
  */
-import { mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { liveAtOf } from "./firing.js";
 import { pendingFileExpired } from "./pending_prune.js";
-import { repoSessionsDir, sessionStatePath, stateDir } from "./paths.js";
-import { DRAIN_IDLE_MS, EMPTY_FILE_STATE, markUnreachable } from "./policy.js";
+import { repoSessionsDir, sessionFileStem, sessionStatePath, stateDir } from "./paths.js";
+import { DRAIN_IDLE_MS, EMPTY_FILE_STATE, markUnreachable, REFUSAL_TRIES } from "./policy.js";
 import { MAX_PENDING_SHAS, SESSION_LIVE_WINDOW_MS, WIRE_RUNGS, noteRepoKey, readInferred, readRewrites, readSpool, wellFormedCommitLines } from "./spool.js";
 export const EMPTY_SESSION_STATE = {
     seq: 0,
@@ -208,6 +208,67 @@ export function writtenOffForRepo(home, repoKey) {
             sessions += 1;
     }
     return { bytes, gaps, sessions };
+}
+/** The holes in ONE ledger of one session, across its streams. An absent ledger has none. */
+export function gapsOf(home, key) {
+    return Object.values(loadSessionState(home, key).files).reduce((sum, file) => sum + file.gapCount, 0);
+}
+/**
+ * Did ANY ledger of this session give bytes up, in whatever repository or folder? Asked before the hook says "captured this session", so every doubt is a yes: a
+ * ledger that is there and cannot be read counts. ⛔ Every ledger on the machine is looked for, not the ones the target record names: a session that goes on in
+ * a second transcript file starts a fresh record (`resolveTargets`), and the loss is in the ledger of the first.
+ */
+export function sessionLostBytes(home, sessionId) {
+    const root = join(stateDir(home), "sessions");
+    if (!existsSync(root))
+        return false;
+    try {
+        return readdirSync(root)
+            .map((repo) => join(root, repo, `${sessionFileStem(sessionId)}.json`))
+            .filter((path) => existsSync(path))
+            .some((path) => Object.values(parseSessionState(JSON.parse(readFileSync(path, "utf8"))).files).some((file) => file.gapCount > 0));
+    }
+    catch {
+        return true;
+    }
+}
+/**
+ * `writtenOffForRepo` for the whole machine: the `status` that is not about a repository, and the only one that can show what a FOLDER lost. Each
+ * repository's copy of a session has its own ledger and counts on its own; `sessions` counts the session once, by its file name.
+ */
+export function writtenOffOnMachine(home) {
+    const root = join(stateDir(home), "sessions");
+    let bytes = 0;
+    let gaps = 0;
+    const sessions = new Set();
+    let repos;
+    try {
+        repos = readdirSync(root);
+    }
+    catch {
+        return { bytes, gaps, sessions: 0 };
+    }
+    for (const repo of repos) {
+        let entries;
+        try {
+            entries = readdirSync(join(root, repo));
+        }
+        catch {
+            continue;
+        }
+        for (const entry of entries) {
+            if (!entry.endsWith(".json"))
+                continue;
+            for (const file of Object.values(readStateAt(join(root, repo, entry)).files)) {
+                if (file.gapCount === 0)
+                    continue;
+                bytes += file.gapBytes;
+                gaps += file.gapCount;
+                sessions.add(entry);
+            }
+        }
+    }
+    return { bytes, gaps, sessions: sessions.size };
 }
 /**
  * Bytes a `SessionEnd` HELD that have not since been delivered — `CR-228`.
@@ -940,7 +1001,20 @@ function parseFileState(value) {
         lean: o.lean === true,
         ...(o.resumeDamaged === true ? { resumeDamaged: true } : {}),
         ...(o.resumeRetold === true ? { resumeRetold: true } : {}),
+        ...parseRefusal(o.refused, sentOffset),
     };
+}
+/** A record that is not whole, or is not about the bytes at `sentOffset`, is no record: the range starts its tries again, which loses nothing. */
+function parseRefusal(value, sentOffset) {
+    if (value === null || typeof value !== "object" || Array.isArray(value))
+        return {};
+    const { from, to, tries, retryAt } = value;
+    const count = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+    if (!count(from) || !count(to) || !count(tries) || !count(retryAt))
+        return {};
+    // Bytes at the last try were written off, never saved as refused: only an empty closing request stays on record there.
+    const whole = from === sentOffset && to >= from && tries >= 1 && (tries < REFUSAL_TRIES || to === from);
+    return whole ? { refused: { from, to, tries, retryAt } } : {};
 }
 function nonNegative(value) {
     return typeof value === "number" && Number.isFinite(value) && value >= 0

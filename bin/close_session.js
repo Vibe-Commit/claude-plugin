@@ -59,6 +59,12 @@ function blocksMain(delivery) {
         return true;
     return delivery.kind === "attempted" && (delivery.disposition === "later" || delivery.disposition === "fatal");
 }
+/** The delivery that blocks the main stream, if any. A refused range speaks for itself only, so a rejected credential or a server that is down goes before it. */
+function blockerOf(deliveries) {
+    const dueIn = (d) => (d.kind === "attempted" && d.refusalHeld === true ? (d.retryAfterMs ?? 0) : -1);
+    // Of several refused ranges, the one due first: waiting for a later one would hold it back.
+    return deliveries.filter(blocksMain).sort((a, b) => dueIn(a) - dueIn(b))[0];
+}
 /**
  * Close ONE session: sub-agent streams first, then the main stream, then (when `seal`) the assertion and the bounded drain.
  *
@@ -115,7 +121,7 @@ export async function closeSession(input) {
     if (!holding())
         return { kind: "lock-lost" };
     if (!input.completeSubagents) {
-        await deliverSubagents({
+        const sent = await deliverSubagents({
             ctx: hookEnv,
             input: hookInput,
             url,
@@ -133,6 +139,15 @@ export async function closeSession(input) {
         });
         if (!holding())
             return { kind: "lock-lost" };
+        // A sub-agent stream a 400 refused without saying it was final will be sent again within minutes. Sealed now, its bytes would arrive after the turn
+        // they belong to was filed. The ledger is asked, not this pass: the pass may have met a 5xx on the retry, or stopped at its file cap before the stream.
+        // (A stream held by a 5xx alone is not waited for here: `finalize` makes one pass and leaves the rest to a later call.)
+        const ledger = loadSessionState(home, spoolKey);
+        const refusedNow = sent.deliveries.some((d) => d.kind === "attempted" && d.refusalHeld === true);
+        if (input.seal && (refusedNow || sent.files.some((file) => fileState(ledger, file.fileKey).refused !== undefined))) {
+            const none = { detail: null, finalAck: null, inferredStored: null, inferredSetAsidePairs: 0 };
+            return { kind: "subagents-held", delivery: blockerOf(sent.deliveries) ?? { kind: "attempted", disposition: "later", ...none, refusalHeld: true } };
+        }
     }
     else {
         for (let round = 0; round < SUBAGENT_ROUNDS_MAX; round += 1) {
@@ -159,7 +174,7 @@ export async function closeSession(input) {
             });
             if (!holding())
                 return { kind: "lock-lost" };
-            const blocked = sent.deliveries.find(blocksMain);
+            const blocked = blockerOf(sent.deliveries);
             if (blocked !== undefined)
                 return { kind: "subagents-held", delivery: blocked };
             // No delivery in a round with a fresh budget means no stream had bytes pending.
