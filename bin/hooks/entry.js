@@ -44,6 +44,7 @@ import { EXIT } from "../exit.js";
 import { headRef, onceRepoSlug } from "../git.js";
 import { redactSpan, rulesForTranscript } from "../redact.js";
 import { rememberSessionName, usableSessionName } from "../session_name.js";
+import { overwriteSecretsInSpan, overwriteSecretsInText } from "../secrets/overwrite.js";
 import { authCommandFor, connectCommandFor, signInCommandFor } from "../install.js";
 import { installForWorkerTarget, installOnce, sessionStartPayload } from "./session_start.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, stickyBudget } from "../post.js";
@@ -1392,6 +1393,8 @@ function streamKeyOf(path) {
  * server's offset accounting depends on — so the compressed body still covers
  * exactly `[from, to)`.
  *
+ * SECRETS ARE OVERWRITTEN HERE TOO, after the redaction and under the same length rule (`secrets/overwrite.ts`): what this returns is what leaves.
+ *
  * ## ⛔ The SCRUBBER is chosen HERE, from the path, and never from `ctx.agentId`
  *
  * `CR-185`, D164 §5. This function knows the file it is about to read, so it is
@@ -1450,11 +1453,11 @@ streamKey) {
         const scope = 
         // Not a spread: the scope's `multi` may be a getter that is read per record (a session that turns multi-repository mid-span).
         baseScope !== undefined && fileKey === "main"
-            ? Object.defineProperties({ withheldName: (kind, name) => void (usableSessionName(name) ? (names[kind] = name) : undefined) }, Object.getOwnPropertyDescriptors(baseScope))
+            ? Object.defineProperties({ withheldName: (kind, name) => void (usableSessionName(name) ? (names[kind] = overwriteSecretsInText(name)) : undefined) }, Object.getOwnPropertyDescriptors(baseScope))
             : baseScope;
         const redacted = redactSpan(raw, projectRoots, rulesForTranscript(home, env, path), scope, from, planFolders(home, env));
         isolation?.past?.end(fileKey, to);
-        const body = zstdCompressSync(redacted.bytes);
+        const body = zstdCompressSync(overwriteSecretsInSpan(redacted.bytes));
         rememberSessionName(body, names);
         return body;
     }
