@@ -663,6 +663,46 @@ function nextQuoteAtDepth(source, from, q, r) {
     }
     return -1;
 }
+/**
+ * Where the JSON string that a value stands in ends at the latest: for a value between `"` behind `r` backslashes, the next `"` behind fewer; for one
+ * between `'` or backticks, the next `"` at any depth that is followed by what JSON allows after a string. -1 when there is none.
+ */
+function outerStringEnd(source, from, q, r) {
+    if (q === '"' && r === 0)
+        return -1;
+    for (let j = source.indexOf('"', from); j !== -1; j = source.indexOf('"', j + 1)) {
+        if (q === '"') {
+            let run = 0;
+            while (run < r && source.charCodeAt(j - run - 1) === 92)
+                run += 1;
+            if (run < r)
+                return j;
+        }
+        else {
+            let next = j + 1;
+            while (next < source.length && " \t\r\n".includes(source[next]))
+                next += 1;
+            if (next === source.length || ",:]}".includes(source[next]))
+                return j;
+        }
+    }
+    return -1;
+}
+/**
+ * The finds of the key-context rules as one list. ⛔ Two things hold together, and each one alone is easy to lose:
+ *  - Nothing a scan finds that reads one key after the other gets lost (R16 a), also where its value runs past its string: `\"password\": \""+"…"+"\"` in a
+ *    shell line is found that way. So the outer keys' finds stand as they always did: where two overlap, the one that starts first.
+ *  - Whatever is found beyond that ends in its own string. In JSON inside a string it would swallow a string's end otherwise, and what follows is gone for
+ *    good: `{"password":"a1\"cookie\":\"b2","tags":["\"ok\""]}`.
+ */
+function joinKeyed(...lists) {
+    const outer = inOrder(lists.map((l) => l.filter((s) => s.inner !== true))).reduce((out, s) => {
+        if (out.length === 0 || s.start >= out[out.length - 1].end)
+            out.push(s);
+        return out;
+    }, []);
+    return mergeSpans(outer, ...lists.map((l) => l.filter((s) => s.leaves !== true)));
+}
 /** How far a quoted key's value may run before the rule gives up on it: a secret is far shorter. */
 const MAX_KEYED_VALUE = 4_096;
 /** A quoted key, its `:` and its value's opening quote, at one escaping depth (`\1`: the backslash run before each quote, `\2`: the quote). */
@@ -670,22 +710,36 @@ const QUOTED_KEY = /(?<!\\)(\\{0,15})(["'])([A-Za-z_$][A-Za-z0-9_.$-]{0,63})\1\2
 /**
  * `"key": "value"` at any escaping depth from `minDepth` backslashes (JSON text: 1, so a record's own keys are never read; a decoded string:
  * 0). The value runs to the same quote at the same depth, on its line, at most `MAX_KEYED_VALUE` characters. Linear: one searcher per
- * (quote, depth) that only moves forward, and a forward line-break search.
+ * (quote, depth) that only moves forward, and a forward line-break search; two values of one quote and depth never overlap.
+ *
+ * ⛔ A VALUE NEVER HIDES A KEY (2026-12-24: each of these let a password through):
+ *  - Every key is read, whatever became of the one before it: the scan goes on at the value's opening quote (what an inner key may do: `joinKeyed`). A key can stand in the value
+ *    (`'apiKey': 'x "password": "…" done'`), begin with its closing quote, or with its opening one (`"name":"password":"…"`).
+ *  - `json`: in JSON text a value ends with its own string. The closing quote of one that was cut off (`{\"apiKey\": \"abc`) was looked for in
+ *    the strings behind it.
  */
-export function findQuotedKeyValues(source, minDepth) {
+export function findQuotedKeyValues(source, minDepth, json = false) {
     const spans = [];
     const re = new RegExp(QUOTED_KEY.source, QUOTED_KEY.flags);
     const searchers = new Map();
     const nextBreak = forwardSearch((from) => source.indexOf("\n", from));
+    const nextStringEnd = forwardSearch((from) => nextQuoteAtDepth(source, from, '"', 0));
+    const outerEnds = new Map();
+    /** Where a scan that reads one key after the other goes on: a key before it is an inner one. */
+    let readTo = 0;
     for (let m = re.exec(source); m !== null; m = re.exec(source)) {
         const r = m[1].length;
         const q = m[2];
+        const valueStart = m.index + m[0].length;
+        re.lastIndex = valueStart - 1 - r;
+        const inner = m.index < readTo;
+        if (!inner)
+            readTo = valueStart;
         if (r < minDepth || (q === "'" && r > 0))
             continue;
         const arm = keyArmOf(m[3]);
         if (arm === null)
             continue;
-        const valueStart = m.index + m[0].length;
         const key = `${q}${r}`;
         if (!searchers.has(key))
             searchers.set(key, forwardSearch((from) => nextQuoteAtDepth(source, from, q, r)));
@@ -695,13 +749,24 @@ export function findQuotedKeyValues(source, minDepth) {
         const breakAt = nextBreak(valueStart);
         if (breakAt !== -1 && breakAt < close)
             continue;
+        if (!inner)
+            readTo = close + 1;
+        if (json) {
+            const stringEnd = nextStringEnd(valueStart);
+            if (stringEnd !== -1 && stringEnd < close)
+                continue;
+        }
         const body = source.slice(valueStart, close - r);
         // judged as decoded: escaped quotes and slashes as themselves, an escaped line break or tab as a blank (so prose stays prose)
         const value = body.includes("\\") ? body.replace(/\\+([nrt])/g, " ").replace(/\\+(.)/g, "$1") : body;
-        const redacts = !isUrlValue(value) && redactsNamedValue(arm, value, false);
-        if (redacts)
-            spans.push({ start: valueStart, end: close - r, rule: "key_value" });
-        re.lastIndex = Math.max(re.lastIndex, close + 1);
+        if (isUrlValue(value) || !redactsNamedValue(arm, value, false))
+            continue;
+        if (!outerEnds.has(key))
+            outerEnds.set(key, forwardSearch((from) => outerStringEnd(source, from, q, r)));
+        const outerEnd = outerEnds.get(key)(valueStart);
+        const leaves = outerEnd !== -1 && outerEnd < close - r;
+        if (!inner || !leaves)
+            spans.push({ start: valueStart, end: close - r, rule: "key_value", inner, leaves });
     }
     return spans;
 }
@@ -710,11 +775,18 @@ export function findQuotedKeyValues(source, minDepth) {
  * `==`. A `NAME=` with no blank is the env rules' (`findEnvValues`, which also judge whose quote it is), never this rule's.
  */
 const CODE_ASSIGNMENT = /(?<![A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]{0,63})([ \t]{0,8})(=(?!=)|:)([ \t]{0,8})(["'`])/g;
-/** The code rule on a decoded string. The value runs to its closing quote on the same line (a backslash escapes), at most `MAX_KEYED_VALUE`. */
+/**
+ * The code rule on a decoded string. The value runs to its closing quote on the same line (a backslash escapes), at most `MAX_KEYED_VALUE`.
+ * ⛔ No value is skipped: it can hold a name with a secret of its own (`token: 'use password: "…" here'`). Still linear: a value ends at the
+ * next quote of its kind, and the next name with that quote stands behind it.
+ */
 function findCodeAssignments(source) {
     const spans = [];
     const re = new RegExp(CODE_ASSIGNMENT.source, CODE_ASSIGNMENT.flags);
+    const outerEnd = forwardSearch((from) => outerStringEnd(source, from, "'", 0));
+    let readTo = 0; // as in `findQuotedKeyValues`
     for (let m = re.exec(source); m !== null; m = re.exec(source)) {
+        const inner = m.index < readTo;
         if (m[3] === "=" && m[2].length === 0 && m[4].length === 0)
             continue;
         const arm = keyArmOf(m[1]);
@@ -729,13 +801,17 @@ function findCodeAssignments(source) {
         const limit = Math.min(source.length, valueStart + MAX_KEYED_VALUE);
         while (j < limit && source[j] !== q && source[j] !== "\n")
             j += source[j] === "\\" ? 2 : 1;
-        // the scan is never repeated: the next name is looked for past where this value's scan stopped
-        re.lastIndex = Math.max(re.lastIndex, Math.min(j + 1, source.length));
+        if (!inner)
+            readTo = Math.min(j + 1, source.length);
         if (j >= limit || source[j] !== q || !afterQuoteDelimiterAt(source, j + 1))
             continue;
         const value = source.slice(valueStart, j);
-        if (!isUrlValue(value) && redactsNamedValue(arm, value, false))
-            spans.push({ start: valueStart, end: j, rule: "code" });
+        if (isUrlValue(value) || !redactsNamedValue(arm, value, false))
+            continue;
+        const end = q === '"' ? -1 : outerEnd(valueStart);
+        const leaves = end !== -1 && end < j;
+        if (!inner || !leaves)
+            spans.push({ start: valueStart, end: j, rule: "code", inner, leaves });
     }
     return spans;
 }
@@ -877,8 +953,8 @@ export const KEY_CONTEXT_PATTERN = {
     kind: "env",
     regex: QUOTED_KEY,
     findMatches: (source, options) => options?.decoded === true
-        ? mergeSpans(findQuotedKeyValues(source, 0), findCodeAssignments(source), findYamlValues(source), findHeaderValues(source), findTokenTails(source))
-        : findQuotedKeyValues(source, 1),
+        ? joinKeyed(findQuotedKeyValues(source, 0), findCodeAssignments(source), findYamlValues(source), findHeaderValues(source), findTokenTails(source))
+        : joinKeyed(findQuotedKeyValues(source, 1, options?.json === true)),
     cue: KEY_CONTEXT_CUE,
     jsonInsideString: true,
 };
@@ -2073,14 +2149,24 @@ const isTokenRunCode = (c) => isAlnumCode(c) || c === 45 || c === 95; // A-Z a-z
 const isBase64RunCode = (c) => isAlnumCode(c) || c === 43 || c === 47 || c === 61; // A-Z a-z 0-9 + / =
 const noWordAfter = (source) => (at) => at >= source.length || !isWordCode(source.charCodeAt(at));
 const noTokenAfter = (source) => (at) => at >= source.length || !isTokenRunCode(source.charCodeAt(at));
-/** Several finders' spans as one ordered list without overlaps: where two overlap, the one that starts first (then the earlier list's) wins. */
-function mergeSpans(...lists) {
+/** Several finders' spans by where they start, then by their finder's place. */
+function inOrder(lists) {
     const all = lists.flatMap((l, i) => l.map((s) => ({ s, i })));
-    all.sort((a, b) => a.s.start - b.s.start || a.i - b.i);
+    return all.sort((a, b) => a.s.start - b.s.start || a.i - b.i).map(({ s }) => s);
+}
+/**
+ * Several finders' spans as one ordered list without overlaps. Where two overlap, the one that starts first (then the earlier list's) stays, and
+ * reaches as far as the further of the two: ⛔ all that any finder found is redacted, so no end of a value is left standing behind another's.
+ */
+function mergeSpans(...lists) {
     const out = [];
-    for (const { s } of all)
-        if (out.length === 0 || s.start >= out[out.length - 1].end)
+    for (const s of inOrder(lists)) {
+        const last = out[out.length - 1];
+        if (last === undefined || s.start >= last.end)
             out.push(s);
+        else if (s.end > last.end)
+            out[out.length - 1] = { ...last, end: s.end };
+    }
     return out;
 }
 /** Anthropic API, OAuth and admin keys: `sk-ant-api03-…`, `sk-ant-oat01-…`, `sk-ant-admin01-…` (TODOS [292]). */

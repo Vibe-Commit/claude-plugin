@@ -130,7 +130,14 @@ async function stepUnderLock(cfg, stem, lock, sealAtEnd) {
         return "saved";
     };
     const closes = {
-        ended: cursor.closed ?? [],
+        ended: () => current.closed ?? [],
+        reopen: (ledgerKeys) => {
+            const closed = current.closed ?? [];
+            if (!closed.some((key) => ledgerKeys.includes(key)) || !lock.refresh())
+                return;
+            current = { ...current, closed: closed.filter((key) => !ledgerKeys.includes(key)) };
+            writeCursor(cfg.home, stem, current);
+        },
         remember: (ledgerKeys) => {
             if (ledgerKeys.length === 0 || !lock.refresh())
                 return;
@@ -304,6 +311,8 @@ async function deliverOne(cfg, read, heartbeat, rememberHoles, isLastLine, sealS
     });
     const fingerprint = credentialFingerprint(load.credential);
     noteExpiry(cfg, fingerprint, results);
+    // Before the fold: a step that has more to send, or fails, never gets to the seal phase.
+    closes.reopen(results.filter((r) => r.delivery.kind === "attempted").map((r) => r.target.ledgerKey));
     const folded = foldResults(results);
     const refused = results.flatMap((r) => [r.delivery, ...r.subagents.deliveries]).some((d) => d.kind === "attempted" && d.disposition === "never");
     const withNote = (o) => (o.kind === "done" ? { ...o, ...(rootsNote === undefined ? {} : { roots: rootsNote }), ...(refused ? { refused } : {}) } : o);
@@ -491,9 +500,9 @@ async function sealPhase(args) {
     let requested = false;
     let refusedMs;
     const ended = [];
-    for (const { target, delivery } of caughtUp) {
-        // Its close ended in an earlier step of this firing, and this step sent nothing new for it.
-        if (args.closes.ended.includes(target.ledgerKey) && delivery.kind !== "attempted")
+    for (const { target } of caughtUp) {
+        // Its close ended in an earlier step of this firing, and nothing new was sent for it since.
+        if (args.closes.ended().includes(target.ledgerKey))
             continue;
         const closed = await closeForSeal({
             cfg,
