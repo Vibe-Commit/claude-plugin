@@ -2,6 +2,16 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.11]
+
+### Changed
+
+- **The bundled client is capture 0.24.2, which uploads plans.** Claude Code saves a plan in `~/.claude/plans`, outside the
+  repository, so earlier versions withheld the file. A `.md` file directly in that folder (or in `$CLAUDE_CONFIG_DIR/plans`) is now
+  treated as if it were in the repository. The folder holds plans for all your projects, so if the agent opens one written for
+  another project, that text is uploaded with the session. See the capture client's README, in the section
+  "Plans are uploaded (0.24.2)".
+
 ## [1.1.10]
 
 ### Changed
