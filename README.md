@@ -68,7 +68,7 @@ server's `setup` tool, which writes them into your repository as a managed secti
 
 ## Cross-vendor users
 
-Using Codex, Cursor or Google Antigravity's terminal (`agy`)? Install the CLI above: `vibecommit connect` adds capture and the history tools for them too. For other agents, see https://www.vibecommit.ai/install
+Using Codex, Cursor, Google Antigravity's terminal (`agy`) or Pi? Install the CLI above: `vibecommit connect` adds capture and the history tools for them too. For other agents, see https://www.vibecommit.ai/install
 
 The `setup` MCP tool is how the rules files reach ANY project, Claude Code included: its content is
 the canonical text kept in this repository, and the plugin install does not deliver it.
@@ -127,7 +127,7 @@ VibeCommit's own repos, stays behind the project deploy gate.
 
 ## Version
 
-Plugin version is pinned at `1.1.16` in `.claude-plugin/plugin.json`. You only
+Plugin version is pinned at `1.1.17` in `.claude-plugin/plugin.json`. You only
 receive updates when this field is bumped — no surprise rebuilds on every commit.
 
 ## License
