@@ -59,6 +59,7 @@ function repos(v) {
     }
     return out;
 }
+const count = (v) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0);
 export function parseConnection(v) {
     const d = obj(v);
     const id = text(d.id);
@@ -78,6 +79,8 @@ export function parseConnection(v) {
         state: state,
         repositories,
         waitingOnScope: waiting,
+        hidden: count(d.hidden_repositories),
+        hiddenWaiting: count(d.hidden_waiting_on_scope),
         createdAtMs: time(d.created_at),
         lastRead: read === null || readAt === null ? null : { atMs: readAt, pullRequest: typeof read.pull_request === "number" && Number.isSafeInteger(read.pull_request) ? read.pull_request : null },
         accessEndsAtMs: time(d.access_ends_at),

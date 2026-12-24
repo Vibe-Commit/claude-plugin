@@ -90,7 +90,7 @@ export const ERROR_CODES = {
     MACHINE_OWN_KEY: { summary: "A machine asked to lift the block on its own SSH key." },
     MINT_RATE_LIMITED: { summary: "Too many credential requests; the service asked to wait." },
     // — review bots (`integrations`) —
-    INTEGRATIONS_UNAVAILABLE: { summary: "Review integrations aren't available for this organization yet." },
+    INTEGRATIONS_UNAVAILABLE: { summary: "Review integrations aren't available for this organization yet.", retired: true },
     INTEGRATION_NOT_ADMIN: { summary: "The signed-in person is not an admin of the repository on GitHub." },
     INTEGRATION_REPO_PUBLIC: { summary: "A public repository can't be connected to a review bot." },
     INTEGRATION_REPO_NOT_READY: { summary: "The repository isn't covered by the GitHub App, or hasn't been confirmed private lately." },

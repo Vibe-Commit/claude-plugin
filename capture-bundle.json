@@ -19,16 +19,16 @@
   ],
   "capture": {
     "repo": "Vibe-Commit/vibecommit-capture",
-    "commit": "f01b2c5f214abc9d7ef59e87470c91e6c8b122ec",
+    "commit": "b64aaa5f6c4e07d0461706cd52824c281987f5f9",
     "npmPackage": "@vibe-commit/capture",
-    "npmVersion": "0.24.0"
+    "npmVersion": "0.24.1"
   },
   "bundle": {
     "root": "bin",
     "algorithm": "sha256",
-    "digest": "983c6a1744b2a2b274ffa012755cb30b31438f28ea8738c954a9984a1a316ad9",
+    "digest": "252489243b7b2ff3d2ac3408bc125bfaa67a05f098c1ef0820a6f9b07f1fd4b7",
     "fileCount": 184,
-    "byteCount": 3110348,
+    "byteCount": 3112380,
     "files": {
       "account_not_here.js": "c53aa1f6f1bc6734db8c2c377f9fafc83903973a201fc421b203e193287452de",
       "agent_hooks.js": "d3e0543724b9a53fb2cc7bd6dbca214c659ffe3ce0696602408299fbb39c9687",
@@ -68,7 +68,7 @@
       "commands/erase.js": "077e8c8a5e34cf3eed2e8374a0776c96d7aedaae8c41e50c638353819ad8b5ea",
       "commands/finalize.js": "a13f9eb863fb16e2a2f3149a88d3110f6085deab8638c54ff8fae0021efdf7f9",
       "commands/finish_mint.js": "66c83fb45d5a0d333f232e128c5b4020b33099482b2b94dc476101650155eb77",
-      "commands/integrations.js": "8e1e461d75f6c348fa9f9ba74eafd829b28b3393cc02b1094b780a28fc50fa00",
+      "commands/integrations.js": "391795c5f8d85bf8b5fb702f363dc883df6195bd9703efb3490e22ecccf151cc",
       "commands/machines.js": "ffc05701b894a5f43b6ff00da073ecea6e8fc85dbbd93169adbc96a5f9e9272a",
       "commands/notice.js": "41b5a21b0a49b7af6bd8503a3bfa7d3b9614e9b4dc7cd4840cdf85c135ea820d",
       "commands/probe.js": "fcb3915253c2828451d0a0052f1d90647cd178b67b12d1984f56fbf2428d6ef0",
@@ -96,14 +96,14 @@
       "conversation_files.js": "66e54b1c380e1784d3cf68e22f91110d3ea193c6f7da0d81db2a44c37a0d3c01",
       "copy/account.js": "a02a1169879e883c46c1351010095d25fefee33965e0611e760ec3fd4d1f6fa3",
       "copy/claims.js": "ae8c3e502fe85712efa95815e8a0ad4bcabe5d342e5a8ef28c79beda2b8d9ea4",
-      "copy/error_codes.js": "4dc337675b728e5c57fead959a955a9086bc907365e4bc9fd7aee32298c97841",
+      "copy/error_codes.js": "c34e6ccece86415bfc591d5427e0ea92d527b2021268e0a5f9924c60c3968c3b",
       "copy/grades.js": "7ee96fa9b731bc25cd1a6aedf44212b0d6755ef9b39b2b027ac3527aa38b2b85",
       "copy/history_tools.js": "24bf3597a5f8b4ec6c2333df42ffebc56679d1c936eb3c42932e3cc75f29be4a",
       "copy/index.js": "6e9152cf87e7787ed9452b2ee4709c8ac085d10c2329361309d3fb9c7d7126db",
-      "copy/integrations.js": "a060d463de8b9d8843be2f96c9da612c73c8ebb725ea19ac94e79fb94c67f70d",
+      "copy/integrations.js": "c4ed4c39cd515cedeb1ceaa2e937f3382a698acbd660fb641bd70cb936268ffd",
       "copy/mcp.js": "08819c5345c2f10733fcb35ecdad04971a94dbe9d4da7468edb352f7fb6b1c68",
       "copy/sign_in.js": "e20bf771b245d6c448141620bbd6bb4e7f74c7e44f17ab3ce36ff7e12a87e8ec",
-      "copy/strings.js": "6d41ec421353ee8fce99e684d8e66d8efe8f88d4c50b4a8ce4c081fa259964f4",
+      "copy/strings.js": "e7c9ca320aa5feff0ee065e2754ee4c60f8ca9c8f730667067aca194cda99881",
       "copy/time.js": "01ea725f5d575d3d7833d49346d4969a70ba19cef1fa728b01001af228358133",
       "credential.js": "978bfa81b7ac428c7b536ab7654c254453a874ccacdf16ebb48b0455e7c1a258",
       "credential_meta.js": "9a115afca8406d732ed42544bda2f0ebe259de1421214f6d123e116dbea774c1",
@@ -139,7 +139,7 @@
       "install.js": "f88ac4a617defb60cd94204452d80721d56ed1fac317a33be0baf36f35600240",
       "integrations/coderabbit.js": "a870189eed922ba4c33ac3209e3cd448c7673f24692e06e60ef4d3af329abaf3",
       "integrations/gh.js": "c108121817e83cd67109a3270ab884e6564600659eca2d50b2466217e35a6532",
-      "integrations/setup.js": "c77eb112819b78f1b1ee59812aafec5a8c9c84642aff755ce2293e985e0dc5b8",
+      "integrations/setup.js": "ebf3054fb9a9af9ba2121272234e7ae1d5b0aa39d02456cc76369881019b2309",
       "json.js": "14bc57cc14b1d50139568c4888788cd88b265d4cf8eab666d405199d6946e4ed",
       "line_keys.js": "943f978f349ca6c1fe4d934487bfc32c375c6aa4cd40cf874230289ce4b316dc",
       "line_tags.js": "7b46e0d5f685133aa7aa95e2c7702ccb20d6f25f4a813342e56230955faecf05",
@@ -150,7 +150,7 @@
       "mcp/caller_session.js": "3dcce2a7bb9fc7a89b365bc508ad5f9c779389078bc0674f2def058a9af63050",
       "mcp/serve.js": "b36ad92b1d4668414027f2c029b319d71eafc5d8e3daf7fd4e0566489bb7f3d7",
       "mcp/server_request.js": "2a1e7dd8be5c0df7480e997cc735dcecd1ef9944e353bb6424c5df9dc175eb31",
-      "mcp/tool_list.js": "f23168d34e9e1195115ce72f1ec05122ef823c08211dc2648cdbe12457b946a9",
+      "mcp/tool_list.js": "30769bb65e99306972a20a73f6d5a5bbe2f54a9a919876b9e29e8b0e44ee79ec",
       "oauth/account.js": "5dc32d91c5984a1faf61bb3e173e78ebcf7de81e6df616fde19dde59bbbb3fee",
       "oauth/authorized.js": "9ca8ecc6421e5cad2be45dda7bd65070e20af1bdc31156402b3aaa62494b1e9b",
       "oauth/cli_signin.js": "f1a2d6175d560ac2e9e33624d0fc4d944b680bf02380bc005f395b075a1117e4",
@@ -213,7 +213,7 @@
       "verb_help.js": "52d38e61546855b496d243b45c0817d3c850280a68897eef40fe151540028c39",
       "verb_start.js": "14ed68677a67ef4b6073cc34e32d9aa954c730f336bd161a4817ce8d6859ab8c",
       "verbs.js": "9c5de9851ce5f12cd4e4bf8ce0837ef0f10595fbc619a224f2203928fe9113d4",
-      "version.js": "a8bf081b3e15deed09dad50685f2b6609eb48aba88d1e24b800d678c97484170"
+      "version.js": "3053c33346576b44fa7215b2382f9404feb5ed5bd3be7eb3f800c894f5489a2b"
     }
   }
 }
