@@ -18,7 +18,6 @@
  * @provenance vibecommit-mcp src/conversation/ingest_session.ts — wire shape, retyped
  */
 import { createHash } from "node:crypto";
-import { zstdDecompressSync } from "node:zlib";
 import { agentForTranscript, dialectFor } from "./agents/registry.js";
 import { earlyCarry, lastRecordTimeMs, splitConsume } from "./commit_carry.js";
 import { COMMITS_POS_HEADER, commitPositionSlots } from "./commit_pos.js";
@@ -29,8 +28,8 @@ import { recordInferredSkipped } from "./inferred_tally.js";
 import { COMMIT_FILES_HEADER, planTrailer } from "./commit_files.js";
 import { MAX_DELTA_FRAME_BYTES, MAX_DELTA_RAW_BYTES, BACKOFF_MAX_MS, REFUSAL_TRIES, REPOSITORY_EXCLUDED, backoffMs, classify, heldPast, isUnprovenRefusal, markDelivered, markHeld, markSkipped, nextRefusal, nextSpan, planChunk, refusalOf, refusalWaitMs, resolveCaps, splitPoint, } from "./policy.js";
 import { carriedOver } from "./resume/carried_over.js";
+import { deltaOf, ELSEWHERE_HEADER, elsewhereLengthOf } from "./elsewhere_line.js";
 import { scaledMs } from "./timer_scale.js";
-import { sessionNameHeader } from "./session_name.js";
 import { fileState, isStopped, loadSessionState, saveSessionState, withFileState, } from "./state.js";
 import { INFERRED_SET_ASIDE_AFTER, dropInferredGroups, dropRewrites, settleSpooledLines, dropSpooled, isFullSha, recordInferredAttempt, setAsideInferredGroup, settleSpooled, } from "./spool.js";
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from "./version.js";
@@ -141,8 +140,8 @@ export function buildIngestHeaders(credential, delta) {
     // Omitted, never sent as `0`: the server reads the exact token `1` and nothing else.
     if (delta.final === true)
         headers["x-session-final"] = "1";
-    if (delta.sessionName !== undefined)
-        headers["x-session-name"] = delta.sessionName;
+    if (delta.elsewhereLength !== undefined)
+        headers[ELSEWHERE_HEADER] = String(delta.elsewhereLength);
     if (delta.checkoutKey !== undefined)
         headers["x-checkout-key"] = delta.checkoutKey;
     // ⚠ OMITTED, never sent empty. A blank header is a value the server has to
@@ -239,7 +238,6 @@ export function buildIngestHeaders(credential, delta) {
  * `buildIngestHeaders`'s full output, never by eyeballing an allow-list.
  */
 export const LEAN_OMIT_HEADERS = new Set([
-    "x-session-name",
     "x-head-branch",
     "x-commits",
     "x-commit-attributions",
@@ -603,8 +601,7 @@ carry) {
         rewrites: isLast ? ctx.rewrites : undefined,
         inferredRewrites: isLast ? ctx.inferredRewrites : undefined,
         commitFilesLength,
-        // Session names: the name of a title record this request's span withheld (main transcript only), with no saved permission to ask for.
-        sessionName: sessionNameHeader(body),
+        elsewhereLength: elsewhereLengthOf(body),
         ...(ctx.checkoutKey === undefined ? {} : { checkoutKey: ctx.checkoutKey }),
     });
     const headers = lean ? leanHeaders(full) : full;
@@ -679,18 +676,6 @@ function holdLean(ctx, key, session, current, span, caps) {
     const next = withFileState(session, ctx.fileKey, { ...markHeld(current, span, ctx.nowMs, caps), lean: true });
     saveSessionState(ctx.home, key, next);
     return { kind: "attempted", disposition: "later", detail: null, finalAck: null, inferredStored: null, inferredSetAsidePairs: 0 };
-}
-/**
- * COMMIT-EDGE: the request's body as plain transcript bytes. `readBody` hands `deliverChunk` the COMPRESSED frame (the frame limit is measured on it), and routing a
- * time-only commit line needs the records' times. Called only when such a line exists; a body that is not a zstd frame (a test's plain `readBody`) is returned as is.
- */
-function plainBody(bytes) {
-    try {
-        return zstdDecompressSync(bytes);
-    }
-    catch {
-        return bytes;
-    }
 }
 /**
  * Send the undelivered span of one transcript file and apply the failure policy.
@@ -837,7 +822,7 @@ async function deliverChunk(ctx, eof, readBody, cutter, { held, retold }) {
     const carryFor = (reach, last, bytes) => {
         if (last)
             return { carry: ctx.commits, early: null };
-        const early = mayCarryEarly ? earlyCarry(ctx.commits, reach, resynced, () => lastRecordTimeMs(dialectFor(agent), plainBody(bytes))) : null;
+        const early = mayCarryEarly ? earlyCarry(ctx.commits, reach, resynced, () => lastRecordTimeMs(dialectFor(agent), deltaOf(bytes))) : null;
         return { carry: early === null ? undefined : early.commits, early };
     };
     let chosen = carryFor(span, isLast, body);

@@ -1,55 +1,31 @@
 /**
- * Out-of-tree redaction — `CR-024d`, D57 §OV8d.
+ * What a copy of a session holds, decided record by record before anything leaves this machine.
  *
- * A Claude Code transcript records structured file reads and writes VERBATIM:
- * a `Read`, `Edit` or `Write` record carries a path and the file's content. When
- * that path is outside the repository the user consented to, the content of a
- * THIRD PARTY'S file is about to be uploaded under the user's credential and
- * attached to a repo that has nothing to do with it. That is a confidentiality
- * boundary, not a tidiness issue, and it is the whole reason this module exists.
+ * A session goes whole to every repository it worked in. Nothing in it is hidden but secrets (`secrets/overwrite.ts`, the step after this one) and two
+ * kinds of text (Alexander, 2026-12-24):
  *
- * ## Why the client, permanently
+ *   A. A CONVERSATION VIBECOMMIT ALREADY RECORDED, which an agent loaded (`vibecommit resume`) or opened (`vibecommit read`). It is stored where it
+ *      happened, and a second copy could put one team's conversation in another team's repository.
+ *   B. INTERNAL RECORDS NOBODY CAN SEE: an agent's copies of its own requests, summaries, file history and instructions.
  *
- * D57 §OV8d: *"Out-of-tree redaction is client-side. Server-side redaction would
- * break `turn_hash == sha256(content)`, so it cannot live on the server at
- * all."* A server that rewrote content after hashing would hold a hash chain
- * over bytes it no longer has. There is no server-side variant to fall back on.
+ * Both run on EVERY record, whatever the judgement below says of it.
  *
- * ## The deviation this is allowed to make, and its limit
+ * THE JUDGEMENT: was this record's work done ELSEWHERE, in another repository, in a file outside this one, in a folder nobody can name? Such a record is
+ * sent like any other and LABELLED (`elsewhere_line.ts`). The server shows it and credits nothing from it. Without the label another repository's commits
+ * would be saved under this one for good, and only this machine can tell: the server never learns which folder is which repository. Until 2026-12-24 these
+ * records were blanked instead, which kept the credit right and hid the text.
  *
- * D60 §D6 says the client holds no ANALYSIS, and OV8d is the ONE recorded
- * deviation from it, because redacting requires parsing each line. The rule that
- * survives is *"the client may render; it may not analyze, hash, or
- * canonicalize."* So this module parses a line, finds a path, compares it to the
- * project root, and replaces a span. It extracts no turns, computes no digest,
- * canonicalises no record, and imports nothing from `vibecommit-mcp` — that last
- * one is a LICENSING violation, not a style one (D60 §D1a, D64).
+ * WHEN THE REASON ISN'T KNOWN (a call the log no longer holds, a path that can't be resolved) THE RECORD IS SHOWN AND LABELLED. Blanking it would hide
+ * ordinary output, and crediting it could be wrong.
  *
- * ## ⚠ LENGTH PRESERVATION IS THE LOAD-BEARING PROPERTY
+ * ## LENGTH PRESERVATION IS LOAD-BEARING
  *
- * The client sends a raw byte span with `X-Byte-Offset: from`, and the server
- * advances its watermark by the DECOMPRESSED body's length
- * (`vibecommit-mcp/src/conversation/ingest_session.ts`). The client's own
- * `sentOffset` advances to `to`. If a redaction makes the body SHORTER, the two
- * watermarks diverge and every subsequent delta arrives flagged `gap: true`,
- * forever; longer, and every delta is `overlap: true`. A permanently
- * gap-flagged stream is a capture-health surface reporting data loss that is
- * not happening.
+ * The client sends a byte span with `X-Byte-Offset`, and the server moves its watermark by the length of the delta it receives. A blank shorter or longer
+ * than the text would mark the stream as having a gap or an overlap from then on. So every blank is padded to the exact JSON-encoded length of what it
+ * replaces, and a line that can't be blanked string by string (it isn't written as `JSON.stringify` writes it, or the lengths come out wrong) is blanked whole.
  *
- * So every replacement is padded to the exact byte length it replaced, and a
- * span too short to hold even the shortest honest marker is LEFT ALONE. That
- * trade — leak a sub-13-byte span rather than break the accounting — is the
- * brief's, stated rather than smuggled, and `redactSpan` counts what it skipped
- * so the number is reportable.
- *
- * ## Why re-serialising is safe here, measured rather than assumed
- *
- * `JSON.parse` → `JSON.stringify` was byte-identical on **39,910 of 39,910**
- * real transcript lines across 25 sessions, because the transcript is written by
- * `JSON.stringify` in the first place. That is what makes the padding
- * arithmetic exact instead of approximate. It is not taken on faith: every line
- * is round-tripped and compared BEFORE anything is changed, and a line that does
- * not round-trip is returned untouched.
+ * D60 §D6 lets the client render and not analyse. This module parses a line, compares paths, and replaces strings. It imports nothing from
+ * `vibecommit-mcp` (a licensing rule, D64).
  *
  * @provenance vibecommit-mcp src/conversation/ingest_session.ts — offset accounting, read
  */
@@ -57,7 +33,7 @@ import { Buffer } from "node:buffer";
 import { DIALECTS } from "./agents/registry.js";
 import { REDACTION } from "./copy/index.js";
 import { isInside, isInsideAny, isPlanFile } from "./paths.js";
-import { codexCallNamesConversationFolder, codexCallReadsConversation, codexEventNamesConversationFolder, codexPollsOf, codexStartedBy, outputIdOf } from "./codex_folders.js";
+import { codexCallNamesConversationFolder, codexCallReadsConversation, codexEventNamesConversationFolder, codexPollsOf, codexStartedBy, CONVERSATION_FILE, outputIdOf } from "./codex_folders.js";
 import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, isToolNamed, namesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
 import { physicalPath } from "./physical_path.js";
 /**
@@ -180,7 +156,7 @@ function claudeAggregate(record) {
     const hasCwd = typeof record.cwd === "string" && record.cwd !== "";
     if (!hasCwd) {
         // No folder of its own: nothing says whose it is. A KEEP type keeps only its measured keys; every other type is withheld.
-        const keep = KEEP_KEYS[type];
+        const keep = Object.hasOwn(KEEP_KEYS, type) ? KEEP_KEYS[type] : undefined; // not what every object has, such as `constructor`
         return keep === undefined ? { kind: "withhold" } : { kind: "keepKeys", paths: keep };
     }
     if (type === "attachment") {
@@ -283,7 +259,7 @@ const CODEX_CLI_RULES = {
     contentKeys: new Set(["cmd"]),
     nestedJsonKeys: new Set(["arguments"]),
     patchKeys: new Set(),
-    // C40 (2): Codex injects the user's instruction files and its own prompts into the record stream, and none of those records names a path
+    // Rule B: Codex injects the user's instruction files and its own prompts into the record stream, and none of those records names a path
     // for the path rule to judge. Measured on one machine (367 rollouts): the GLOBAL ~/.codex/AGENTS.md text is in all 161 `world_state`
     // records (`state.agents_md.text`) and in the `response_item/message` role:user injections. Nothing reads them: the human prompt comes
     // from `event_msg/user_message` (legacy threads) or `event_msg/item_completed` `UserMessage` (paginated ones), and the server's reader skips the
@@ -380,7 +356,6 @@ const ANTIGRAVITY_RULES = {
     nestedJsonKeys: new Set(),
     patchKeys: new Set(),
     callsByPosition: true,
-    withholdsUnreadable: true,
 };
 const RULES = {
     "claude-code": CLAUDE_CODE_RULES,
@@ -440,7 +415,6 @@ const STRICTEST_RULES = {
     },
     withheldKeys: (key) => Object.values(RULES).some((rules) => rules.withheldKeys?.(key) === true),
     callsByPosition: true,
-    withholdsUnreadable: true,
 };
 function unionOf(pick) {
     return new Set(Object.values(RULES).flatMap((rules) => [...pick(rules)]));
@@ -486,9 +460,8 @@ export function rulesForTranscript(home, env, transcriptPath) {
     const matches = DIALECTS.filter((dialect) => isInside(dialect.transcriptRoot(home, env), transcriptPath));
     return matches.length === 1 ? RULES[matches[0].redaction] : STRICTEST_RULES;
 }
-const NONE = { redacted: 0, skipped: 0 };
 /**
- * Keys that stay readable in an isolated record. Everything else that is a string is content. The list is of STRUCTURE (what a
+ * Keys that stay readable in a record that is blanked. Everything else that is a string is content. The list is of STRUCTURE (what a
  * record is, who spoke, when, which tool by NAME) and not of anything a person typed or a tool printed; an unknown key is
  * withheld, so the failure direction is a thinner record and never a leak. `cwd` stays: it is how the record's origin is told
  * apart from the launch folder's, and it is a path, not a conversation (its residual is documented).
@@ -521,166 +494,122 @@ const STRUCTURAL_KEYS = new Set([
     "media_type",
     "cwd",
 ]);
-/**
- * Redact one NDJSON line. **Pure, total, and length-preserving.**
- *
- * Returns the line UNCHANGED on anything it cannot handle — a blank line, a
- * parse failure, a line that does not round-trip. A hook cannot report an error
- * (DESIGN.md §13.7), and a redactor that dropped a line it could not parse would
- * be silent data loss on a path where D56 §D8 makes loss permanent.
- */
+/** One line of a transcript: judged, then blanked where rule A or B says so. The same number of bytes, always. */
 export function redactLine(line, projectRoots, rules, resolver = containment(), scope, 
 /** RU2: the span's conversation calls (`redactSpan` passes one per span). */
 span) {
+    const asWritten = { line, redacted: 0, elsewhere: false };
     if (line === "")
-        return { line, ...NONE };
+        return asWritten;
     let parsed;
     try {
         parsed = JSON.parse(line);
     }
     catch {
-        if (rules.withholdsUnreadable === true) {
-            if (span !== undefined)
-                span.waiting = null;
-            return { line: withheldLine(line), redacted: 1, skipped: 0 };
-        }
-        // A partial line at a span boundary lands here, and so does anything else
-        // that is not JSON. Unchanged is the only honest answer.
-        return { line, ...NONE };
+        // A piece of a record: the server drops it, and the step after this one overwrites it.
+        if (span !== undefined)
+            span.waiting = null;
+        return asWritten;
     }
-    if (scope?.observe !== undefined && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed))
-        scope.observe(parsed);
-    if (span !== undefined && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed))
-        noteConversationCalls(parsed, rules, span);
-    // The round-trip gate. Padding arithmetic is only exact if everything this
-    // module does NOT touch re-serialises to the same bytes.
-    let baseline;
-    try {
-        baseline = JSON.stringify(parsed);
-    }
-    catch {
-        return { line, ...NONE };
-    }
-    if (baseline !== line) {
-        // ⛔ A line that does not round-trip cannot be padded string by string, but it must not bypass redaction (C18 #4b, C20). It is
-        // withheld as a WHOLE line, length-preservingly, when it is another repo's record (R17), or when the structured-path rule
-        // (with a folder target's exclusion roots) would have redacted ANYTHING in it: an out-of-tree file's content, a path the target
-        // may not hold. A line with nothing to redact keeps today's answer: unchanged. (0.8.0 passed EVERY such line through; on one
-        // machine's corpus these are Codex `token_count` records whose `used_percent` is written `N.0`, and none named a path, but the
-        // next one could.)
-        if (mustWithholdWhole(parsed, projectRoots, rules, resolver, scope, span))
-            return { line: withheldLine(line), redacted: 1, skipped: 0 };
-        return { line, ...NONE };
-    }
-    const counts = { projectRoots, resolver, rules, scope, span, redacted: 0, skipped: 0, slots: null };
-    // C39 (iv) / C38 / C40 (2): a record the dialect withholds BY KIND (a digest of the conversation, a request blob, injected instructions) is
-    // withheld in every copy, by the same `isolate` a foreign record gets. Like a foreign record, a length mismatch below withholds the WHOLE
-    // line instead of sending the original. `strict` records that hold a data-shaped KEY (a skill name, a path) are withheld whole at once.
-    const isObject = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
-    const always = isObject ? (rules.alwaysWithheld?.(parsed) ?? null) : null;
-    let withheldWhole = always !== null;
-    if (always !== null) {
-        if (always === "strict" && hasDataKeyInToolSubtree(parsed, true))
-            return { line: withheldLine(line), redacted: 1, skipped: 0 };
-        isolate(parsed, counts, false);
-    }
-    else if (isObject &&
-        ((scope?.foreignRecord !== undefined && scope.foreignRecord(parsed)) ||
-            namesFileOutOfTree(parsed, projectRoots, resolver, scope) ||
-            codexConversationRecord(parsed, span))) {
-        withheldWhole = true;
-        // R17: the whole record is another work tree's. Nothing is left for the path rule to decide.
-        //
-        // ⛔ C26: a KEY inside a tool subtree can itself be content (a result keyed by file name or path, `{"customers/bigbank.pdf": {...}}`),
-        // and `isolate` withholds string VALUES, never keys. Such a record is withheld as a WHOLE line, the same length-preserving shape as
-        // C20's. On one machine's corpus: 827 of 1,229,349 records (716 path-like, 256 with a space), every one under `toolUseResult`.
-        if (hasDataKeyInToolSubtree(parsed))
-            return { line: withheldLine(line), redacted: 1, skipped: 0 };
-        // D6: a peer message's id stays readable ONLY in a record that ran in another work tree (`foreignRecord`). A record isolated because it names a file outside the tree, or because it is a
-        // Codex conversation record, is withheld like any other string.
-        if (scope?.foreignRecord !== undefined && scope.foreignRecord(parsed))
-            isolateKeepingPeerIds(parsed, counts);
-        else
-            isolate(parsed, counts, false);
-    }
-    else {
-        const aggregate = scope?.multi === true && isObject ? (rules.aggregate?.(parsed) ?? null) : null;
-        if (aggregate !== null) {
-            // C27: a record whose origin the record cannot tell, in a copy of a session that named another work tree: withheld (or, for a KEEP type,
-            // withheld outside its measured keys). A length mismatch below withholds the whole line.
-            withheldWhole = true;
-            if (scope?.withheldName !== undefined)
-                reportWithheldName(parsed, scope.withheldName);
-            if (aggregate.kind === "withhold")
-                isolate(parsed, counts, false);
-            else
-                withholdOutsideKeys(parsed, aggregate.paths, counts);
-        }
-        else {
-            scrubRecord(parsed, counts);
-            withheldWhole = counts.failClosed === true;
+    const record = isPlainObject(parsed) ? parsed : null;
+    const outside = (file) => !resolver(projectRoots, file) || scope?.hole?.(file) === true;
+    if (record !== null) {
+        scope?.observe?.(record);
+        if (span !== undefined) {
+            noteConversationCalls(record, rules, span);
+            noteStep(record, rules, span, outside);
         }
     }
-    if (counts.redacted === 0)
-        return { line, redacted: 0, skipped: counts.skipped };
-    let out;
+    const files = record === null ? [] : (scope?.namedFiles?.(record) ?? []);
+    // A record that can't be judged is sent and labelled, as every record whose place isn't known. ⛔ Only the judgement: a failure of what stays out holds the span.
+    let elsewhere = true;
     try {
-        out = JSON.stringify(parsed);
+        elsewhere = ranElsewhere(parsed, files, { rules, scope, span, outside });
     }
     catch {
-        return { line, ...NONE };
+        // labelled
     }
-    // The backstop. Per-field arithmetic should make this exact; if it ever is
-    // not, the accounting matters more than the redaction (see the header) and
-    // the caller gets the original bytes plus an honest skip count.
-    if (Buffer.byteLength(out) !== Buffer.byteLength(line)) {
-        // A record that is withheld by KIND (another work tree's, or a conversation digest) is withheld whole rather than sent as written.
-        if (withheldWhole)
-            return { line: withheldLine(line), redacted: 1, skipped: 0 };
-        return { line, redacted: 0, skipped: counts.redacted + counts.skipped };
-    }
-    return { line: out, redacted: counts.redacted, skipped: counts.skipped };
+    const ctx = {
+        rules,
+        span,
+        judging: false,
+        outside: conversationFile,
+        resultOutside: (id) => {
+            const verdict = scope?.calls?.(id);
+            return span?.ids.has(id) === true || verdict === "conversation" || (Array.isArray(verdict) && verdict.some(conversationFile));
+        },
+        redacted: 0,
+        slots: null,
+    };
+    const whole = blank(parsed, files, ctx);
+    if (ctx.redacted === 0 && !whole)
+        return { line, redacted: 0, elsewhere };
+    // Padding is exact only when the rest of the line re-serialises to its own bytes; otherwise the line goes whole.
+    const out = whole || JSON.stringify(JSON.parse(line)) !== line ? null : JSON.stringify(parsed);
+    if (out === null || Buffer.byteLength(out) !== Buffer.byteLength(line))
+        return { line: withheldLine(line), redacted: 1, elsewhere };
+    return { line: out, redacted: ctx.redacted, elsewhere };
 }
-/** Session names: the string of a session-name record that a multi-repository copy is about to withhold, handed to `RedactionScope.withheldName`. */
-function reportWithheldName(record, report) {
-    if (record.type === "custom-title" && typeof record.customTitle === "string")
-        report("custom", record.customTitle);
-    else if (record.type === "ai-title" && typeof record.aiTitle === "string")
-        report("ai", record.aiTitle);
+/** RULES A AND B on one record, whatever the judgement said. True: the line has to be blanked whole (a KEY in it is data). */
+function blank(parsed, files, ctx) {
+    if (isPlainObject(parsed)) {
+        const byKind = ctx.rules.alwaysWithheld?.(parsed) ?? null;
+        if (byKind !== null || files.some((file) => file === CONVERSATION_FILE || conversationFile(file)) || codexConversationRecord(parsed, ctx.span)) {
+            // ⛔ C26: a KEY inside a tool subtree can itself be content (a result keyed by file name), and `isolate` blanks string VALUES, never keys.
+            if (byKind !== "values" && hasDataKeyInToolSubtree(parsed, byKind === "strict"))
+                return true;
+            isolate(parsed, ctx, false);
+            return false;
+        }
+    }
+    scrubRecord(parsed, ctx);
+    return false;
 }
-/** C48 (11): does the record's call name a file (see `RedactionScope.namedFiles`) that is outside this copy's tree or inside a hole? */
-function namesFileOutOfTree(record, projectRoots, resolver, scope) {
-    const files = scope?.namedFiles?.(record);
-    return files !== undefined && files.some((file) => !resolver(projectRoots, file) || scope?.hole?.(file) === true);
+/** THE JUDGEMENT on one record. It changes nothing. */
+function ranElsewhere(parsed, files, { rules, scope, span, outside }) {
+    if (isPlainObject(parsed)) {
+        // R17: it ran in another work tree. C48 (11): its call names a file outside this one.
+        if (scope?.foreignRecord?.(parsed) === true || files.some(outside))
+            return true;
+        // C27: it doesn't say where it ran, in a session that worked in several repositories.
+        const unplaced = scope?.multi === true ? (rules.aggregate?.(parsed) ?? null) : null;
+        if (unplaced !== null)
+            return unplaced.kind === "withhold" || holdsOtherStrings(parsed, unplaced.paths);
+        if (codexConversationRecord(parsed, span))
+            return true;
+        // ⛔ Several calls in one line (Antigravity): the line stays this repository's, and the RESULT line of each outside call is labelled. The server waits for a
+        // result before it credits such a call. Every other agent's call it credits by the call alone, so there a line with one outside call is labelled whole.
+        if (rules.callsByPosition === true && Array.isArray(parsed.tool_calls))
+            return false;
+        // L1: what the call says holds for its result, also for an empty one. A result whose call isn't found is from nobody knows where.
+        if (rules.callsByPosition === true && isStepResult(parsed))
+            return answered(parsed, span)?.elsewhere ?? true;
+        if (blocksOf(parsed).some((block) => block.type === "tool_use" && typeof block.name === "string" && WRITES.has(block.name) && namesOutside(block.input, { rules, outside })))
+            return true;
+    }
+    const ctx = {
+        rules,
+        span,
+        judging: true,
+        outside,
+        resultOutside: (id) => {
+            if (span?.ids.has(id) === true)
+                return true;
+            const verdict = scope?.calls?.(id) ?? "none";
+            return typeof verdict === "string" ? verdict !== "none" : verdict.some(outside);
+        },
+        redacted: 0,
+        slots: null,
+    };
+    scrubRecord(parsed, ctx);
+    return ctx.redacted > 0;
 }
-function mustWithholdWhole(parsed, projectRoots, rules, resolver, scope, span) {
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
-        return false;
-    if (scope?.foreignRecord?.(parsed) === true)
-        return true;
-    if (namesFileOutOfTree(parsed, projectRoots, resolver, scope))
-        return true;
-    if (codexConversationRecord(parsed, span))
-        return true;
-    if ((rules.alwaysWithheld?.(parsed) ?? null) !== null)
-        return true;
-    if (scope?.multi === true && (rules.aggregate?.(parsed) ?? null) !== null) {
-        // The multi-repository rule is the reason this line is withheld whole (it does not re-serialise exactly): its name is still reported.
-        if (scope.withheldName !== undefined)
-            reportWithheldName(parsed, scope.withheldName);
-        return true;
-    }
-    // Would the path rule (with a folder target's exclusion roots, when there is one) have redacted anything here? Walk a COPY.
-    let copy;
-    try {
-        copy = JSON.parse(JSON.stringify(parsed));
-    }
-    catch {
-        return false;
-    }
-    const probe = { projectRoots, resolver, rules, scope, span, redacted: 0, skipped: 0, slots: null };
-    scrubRecord(copy, probe);
-    return probe.redacted > 0 || probe.skipped > 0;
+/** The calls the server credits by their path alone (`EDIT_TOOLS` in its `file_attribution.ts`): one outside counts from elsewhere also when it writes nothing. An outside read has no credit to lose. */
+const WRITES = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+/** The content blocks of a record's message. */
+function blocksOf(record) {
+    const content = isPlainObject(record.message) ? record.message.content : undefined;
+    return Array.isArray(content) ? content.filter(isPlainObject) : [];
 }
 /**
  * A line the same BYTE length as `line` that withholds all of it and is still one valid JSON object: `{"_":"****"}` for 8+ bytes,
@@ -700,18 +629,17 @@ function retellsSession(record) {
 }
 /** The argument in which an agent hands its own transcript to `commit_conversation`. The transcript is this very session's, with whatever was loaded into it, and the server has it from the call itself. */
 const TRANSCRIPT_KEY = "transcript_records";
-const isRecord = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 /** Whether a call, in any agent's form, is one of `commit_conversation`: by its own name, or by the tool an agent's wrapper names. */
 function savesConversation(call) {
-    const inner = [call.input, call.args].filter(isRecord).flatMap((input) => [input.toolName, input.ToolName, input.tool_name]);
+    const inner = [call.input, call.args].filter(isPlainObject).flatMap((input) => [input.toolName, input.ToolName, input.tool_name]);
     return [call.name, call.tool, ...inner].some((name) => typeof name === "string" && isToolNamed(name, "commit_conversation"));
 }
 /** Codex: a record that holds such a call, or repeats one. It is withheld whole: a program is one text, and beside the call the record holds nothing else. */
 function codexHandsOver(record) {
-    const payload = isRecord(record.payload) ? record.payload : null;
-    const item = isRecord(payload?.item) ? payload.item : null;
+    const payload = isPlainObject(record.payload) ? record.payload : null;
+    const item = isPlainObject(payload?.item) ? payload.item : null;
     return [payload, payload?.invocation, item, item?.invocation].some((call) => {
-        if (!isRecord(call))
+        if (!isPlainObject(call))
             return false;
         if (savesConversation(call))
             return JSON.stringify([call.input, call.arguments]).includes(TRANSCRIPT_KEY);
@@ -720,10 +648,10 @@ function codexHandsOver(record) {
 }
 /** Every other agent: the transcript is withheld from the call and from each copy of its arguments, and what stands beside it stays. */
 function withholdHandedOver(record, ctx) {
-    const blocks = isRecord(record.message) ? record.message.content : null;
+    const blocks = isPlainObject(record.message) ? record.message.content : null;
     const saving = new Set();
     for (const call of [blocks, record.tool_calls].flatMap((list) => (Array.isArray(list) ? list : []))) {
-        if (!isRecord(call) || !savesConversation(call))
+        if (!isPlainObject(call) || !savesConversation(call))
             continue;
         saving.add(call.id);
         for (const key of ["input", "args", "arguments"])
@@ -731,7 +659,7 @@ function withholdHandedOver(record, ctx) {
     }
     const wire = record[WIRE_KEY];
     // the second copy of a call's arguments. Of a call that isn't known to be one of these, the argument itself is withheld and no text that only has its name
-    if (isRecord(wire))
+    if (isPlainObject(wire))
         for (const [id, input] of Object.entries(wire))
             withholdTranscriptIn(wire, id, ctx, typeof input === "string" || saving.has(id) || savesConversation({ input }));
 }
@@ -744,20 +672,16 @@ function withholdTranscriptIn(holder, key, ctx, texts = true) {
             return;
         holder[key] = withholdString("x".repeat(size));
         ctx.redacted += 1;
-        ctx.failClosed = true;
     }
     else if (value !== null && typeof value === "object")
         for (const inner of Object.keys(value))
             withholdTranscriptIn(value, inner, ctx, texts);
 }
 /**
- * Redact every complete line in a raw transcript span.
+ * Every line of a raw transcript span, judged and blanked. The bytes returned are as many as came in.
  *
- * Operates on BYTES because a span is a byte range and its edges need not fall
- * on a line — or even on a character. Segments are split on `\n` and a segment
- * that does not decode to exactly its own bytes is passed through untouched,
- * which is what keeps a span that bisects a multi-byte character from changing
- * length when it is re-encoded.
+ * It works on BYTES because a span is a byte range. A line that does not decode to exactly its own bytes is passed through: the step after this one
+ * replaces it, because it can't be read for secrets either.
  */
 export function redactSpan(span, projectRoots, rules, scope, 
 /** The absolute offset of `span[0]` in its file (`scope.at` is told each segment's). */
@@ -765,7 +689,7 @@ spanStart = 0,
 /**
  * The folders agents save plans to (`planFolders`). A Markdown file in one is judged IN TREE wherever the repository is: a plan is part of the
  * conversation, and the session that builds from it is linked by its text (Alexander, 2026-12-23: "we should upload plans even if they are outside
- * the repo"). It changes the PATH verdict and nothing else: a record withheld by kind, by origin (`foreignRecord`) or by a hole stays withheld. A
+ * the repo"). It changes the PATH verdict and nothing else: a record from another work tree or inside a hole is still from elsewhere. A
  * transcript no single dialect owns (the strictest profile) gets no plan folders. Neither does Codex: it reads a plan with a shell command, and what
  * that prints is sent already, and its patches are placed by the files they name, so a patch to a plan could not be told apart by repository.
  */
@@ -774,158 +698,126 @@ plans = [],
 retold = false) {
     const resolver = containment(rules === STRICTEST_RULES || rules === CODEX_CLI_RULES ? [] : plans);
     const byKind = { ...rules, alwaysWithheld: (record) => rules.alwaysWithheld?.(record) ?? (codexHandsOver(record) || (retold && retellsSession(record)) ? "strict" : null) };
-    const counts = { redacted: 0, skipped: 0 };
-    const conversationCalls = { ids: new Set(), held: new Set(), turn: null, sessions: new Set(), cells: new Set(), kept: new Set(), waiting: null };
+    const calls = { ids: new Set(), held: new Set(), turn: null, sessions: new Set(), cells: new Set(), kept: new Set(), waiting: null };
     const NEWLINE = 0x0a;
     const out = [];
-    let start = 0;
-    for (let i = 0; i <= span.length; i += 1) {
-        if (i !== span.length && span[i] !== NEWLINE)
-            continue;
-        const segment = span.subarray(start, i);
+    const elsewhere = [];
+    let redacted = 0;
+    for (let start = 0, line = 0; start <= span.length; line += 1) {
+        const newline = span.indexOf(NEWLINE, start);
+        const end = newline === -1 ? span.length : newline;
+        const segment = span.subarray(start, end);
         scope?.at?.(spanStart + start);
-        out.push(redactSegment(segment, projectRoots, byKind, resolver, counts, scope, conversationCalls));
-        if (i !== span.length)
-            out.push(span.subarray(i, i + 1));
-        start = i + 1;
-    }
-    const bytes = Buffer.concat(out);
-    // Length preservation is the property the server's offset accounting rests
-    // on, so it is checked here too rather than trusted from the parts.
-    if (bytes.length !== span.length) {
-        return { bytes: span, redacted: 0, skipped: counts.redacted + counts.skipped };
-    }
-    return { bytes, ...counts };
-}
-function redactSegment(segment, projectRoots, rules, resolver, counts, scope, span) {
-    const text = segment.toString("utf8");
-    // A lossy decode (the span bisected a character) would re-encode to a
-    // different length. Pass the raw bytes through instead.
-    if (Buffer.byteLength(text) !== segment.length)
-        return segment;
-    const result = redactLine(text, projectRoots, rules, resolver, scope, span);
-    counts.redacted += result.redacted;
-    counts.skipped += result.skipped;
-    if (result.line === text)
-        return segment;
-    const replaced = Buffer.from(result.line, "utf8");
-    return replaced.length === segment.length ? replaced : segment;
-}
-/**
- * C27: withhold every string in `node` whose KEY PATH is not in `allowed`. A path is the object keys from the root joined by `.`, with a key that is
- * not an identifier (a model id under `modelUsage`) written `<datakey>`; arrays add nothing to the path. A KEEP type is bound to the paths measured
- * for it, so a string under a key it does not have today is withheld, whatever the key is called.
- */
-function withholdOutsideKeys(node, allowed, ctx, path = "") {
-    if (Array.isArray(node)) {
-        for (let i = 0; i < node.length; i += 1) {
-            const item = node[i];
-            if (typeof item === "string") {
-                if (!allowed.has(path))
-                    withholdLeaf(node, i, ctx);
-            }
-            else {
-                withholdOutsideKeys(item, allowed, ctx, path);
-            }
-        }
-        return;
-    }
-    if (node === null || typeof node !== "object")
-        return;
-    const record = node;
-    for (const key of Object.keys(record)) {
-        const here = path === "" ? (SCHEMA_KEY.test(key) ? key : "<datakey>") : `${path}.${SCHEMA_KEY.test(key) ? key : "<datakey>"}`;
-        const value = record[key];
-        if (typeof value === "string") {
-            if (!allowed.has(here))
-                withholdLeaf(record, key, ctx);
+        const text = segment.toString("utf8");
+        if (Buffer.byteLength(text) === segment.length) {
+            const result = redactLine(text, projectRoots, byKind, resolver, scope, calls);
+            redacted += result.redacted;
+            // A cut character decodes to U+FFFD, which can be as long as it was. ⛔ Such a line is read like any other, since it can hold the call that opens a recorded
+            // conversation; only its place can't be told.
+            if (result.elsewhere || (text.includes("\ufffd") && !Buffer.from(text).equals(segment)))
+                elsewhere.push(line);
+            out.push(result.line === text ? segment : Buffer.from(result.line, "utf8"));
         }
         else {
-            withholdOutsideKeys(value, allowed, ctx, here);
+            // Not UTF-8: nobody can say where it ran.
+            elsewhere.push(line);
+            out.push(segment);
         }
+        if (newline !== -1)
+            out.push(span.subarray(newline, newline + 1));
+        start = end + 1;
     }
+    const bytes = Buffer.concat(out);
+    // The server's offsets rest on this, so it is checked here too. A failure is a failed read (`readSpan`): held, never sent as it was.
+    if (bytes.length !== span.length)
+        throw new Error("a redacted span changed its length");
+    return { bytes, redacted, elsewhere };
 }
 /**
- * The path rule over one whole record: `walk` (the object-local rule), then C39 (i), the record-level sibling rule.
+ * C27: does `node` hold a string whose KEY PATH is not in `allowed`? A path is the object keys from the root joined by `.`, with a key that is not an
+ * identifier (a model id under `modelUsage`) written `<datakey>`; arrays add nothing to the path.
+ */
+function holdsOtherStrings(node, allowed, path = "") {
+    if (typeof node === "string")
+        return node !== "" && !allowed.has(path);
+    if (Array.isArray(node))
+        return node.some((item) => holdsOtherStrings(item, allowed, path));
+    if (node === null || typeof node !== "object")
+        return false;
+    return Object.entries(node).some(([key, value]) => {
+        const name = SCHEMA_KEY.test(key) ? key : "<datakey>";
+        return holdsOtherStrings(value, allowed, path === "" ? name : `${path}.${name}`);
+    });
+}
+/**
+ * The path rule over one whole record: `walk` (the object-local rule), then C39 (i), the record-level sibling rule. It runs twice, with two ideas of which
+ * files it is looking for (`Scrub.outside`): to JUDGE, with every file outside this copy's tree, and then for rule A, with the recorded conversations.
  *
- * ⛔ C39 (i): Claude records a Read twice in ONE record: the structured copy (`toolUseResult.file {filePath, content}`) that the path rule
- * judges, and the text the model was shown (`message.content[{type: "tool_result", content}]`, line-numbered), which has no path beside it
- * and was sent as written (a HIGH since 0.8.0; the same shape for Write and Edit results). When the record's `toolUseResult`, or a
- * `tool_use` input in its `message.content`, names a file outside the tree, EVERY `tool_result` block of that record is withheld, whatever
- * its encoding (a string, or an array of text items; an image's data too), length-preservingly. A result that names no file at all (a
- * shell's stdout, a hook's output, a Grep over a folder, a fetch) has nothing to judge by and stays as written: a stated residual.
+ * ⛔ C39 (i): Claude records a Read twice in ONE record: the structured copy (`toolUseResult.file {filePath, content}`) and the text the model was shown
+ * (`message.content[{type: "tool_result", content}]`), which has no path beside it. When the record's `toolUseResult`, or a `tool_use` input in its
+ * `message.content`, names such a file, EVERY `tool_result` block of that record goes with it, whatever its encoding. A result that names no file at all
+ * (a shell's stdout, a hook's output, a Grep over a folder, a fetch) has nothing to judge by.
  */
 function scrubRecord(node, ctx) {
     walk(node, ctx);
-    if (node === null || typeof node !== "object" || Array.isArray(node))
+    if (!isPlainObject(node))
         return;
-    const record = node;
-    withholdHandedOver(record, ctx);
-    if (ctx.rules.callsByPosition === true && ctx.span !== undefined)
-        scrubByPosition(record, ctx, ctx.span);
-    const message = record.message;
-    if (message === null || typeof message !== "object")
-        return;
-    const blocks = message.content;
-    if (!Array.isArray(blocks))
-        return;
-    const results = blocks.filter((b) => b !== null && typeof b === "object" && b.type === "tool_result");
+    if (!ctx.judging)
+        withholdHandedOver(node, ctx);
+    const step = ctx.rules.callsByPosition === true ? answered(node, ctx.span) : undefined;
+    if (step?.conversation === true && !ctx.judging)
+        for (const key of ["content", "error"])
+            withholdLeaf(node, key, ctx);
+    const blocks = blocksOf(node);
+    const results = blocks.filter((block) => block.type === "tool_result");
     if (results.length === 0)
         return;
-    const named = namesOutOfTree(record.toolUseResult, ctx) ||
-        blocks.some((b) => b !== null && typeof b === "object" && b.type === "tool_use" && namesOutOfTree(b.input, ctx));
-    if (named) {
+    if (namesOutside(node.toolUseResult, ctx) || blocks.some((block) => block.type === "tool_use" && namesOutside(block.input, ctx))) {
         for (const block of results)
             withholdResultBlock(block, ctx);
+        withholdStructuredCopy(node, ctx);
         return;
     }
-    // C40 (1): a result whose file is named only in the CALL (an image Read has no path in its result). The call's paths were recorded when the
-    // transcript was scanned; they are judged HERE, per copy, with this copy's roots and holes. A call that is unknown fails closed.
-    // RU2: a call that named the conversation folder is `unknown` in the checkpoint; within one span it is also known here (`SpanCalls`), so its result
-    // is withheld where no checkpoint judges (a read with no isolation).
-    const lookup = ctx.scope?.calls;
-    const span = ctx.span;
-    if (lookup === undefined && span === undefined)
-        return;
+    // C40 (1): a result whose file is named only in the CALL (an image Read has no path in its result). The call's paths were recorded when the transcript
+    // was scanned; they are judged HERE, per copy, with this copy's roots and holes.
     let condemned = false;
     for (const block of results) {
-        const id = block.tool_use_id;
-        if (typeof id !== "string")
-            continue;
-        let out = span?.ids.has(id) === true;
-        if (!out && lookup !== undefined) {
-            const verdict = lookup(id);
-            out = verdict === "unknown" || (verdict !== "none" && verdict.some((path) => !ctx.resolver(ctx.projectRoots, path) || ctx.scope?.hole?.(path) === true));
-        }
-        if (!out)
+        if (typeof block.tool_use_id !== "string" || !ctx.resultOutside(block.tool_use_id))
             continue;
         condemned = true;
         withholdResultBlock(block, ctx);
     }
-    // The record's structured copy of the same result (an image Read's `toolUseResult.file.base64`) goes with it; the selector paths and `type` stay.
-    if (condemned && record.toolUseResult !== null && typeof record.toolUseResult === "object")
-        withholdResultLeavesExcept(record.toolUseResult, ctx, ctx.rules.pathKeys);
-    else if (condemned && typeof record.toolUseResult === "string")
-        withholdLeaf(record, "toolUseResult", ctx);
+    if (condemned)
+        withholdStructuredCopy(node, ctx);
 }
-/**
- * `callsByPosition`: note the calls a step makes, and withhold a result whose call names a file outside the tree. A step number that comes again (a rewind)
- * replaces what was waiting.
- */
-function scrubByPosition(record, ctx, span) {
-    const step = record.step_index;
-    if (typeof step !== "number")
+/** The record's structured copy of a result (an image Read's `toolUseResult.file.base64`, a `stdout`) goes with the result, whatever keys it has; the selector paths and `type` stay. */
+function withholdStructuredCopy(node, ctx) {
+    if (typeof node.toolUseResult === "string")
+        withholdLeaf(node, "toolUseResult", ctx);
+    else
+        withholdResultLeavesExcept(node.toolUseResult, ctx, ctx.rules.pathKeys);
+}
+/** `callsByPosition`: note what the calls of a step name. A step number that comes again (a rewind) replaces what was waiting. */
+function noteStep(record, rules, span, outside) {
+    if (rules.callsByPosition !== true || typeof record.step_index !== "number" || !Array.isArray(record.tool_calls))
         return;
-    if (Array.isArray(record.tool_calls)) {
-        const skip = callSkipKeys(ctx.rules.contentKeys);
-        // RU2 too: a call that names the folder `vibecommit read` writes to brings back somebody's recorded conversation.
-        span.waiting = { step, outOfTree: record.tool_calls.map((call) => namesOutOfTree(call, ctx) || inputNamesConversationFolder(call, skip, ctx.rules.nestedJsonKeys)) };
-        return;
-    }
-    if (record.type !== "GENERIC" || span.waiting?.outOfTree[step - span.waiting.step - 1] !== true)
-        return;
-    for (const key of ["content", "error"])
-        withholdLeaf(record, key, ctx);
+    const skip = callSkipKeys(rules.contentKeys);
+    span.waiting = {
+        step: record.step_index,
+        calls: record.tool_calls.map((call) => {
+            // RU2 too: a call that names the folder `vibecommit read` writes to brings back somebody's recorded conversation.
+            const conversation = namesOutside(call, { rules, outside: conversationFile }) || inputNamesConversationFolder(call, skip, rules.nestedJsonKeys);
+            return { conversation, elsewhere: conversation || namesOutside(call, { rules, outside }) };
+        }),
+    };
+}
+/** `callsByPosition`: a record that answers a call. */
+const isStepResult = (record) => record.type === "GENERIC" && typeof record.step_index === "number";
+/** `callsByPosition`: the call this record answers. */
+function answered(record, span) {
+    if (!isStepResult(record) || !span?.waiting)
+        return undefined;
+    return span.waiting.calls[record.step_index - span.waiting.step - 1];
 }
 /** `withholdResultLeaves`, keeping the strings under `kept` keys too (the selector paths of a result). */
 function withholdResultLeavesExcept(node, ctx, kept) {
@@ -954,7 +846,7 @@ function withholdResultLeavesExcept(node, ctx, kept) {
     }
 }
 /**
- * Replace `container[key]` (a string leaf) with its withheld form and REGISTER A SLOT for it (C41), so a nested document's `pad` can lengthen
+ * Replace `container[key]` (a string leaf) with its withheld form (the judge only counts it) and REGISTER A SLOT for it (C41), so a nested document's `pad` can lengthen
  * it when the encoded form needs a few more bytes. A replacement that registers no slot is one `pad` cannot balance.
  */
 function withholdLeaf(container, key, ctx) {
@@ -964,6 +856,10 @@ function withholdLeaf(container, key, ctx) {
     const withheld = withholdString(original);
     if (withheld === null)
         return;
+    if (ctx.judging) {
+        ctx.redacted += 1;
+        return;
+    }
     container[key] = withheld;
     ctx.redacted += 1;
     ctx.slots?.push({ record: container, key: String(key) });
@@ -1014,24 +910,23 @@ function withholdUnder(record, key, ctx) {
     withholdResultLeaves(value, ctx);
 }
 /**
- * Walk the record, redacting content that sits beside an out-of-tree path.
+ * Walk the record: the content that sits beside the path of a file the walk is looking for.
  *
- * The rule is local and structural: within ONE object, a path key naming a file
- * outside the project root makes that object's content-bearing siblings
- * third-party content. That holds for every shape the transcript actually uses
- * — the tool_use input (`{file_path, content}`), the flat Edit result
- * (`{filePath, originalFile, oldString, newString, structuredPatch}`) and the
- * nested Read result (`file: {filePath, content}`) — without this module
- * needing to know which tool produced which.
+ * The rule is local and structural: within ONE object, a path key naming such a file makes that object's content-bearing siblings that file's content.
+ * That holds for every shape the transcript actually uses — the tool_use input (`{file_path, content}`), the flat Edit result (`{filePath, originalFile,
+ * oldString, newString, structuredPatch}`) and the nested Read result (`file: {filePath, content}`) — without this module needing to know which tool
+ * produced which.
  */
 function walk(node, ctx, 
-/** True once an ancestor named a file outside the tree. */
+/** True once an ancestor named such a file. */
 inherited = false, 
 /** C37: True inside a record's `attachment` subtree, where `path`/`filename` and `rawContent`/`snippet` join the key sets. */
-inAttachment = false) {
+inAttachment = false, 
+/** True inside a tool call's arguments or its result, where no key is the dialect's own. */
+inTool = false) {
     if (Array.isArray(node)) {
         for (const item of node)
-            walk(item, ctx, inherited, inAttachment);
+            walk(item, ctx, inherited, inAttachment, inTool);
         return;
     }
     if (node === null || typeof node !== "object")
@@ -1042,15 +937,16 @@ inAttachment = false) {
     // in-tree read quoted inside an out-of-tree record is still the user's own
     // content, and the reverse is still somebody else's.
     const named = namesAFile(record, ctx.rules.pathKeys) ?? (extra === undefined ? null : namesAFile(record, extra.pathKeys));
-    const outOfTree = named === null ? inherited : !ctx.resolver(ctx.projectRoots, named) || ctx.scope?.hole?.(named) === true;
+    const outOfTree = named === null ? inherited : ctx.outside(named);
     for (const key of Object.keys(record)) {
         const value = record[key];
-        // C38 (b): a `skills[]` item with NO path of its own (nothing to judge its content by) is withheld in EVERY copy, failing closed.
-        if (inAttachment && key === "skills" && Array.isArray(value))
+        // C38 (b): a `skills[]` item with NO path of its own has nothing to judge its content by: the reason isn't known, so the record counts as from elsewhere.
+        if (ctx.judging && inAttachment && key === "skills" && Array.isArray(value))
             withholdPathlessSkills(value, ctx);
-        if (ctx.rules.withheldKeys?.(key) === true) {
-            // C40 (2): injected instruction text, withheld whether or not a path is in scope.
-            withholdUnder(record, key, ctx);
+        if (!inTool && ctx.rules.withheldKeys?.(key) === true) {
+            // Rule B: injected instruction text, whether or not a path is in scope. It says nothing about where the record ran.
+            if (!ctx.judging)
+                withholdUnder(record, key, ctx);
         }
         else if (outOfTree && (ctx.rules.contentKeys.has(key) || extra?.contentKeys.has(key) === true) && typeof value === "string") {
             replaceString(record, key, value, ctx);
@@ -1091,7 +987,7 @@ inAttachment = false) {
     // content (an `instructions` record's `rendered` holds the whole CLAUDE.md). `rendered` is a sibling of `attachment`, not inside it, so
     // the verdict of the file(s) the attachment names must reach it explicitly.
     const renderedOut = !inAttachment && ctx.rules.attachment !== undefined && typeof record.attachment === "object" && record.attachment !== null
-        ? attachmentNamesOutOfTree(record.attachment, ctx)
+        ? namesOutside(record.attachment, ctx, ctx.rules.attachment.pathKeys)
         : false;
     for (const [key, value] of Object.entries(record)) {
         if (key === "rendered" && !inAttachment && ctx.rules.attachment !== undefined && typeof record.attachment === "object" && record.attachment !== null) {
@@ -1102,13 +998,15 @@ inAttachment = false) {
             // C46: IN ADDITION to the normal walk, never instead of it. The verdict above withholds string leaves; it does not open an encoded carrier
             // (`wireToolInputs`, `arguments`) nested inside `rendered`, which the walk decodes and redacts. Walking over markers already written is idempotent.
             // inAttachment=true (C47): `rendered` repeats the attachment, so its objects name their files by the attachment's selectors too (path, filename, planFilePath, targetFile).
-            walk(record[key], ctx, outOfTree || renderedOut, true);
+            walk(record[key], ctx, outOfTree || renderedOut, true, inTool);
             continue;
         }
-        walk(value, ctx, outOfTree, inAttachment || (ctx.rules.attachment !== undefined && key === "attachment"));
+        walk(value, ctx, outOfTree, inAttachment || (ctx.rules.attachment !== undefined && key === "attachment"), inTool || CALL_KEYS.has(key));
     }
 }
-/** C38 (b): the content of a `skills[]` item that names no file of its own, withheld whatever copy it is in. */
+/** Where a tool call's arguments and its result stand, in any dialect. */
+const CALL_KEYS = new Set(["input", "arguments", "invocation", "action", "output", "result", "toolUseResult", "tool_use_result"]);
+/** C38 (b): the content of a `skills[]` item that names no file of its own. */
 function withholdPathlessSkills(items, ctx) {
     const contentKeys = new Set([...ctx.rules.contentKeys, ...(ctx.rules.attachment?.contentKeys ?? [])]);
     for (const item of items) {
@@ -1140,7 +1038,7 @@ function withholdValueUnlessOwnFile(container, key, ctx, outOfTree = true) {
 }
 /** Is the file an object names inside the tree, and not in a hole? Only then does the object decide for itself (C44 (1)). */
 function ownFileInTree(own, ctx) {
-    return ctx.resolver(ctx.projectRoots, own) && ctx.scope?.hole?.(own) !== true;
+    return !ctx.outside(own);
 }
 /**
  * Withhold the string leaves under `node` that belong to somebody else's file, except under `type`/`media_type`. The verdict is INHERITED down the subtree
@@ -1181,24 +1079,20 @@ function withholdUnlessOwnFile(node, ctx, outOfTree = true) {
         }
     }
 }
-/** Does any object in this attachment subtree name a file (by `path`, `filename`, `filePath`, ...) that is out of tree? Pure: it redacts nothing. */
-function attachmentNamesOutOfTree(node, ctx) {
-    return namesOutOfTree(node, ctx, ctx.rules.attachment?.pathKeys);
-}
 /**
- * Does any object in this subtree name a file outside the tree, by a path key of the profile (and `extraKeys`)? Pure: it redacts nothing.
- * C27: NO depth cap (it failed OPEN-then-closed: past 12 levels it condemned a deeply nested in-tree MCP result for nothing). `walk` has none and parsed JSON is acyclic.
+ * Does any object in this subtree name a file `outside` answers for, by a path key of the profile (and `extraKeys`)?
+ * C27: NO depth cap. `walk` has none and parsed JSON is acyclic.
  */
-function namesOutOfTree(node, ctx, extraKeys) {
+function namesOutside(node, by, extraKeys) {
     if (Array.isArray(node))
-        return node.some((item) => namesOutOfTree(item, ctx, extraKeys));
+        return node.some((item) => namesOutside(item, by, extraKeys));
     if (node === null || typeof node !== "object")
         return false;
     const record = node;
-    const named = namesAFile(record, ctx.rules.pathKeys) ?? (extraKeys === undefined ? null : namesAFile(record, extraKeys));
-    if (named !== null && (!ctx.resolver(ctx.projectRoots, named) || ctx.scope?.hole?.(named) === true))
+    const named = namesAFile(record, by.rules.pathKeys) ?? (extraKeys === undefined ? null : namesAFile(record, extraKeys));
+    if (named !== null && by.outside(named))
         return true;
-    return Object.values(record).some((value) => namesOutOfTree(value, ctx, extraKeys));
+    return Object.values(record).some((value) => namesOutside(value, by, extraKeys));
 }
 /**
  * Descend into a key whose STRING value is itself a JSON document — `CR-185`.
@@ -1256,11 +1150,15 @@ function redactNested(record, key, value, ctx, inherited) {
     }
     const target = Buffer.byteLength(JSON.stringify(value));
     const slots = [];
-    const nested = { ...ctx, redacted: 0, skipped: 0, slots };
-    walk(inner, nested, inherited);
-    // Nothing in it needs redaction: it ships as written (a long encoded document with no out-of-tree content is the common case).
-    if (nested.redacted === 0 && nested.skipped === 0)
+    const nested = { ...ctx, redacted: 0, slots };
+    walk(inner, nested, inherited, false, true);
+    // Nothing in it is looked for: it ships as written (the common case).
+    if (nested.redacted === 0)
         return;
+    if (ctx.judging) {
+        ctx.redacted += nested.redacted;
+        return;
+    }
     // ⛔ C41 (1)(2), fail closed: the document NEEDS redaction, and either it does not round-trip (whitespace, key spacing) or `pad` cannot
     // balance it. The original is NEVER put back: the whole encoded string becomes one withheld value, which keeps the outer length and the
     // outer JSON valid. (A record with an out-of-tree `workdir` in non-canonical arguments used to ship as written.)
@@ -1271,7 +1169,6 @@ function redactNested(record, key, value, ctx, inherited) {
     }
     record[key] = out;
     ctx.redacted += nested.redacted;
-    ctx.skipped += nested.skipped;
 }
 /**
  * Re-encode the nested document at exactly `target` outer-encoded bytes.
@@ -1398,95 +1295,10 @@ function isolate(node, ctx, keptKey, inTool = false) {
         }
     }
 }
-/** A peer message's id is a UUID (SendMessage writes `crypto.randomUUID()`); anything else is data and is never kept. */
-const PEER_MSG_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-/** Is this object exactly a SendMessage result, `{ success: true, message: <string>, msg_id: <UUID> }`, as the tool's own text writes it? */
-function sendResultShape(record) {
-    const keys = Object.keys(record);
-    return keys.length === 3 && record.success === true && typeof record.message === "string" && typeof record.msg_id === "string" && PEER_MSG_ID.test(record.msg_id) && keys.includes("message") && keys.includes("msg_id");
-}
 /**
- * The longest result text looked at. A real SendMessage result's text is one short line (the longest message measured in real transcripts is 587 characters); a longer text is not one and is
- * withheld whole like any other string. A bound, stated as one.
- */
-const MAX_SEND_RESULT_TEXT = 4096;
-/**
- * A SendMessage result's text, as the tool wrote it (a JSON object of exactly that shape, compact), with its `message` withheld and its `msg_id` and `success` kept, at the SAME encoded length.
- * `null` when the text is anything else (including a `msg_id` that is not a UUID), does not round-trip, is over {@link MAX_SEND_RESULT_TEXT}, or cannot be made the same length: it is then
- * withheld whole like any other string.
- */
-function sendResultText(value) {
-    if (value.length < 20 || value.length > MAX_SEND_RESULT_TEXT || !value.startsWith("{"))
-        return null;
-    let parsed;
-    try {
-        parsed = JSON.parse(value);
-    }
-    catch {
-        return null;
-    }
-    if (!isPlainObject(parsed) || !sendResultShape(parsed) || JSON.stringify(parsed) !== value)
-        return null;
-    const encoded = (text) => Buffer.byteLength(JSON.stringify(text));
-    const blank = JSON.stringify({ success: true, message: "", msg_id: parsed.msg_id });
-    const room = encoded(value) - encoded(blank);
-    if (room < 0)
-        return null;
-    const text = JSON.stringify({ success: true, message: "*".repeat(room), msg_id: parsed.msg_id });
-    return encoded(text) === encoded(value) ? text : null;
-}
-/**
- * D6: `isolate` an ANOTHER-WORK-TREE record (`scope.foreignRecord`), and keep a peer message's id readable in the two places it is an identifier and nothing else (the same string length, so the
- * line's accounting is unchanged), the two places the server reads it from:
- *  - the receiver's `origin.msg_id`: a UUID directly under the `origin` object of a `user` record whose `origin.kind` is `peer`;
- *  - the sender's result TEXT: a `tool_result` block's `content` (a string, or a text block's `text`) that is exactly `{"success":true,"message":…,"msg_id":<UUID>}` as compact JSON.
- * Never in a tool's `input` or `arguments`, never in a nested row, never in the structured `toolUseResult` (every real one has further keys, and the server does not read it), never a `msg_id`
- * that is not a UUID. The shape cannot see the tool's NAME, which a result does not carry: another tool whose result text is exactly this object, with a UUID id, is kept the same way.
- * `origin.name` was already a structural key and stays readable too. A restored receiver id is not a redaction and is not counted; the sender's masked `message` is, and is.
- */
-function isolateKeepingPeerIds(parsed, counts) {
-    const restores = [];
-    let restoredIds = 0;
-    if (isPlainObject(parsed)) {
-        const { origin, message } = parsed;
-        if (parsed.type === "user" && isPlainObject(origin) && origin.kind === "peer" && typeof origin.msg_id === "string" && PEER_MSG_ID.test(origin.msg_id)) {
-            const kept = origin.msg_id;
-            restores.push(() => {
-                origin.msg_id = kept;
-                restoredIds += 1;
-            });
-        }
-        const blocks = isPlainObject(message) && Array.isArray(message.content) ? message.content : [];
-        for (const block of blocks) {
-            if (!isPlainObject(block) || block.type !== "tool_result")
-                continue;
-            if (typeof block.content === "string") {
-                const text = sendResultText(block.content);
-                if (text !== null)
-                    restores.push(() => void (block.content = text));
-            }
-            else if (Array.isArray(block.content)) {
-                for (const part of block.content) {
-                    if (!isPlainObject(part) || part.type !== "text" || typeof part.text !== "string")
-                        continue;
-                    const text = sendResultText(part.text);
-                    if (text !== null)
-                        restores.push(() => void (part.text = text));
-                }
-            }
-        }
-    }
-    isolate(parsed, counts, false);
-    for (const restore of restores)
-        restore();
-    // `isolate` counted the receiver's id when it masked it; putting it back undoes that one count.
-    counts.redacted -= restoredIds;
-}
-/**
- * What an ISOLATED record's string becomes: the usual length-preserving marker, or, when the string is too short to hold even the
- * smallest honest marker, a same-length run of `*` (C18 #4a). A foreign record is withheld, not sampled: a `"password":"secret"` too
- * short for a marker is still another repo's content. `null` only for the empty string, which has nothing to hide.
+ * What a blanked string becomes: the usual length-preserving marker, or, when the string is too short to hold even the smallest honest marker, a
+ * same-length run of `*` (C18 #4a). `null` only for the empty string, which has nothing to hide.
  */
 function withholdString(value) {
     const marker = markerFor(value);
@@ -1564,7 +1376,7 @@ export function markerFor(original) {
  * `isInside` resolves BOTH sides with `realpathSync` — reused rather than
  * reimplemented, because a string prefix test is exactly what misses
  * `~/code/repo/x -> /etc`, the hole `/cso` finding 1 found in `paths.ts`. An
- * unresolvable path resolves to "outside", which here means REDACT: fail closed.
+ * unresolvable path resolves to "outside": its record is labelled.
  *
  * The cache exists because one span can carry hundreds of records naming a
  * handful of paths, and each miss is two `realpath` syscalls PER ROOT against a

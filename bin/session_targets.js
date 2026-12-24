@@ -33,7 +33,7 @@ import { CALL_LOG_BUDGET_BYTES, DIR_OVERHEAD_BYTES, boundedId, bytesOf, storedBy
 import { nearestExistingPhysical, pathTooLong, physicalPath } from "./physical_path.js";
 import { carriedOver } from "./resume/carried_over.js";
 import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
-import { ALL_UNKNOWN, CodexTracker, DROPPED_CALL, IdMap, UNJUDGED_FILE, boundedIdEntries, carriesNames, poisonRepeated, folderFromValue, lookupIn, placesIn, ownFoldersOf, recordFolders } from "./codex_folders.js";
+import { ALL_UNKNOWN, CodexTracker, CONVERSATION_FILE, DROPPED_CALL, IdMap, UNJUDGED_FILE, boundedIdEntries, carriesNames, poisonRepeated, folderFromValue, lookupIn, placesIn, ownFoldersOf, recordFolders } from "./codex_folders.js";
 import { writeFileAtomic } from "./atomic_write.js";
 import { captureStanding, normalizeSlug } from "./consent.js";
 import { folderStandingOf } from "./folder_grants.js";
@@ -420,7 +420,7 @@ function noteCodex(record, calls, note) {
     if (step.unknown)
         cx.unknown = true;
     // C54 (1): a call that named more readable places than the client keeps cannot vouch for what it named: the evidence is incomplete, like a dropped hit
-    // (the session is multi). (A call with a path it could not resolve carries UNJUDGED_FILE, but names nothing extra: it is only withheld.)
+    // (the session is multi). (A call with a path it could not resolve carries UNJUDGED_FILE, but names nothing extra: it is only labelled.)
     // C75 (9): an id map collapsed an entry (its byte budget): evidence was lost, like a call that names more places than are kept.
     return step.open?.overflow === true || step.collapsed === true;
 }
@@ -449,7 +449,7 @@ note) {
         if (b.type === "tool_use" && typeof b.id === "string") {
             const paths = new Set();
             // C75 (F2): a path longer than any the kernel could have opened is never stored (the ONE guard, `pathTooLong`); the call is marked INCOMPLETE instead, so
-            // its result stays withheld in every copy (the C44 (4) state: the call named something the client cannot vouch for).
+            // its result stays labelled in every copy (the C44 (4) state: the call named something the client cannot vouch for).
             let tooLong = false;
             const truncated = walkForPaths(b.input, spec, (hit) => {
                 if (hit.kind !== "path")
@@ -459,7 +459,7 @@ note) {
                 else
                     paths.add(hit.value);
             }, 0);
-            // C75 (8): a call that alone names more path text than the log may store is not stored either: INCOMPLETE, its result is withheld.
+            // C75 (8): a call that alone names more path text than the log may store is not stored either: INCOMPLETE, its result is labelled.
             const overBudget = bytesOf([...paths]) > CALL_LOG_BUDGET_BYTES;
             if (overBudget)
                 paths.clear();
@@ -990,7 +990,7 @@ function idEntriesBefore(entries, start) {
         if (dirs.length === 0 && unknownAt === undefined)
             continue;
         // C55 (1): the files and evidence of the UNKNOWN calls that announced the id carry no offset of their own, so ALL of them are carried (a file learned after
-        // `start` is learned again by the replay; carrying it early only withholds more, which fails closed).
+        // `start` is learned again by the replay; carrying it early only labels more, which fails closed).
         out.push([
             id,
             {
@@ -1175,7 +1175,7 @@ const PAST_GAP_CHECK_LINE_BYTES = 256 * 1024;
  * position at or below the call HORIZON (C43: calls were pruned once every then-existing copy was past them, so a copy created later, a repo granted
  * after the fact, cannot judge a result by the log). Then it observes its OWN delivered bytes from the first one it delivers, in order. A call seen
  * earlier gives its paths; one not seen gives `none` only when the observer started at byte 0 of the stream (it saw every byte before the result);
- * a copy that starts mid-stream below the horizon keeps the persisted verdict (`unknown`), so a call the 4,096-entry cap dropped stays withheld.
+ * a copy that starts mid-stream below the horizon keeps the persisted verdict (`unknown`), so the result of a call the 4,096-entry cap dropped stays labelled.
  */
 export function pastCursorOf(isolation, cursors, options = {}) {
     const maxGapBytes = options.maxGapBytes ?? MAX_PAST_GAP_BYTES;
@@ -1492,7 +1492,7 @@ export function redactionScopeFor(isolation, cwdKeys, stream) {
                 // C75 (4): the checkpoint keys a call by its BOUNDED id (an id over 128 bytes is its digest); a lookup asks the same way.
                 const id = boundedId(rawId);
                 const persisted = lookupCall(logOf(), id, position);
-                if (typeof persisted !== "string")
+                if (typeof persisted !== "string" || persisted === "conversation")
                     return persisted;
                 const f = spanFacts();
                 if (f === undefined)
@@ -1500,7 +1500,7 @@ export function redactionScopeFor(isolation, cwdKeys, stream) {
                 // A call opened in the bytes this delivery has already passed counts for its later result; only a call in NEITHER place is unknown.
                 const seen = f.calls.get(id);
                 if (seen !== undefined && seen.at < position)
-                    return seen.incomplete === true ? "unknown" : seen.paths.length === 0 ? "none" : seen.paths;
+                    return seen.conversation === true ? "conversation" : seen.incomplete === true ? "unknown" : seen.paths.length === 0 ? "none" : seen.paths;
                 if (position < f.start)
                     return persisted;
                 if (f.unreliable)
@@ -1535,8 +1535,8 @@ export function redactionScopeFor(isolation, cwdKeys, stream) {
         ? {
             namedFiles: (record) => {
                 const f = spanFacts();
-                // A repo copy withholds such a record through `foreignRecord` (the span is multi from where the facts were lost). A folder copy has no multi flag, so the record
-                // itself carries the mark that withholds it from every copy (C66 (1)).
+                // A repo copy labels such a record through `foreignRecord` (the span is multi from where the facts were lost). A folder copy has no multi flag, so the record
+                // itself carries the mark that labels it in every copy (C66 (1)).
                 if (f !== undefined && f.unreliable && position >= f.start)
                     return isolation.kind === "folder" ? [UNJUDGED_FILE] : [];
                 const effective = recordFolders(record, codexEnvNow());
@@ -1562,8 +1562,8 @@ export function redactionScopeFor(isolation, cwdKeys, stream) {
     };
     if (codex && stream !== undefined) {
         // Part (b): Codex records name a folder on few types; every record's folder is its EFFECTIVE folder (its own cwd, its call's workdir or patched files,
-        // its call's folder for an output, else the turn folder in force). A record that cannot be placed is UNKNOWN: withheld in a multi-repo copy, kept in a
-        // single-repo one. A record whose folders span two work trees (a patch across two repos) is withheld from both copies.
+        // its call's folder for an output, else the turn folder in force). A record that cannot be placed is UNKNOWN: labelled in a multi-repo copy, not in a
+        // single-repo one. A record whose folders span two work trees (a patch across two repos) is labelled in both copies.
         const fileKey = stream.fileKey;
         const multiNow = () => isolation.multi === true || (past !== undefined && past.multi(fileKey, position));
         const foreignRecord = (record) => {
@@ -2181,7 +2181,7 @@ export function applyCallEvents(log, events, unread) {
         if (prior !== undefined) {
             // C62 (3): a Codex call that opens an id already in the table poisons it (the entry is reopened); a Claude call keeps the first, as before.
             if (open.tool !== undefined)
-                entries[prior] = { ...poisonRepeated(entries[prior]), closedAt: null };
+                entries[prior] = { ...poisonRepeated(entries[prior], open), closedAt: null };
             continue;
         }
         index.set(open.id, entries.length);
@@ -2200,7 +2200,7 @@ export function applyCallEvents(log, events, unread) {
         // An id the checkpoint dropped earlier is known too.
         const kept1 = open.tool !== undefined && droppedSeen.has(open.id) ? poisonRepeated(entry) : entry;
         // C75 (8): an entry whose own stored places pass the budget is never stored: it is UNKNOWN (Codex: UNJUDGED_FILE; Claude: INCOMPLETE). (`placeCall` and `noteCalls` already refuse it; this is the table's own guard.)
-        entries.push(pathBytes(kept1) > CALL_LOG_BUDGET_BYTES ? (kept1.tool !== undefined ? { ...poisonRepeated({ ...kept1, files: [] }), paths: [] } : { ...kept1, paths: [], incomplete: true }) : kept1);
+        entries.push(pathBytes(kept1) > CALL_LOG_BUDGET_BYTES ? (kept1.tool !== undefined ? { ...poisonRepeated({ ...kept1, files: [] }, kept1), paths: [] } : { ...kept1, paths: [], incomplete: true }) : kept1);
     }
     let heldGrew = false;
     for (const close of events.closes) {
@@ -2288,7 +2288,8 @@ export function applyCallEvents(log, events, unread) {
 /**
  * C40 (1): remove the entries whose result EVERY copy is already past (`lowWater` is the smallest sent offset of the stream over the session's
  * targets): the paths are gone as soon as nobody can need them. A later copy that still needs one (a target created late starts at offset 0) finds
- * the horizon raised and reads the call as unknown: withheld, never kept.
+ * the horizon raised and reads the call as unknown: labelled, never credited. ⛔ A call that opened a recorded conversation stays (they are few, and the
+ * closed cap still bounds them): unknown is SHOWN, and that later copy may be cut between this call and its result.
  */
 export function pruneCalls(log, lowWater) {
     let horizon = log.horizon;
@@ -2296,7 +2297,7 @@ export function pruneCalls(log, lowWater) {
     const named = new NamedDrops(log.droppedNamed, log.droppedNamedAll);
     const pruned = new Set(log.prunedIds ?? []);
     for (const entry of log.entries) {
-        if (entry.closedAt !== null && entry.closedAt < lowWater) {
+        if (entry.closedAt !== null && entry.closedAt < lowWater && entry.conversation !== true && entry.files?.includes(CONVERSATION_FILE) !== true) {
             // C62 (4): every pruned id is remembered (bounded, the oldest forgotten): a later reuse is a REPEATED id even when the pruned call named nothing.
             noteDeparted(pruned, entry.id);
             horizon = Math.max(horizon, entry.closedAt);
@@ -2320,14 +2321,15 @@ export function pruneCalls(log, lowWater) {
 }
 /**
  * C40 (1): what the checkpoint says about the result of call `id` found at byte `at` of its stream. The entry's paths (judged per copy by the
- * caller), `none` (the call named no file: kept, a stated residual), or `unknown` (withheld, failing closed).
+ * caller), `none` (the call named no file: its result counts as this repository's), `conversation` (it opened a recorded conversation: blanked), or
+ * `unknown` (shown and labelled). An `incomplete` entry whose reason isn't a conversation is `unknown`.
  */
 export function lookupCall(log, id, at) {
     if (log === undefined)
         return "unknown";
     const entry = log.entries.find((candidate) => candidate.id === id);
     if (entry !== undefined)
-        return entry.incomplete === true ? "unknown" : entry.paths;
+        return entry.conversation === true ? "conversation" : entry.incomplete === true ? "unknown" : entry.paths;
     if (log.droppedIds?.includes(id) === true)
         return "unknown";
     return log.overflowed || at <= log.horizon ? "unknown" : "none";
@@ -2438,7 +2440,7 @@ export function resolveTargets(ctx) {
             continue;
         }
         // C40 (1): the call checkpoint, from the bytes just read. A stream with a saved cursor but no log (scanned before the checkpoint existed)
-        // begins its log overflowed: the calls before its cursor are unknown, so its unmatched results are withheld.
+        // begins its log overflowed: the calls before its cursor are unknown, so its unmatched results are labelled.
         const priorLog = calls[stream.fileKey] ?? (prior === undefined ? FRESH_CALL_LOG : { entries: [], horizon: prior.offset, overflowed: true });
         // C45 (2): only bytes the scan did not READ (an oversize line) make the call log unreliable. `result.capped` also means a walk was TRUNCATED (or the
         // distinct-hit cap was reached), which is about the evidence and, for a call, already marks that one entry INCOMPLETE; it must not set the sticky overflow.

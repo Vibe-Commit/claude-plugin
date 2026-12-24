@@ -17,7 +17,8 @@
  *   - Stripe (sk|rk|pk_(live|test)_…, whsec_…)
  *   - GitHub tokens (gh[pousr]_…, github_pat_…)
  *   - Provider API tokens by their prefix (H-3, 2026-12-09): Anthropic, OpenAI, Slack, Google, npm, GitLab, Hugging Face, SendGrid,
- *     Fly.io, and AWS `ASIA` keys
+ *     Fly.io, PyPI, Vault, Terraform Cloud, and AWS `ASIA` keys
+ *   - the secrets of credential files: `.netrc`, `.pgpass`, a kubeconfig and `.ini` files such as `.pypirc` (2026-12-24)
  *
  * Replacement token shape: `[REDACTED:<kind>]` where kind is the lowercase
  * snake_case key from `SecretKind`. The audit module counts hits per-kind
@@ -750,9 +751,11 @@ function findYamlValues(source) {
     for (let start = 0; start < source.length;) {
         const nl = source.indexOf("\n", start);
         const end = nl === -1 ? source.length : nl;
-        const m = YAML_LINE.exec(source.slice(start, end));
+        // a Windows file's line ends in `\r\n`, and `.` stops at a `\r`
+        const line = source[end - 1] === "\r" ? source.slice(start, Math.max(start, end - 1)) : source.slice(start, end);
+        const m = YAML_LINE.exec(line);
         if (m !== null && keyArmOf(m[1]) === "name") {
-            let value = m[2].replace(/\r$/, "");
+            let value = m[2];
             const comment = value.search(/[ \t]#/);
             if (comment !== -1)
                 value = value.slice(0, comment);
@@ -785,6 +788,7 @@ function findHeaderValues(source) {
     for (let m = re.exec(source); m !== null; m = re.exec(source)) {
         let i = m.index + m[0].length;
         let end = i;
+        const cookie = /cookie$/i.test(m[2] ?? "");
         while (end < source.length && !isHeaderStop(source.charCodeAt(end)))
             end += 1;
         re.lastIndex = Math.max(re.lastIndex, end);
@@ -811,14 +815,57 @@ function findHeaderValues(source) {
         }
         else {
             const value = source.slice(i, end);
-            const cookie = /cookie$/i.test(m[2]);
             // a cookie is `name=value` pairs; any other credential header holds one value, judged as a secret-named value
             if (cookie ? !/^[^\s;=]+=[^\s;]+(?:;[ \t]*[^\s;=]+(?:=[^\s;]*)?)*;?$/.test(value) || value.startsWith("$") : !redactsNamedValue("name", trailingCloser(value), true))
                 continue;
         }
-        spans.push({ start: i, end, rule: "header" });
+        spans.push({ start: i, end, rule: cookie ? "cookie" : "header" });
     }
     return spans;
+}
+/** A provider's token that an earlier rule replaced. */
+const PROVIDER_MARKER = "\\[REDACTED:(?:stripe|github_pat|vcik|vcrb|anthropic|openai|slack|google_api|npm|gitlab|huggingface|sendgrid|fly|aws_key|jwt)\\]";
+/** One with a character behind it that is neither the end of a value nor of the text around it. */
+const TOKEN_AND_MORE = new RegExp(`${PROVIDER_MARKER}(?=[^\\s"'\`\\\\,;)}\\]&<>|#])`, "g");
+const TOKEN_HERE = new RegExp(PROVIDER_MARKER, "y");
+const TOKEN_TAIL = /[^\s"'`\\,;)}\]&<>|#]+/y;
+/** The name before a value, and what stands between them. */
+const NAME_BEFORE = /([A-Za-z_][A-Za-z0-9_.-]{0,63})["'`]?[ \t]{0,8}[:=][ \t]{0,8}["'`]?$/;
+/** ⛔ A URL up to its user's `:` (`https://ci+build-token:`), its slashes escaped at any depth: behind a token there stands the host. */
+const URL_USER = /:\\{0,15}\/\\{0,15}\/[^\s"'`/?#]*$/;
+/**
+ * The rest of a password that begins like a provider's token (`password: ghp_…!tail`): the token is gone by now, and no rule reads what is left as a value.
+ * The marker stays as it is, so the rest is replaced by nothing.
+ */
+function findTokenTails(source) {
+    const spans = [];
+    if (!source.includes("[REDACTED:"))
+        return spans;
+    for (const m of source.matchAll(TOKEN_AND_MORE)) {
+        const before = source.slice(Math.max(0, m.index - 300), m.index);
+        const name = NAME_BEFORE.exec(before.slice(-90))?.[1];
+        if (name === undefined || armOf(name) !== "name" || URL_USER.test(before))
+            continue;
+        const start = m.index + m[0].length;
+        TOKEN_TAIL.lastIndex = start;
+        const tail = TOKEN_TAIL.exec(source)[0];
+        if (/[A-Za-z0-9]/.test(tail))
+            spans.push({ start, end: start + tail.length, rule: "tail", replacement: "" });
+    }
+    return spans;
+}
+/**
+ * Where a password `source[start, end)` ends when it begins with a provider's token, which is gone by now: behind the rest of the password, or null when there is
+ * no rest. What the older rules leave there stays (`password ghp_…>>~/.netrc`). Any other password ends at `end`.
+ */
+function endBehindToken(source, start, end) {
+    TOKEN_HERE.lastIndex = start;
+    const token = TOKEN_HERE.exec(source);
+    if (token === null)
+        return end;
+    TOKEN_TAIL.lastIndex = start + token[0].length;
+    const tail = TOKEN_TAIL.exec(source)?.[0] ?? "";
+    return /[A-Za-z0-9]/.test(tail) ? Math.min(end, start + token[0].length + tail.length) : null;
 }
 /** Every match of the key-context rules holds a secret-ish word in its name, then at most 64 name characters, a quote, blanks and `:` or `=`. */
 const KEY_CONTEXT_CUE = new RegExp(`${SECRETISH_WORD}[A-Za-z0-9_.$-]{0,64}(?:\\\\{0,15}["'\`])?[ \\t]{0,8}[:=]`);
@@ -830,9 +877,442 @@ export const KEY_CONTEXT_PATTERN = {
     kind: "env",
     regex: QUOTED_KEY,
     findMatches: (source, options) => options?.decoded === true
-        ? mergeSpans(findQuotedKeyValues(source, 0), findCodeAssignments(source), findYamlValues(source), findHeaderValues(source))
+        ? mergeSpans(findQuotedKeyValues(source, 0), findCodeAssignments(source), findYamlValues(source), findHeaderValues(source), findTokenTails(source))
         : findQuotedKeyValues(source, 1),
     cue: KEY_CONTEXT_CUE,
+    jsonInsideString: true,
+};
+const READ_LINE_NUMBER = /[ \t]*\d+(?:\u2192|\t)/y;
+/** What a patch or a diff holds: in one, a line begins with `+`, `-` or a blank that is no part of the file. */
+const PATCH = /^(?:[ \t]*\d+(?:\u2192|\t))?(?:\*\*\* (?:Add|Update) File: |@@|diff --git )/m;
+/** Where the line that starts at `at` begins, behind its line number and, in a patch, its mark. */
+function lineStart(source, at, patch) {
+    READ_LINE_NUMBER.lastIndex = at;
+    const from = at + (READ_LINE_NUMBER.exec(source)?.[0].length ?? 0);
+    return patch && /[+\- ]/.test(source[from] ?? "") ? from + 1 : from;
+}
+/** The line that starts at `start`, and where the next one does (-1: there is none). */
+function lineAt(source, start, patch) {
+    const nl = source.indexOf("\n", start);
+    const end = nl === -1 ? source.length : nl;
+    const from = Math.min(end, lineStart(source, start, patch));
+    return { line: { from, to: source[end - 1] === "\r" ? Math.max(from, end - 1) : end }, next: nl === -1 ? -1 : nl + 1 };
+}
+function fileLines(source, patch) {
+    const lines = [];
+    for (let start = 0; start !== -1;) {
+        const { line, next } = lineAt(source, start, patch);
+        lines.push(line);
+        start = next;
+    }
+    return lines;
+}
+/** Where a word on a command line ends and its output goes to a file: `>>`, or `>` before a path. */
+const REDIRECT = />(?:>|(?=["']?(?:~|\$\{?\w+\}?|\.{0,2})\/))/;
+/** A value written in place of a secret: nothing, a redaction, a placeholder (`YOUR_TOKEN`, `your-password`) or a reference (`$X`, `a${X}b`, `%(x)s`). */
+const isPlaceholder = (value) => value.length === 0 ||
+    isRedactionToken(value) ||
+    NOT_A_SECRET_VALUE.test(value) ||
+    isShellReference(value, "bare") ||
+    value.includes("${") ||
+    /^%\([^()]*\)s$|^your[-_]/i.test(value) ||
+    (/^[A-Z][A-Z_]*$/.test(value) && /TOKEN|PASS|SECRET|KEY/.test(value));
+// --- `.ini` -----------------------------------------------------------------
+/** `[section]`, at the start of its line and alone on it. An indented one is code (`[name]` in a list). */
+const INI_SECTION = /^\[([^[\]]{1,200})\][ \t]*(?:[#;]|$)/;
+/** The sections of a `.pypirc` and a `.my.cnf` that hold a login. */
+const LOGIN_SECTION = /^(?:pypi|testpypi|client)$/;
+/** The line of a patch that names one of those files: the lines below it can stand under a section the patch doesn't show. */
+const LOGIN_FILE = /^(?:\*\*\* (?:Add|Update) File: |\+\+ ).{0,400}\.(?:pypirc|my\.cnf)$/;
+/** THE CUE: what ends a line that can be one of the two. A section is looked for from its `]`, which few texts hold at a line's end. */
+const INI_START = /\](?=[ \t]*(?:[#;\r\n]|$))(?<=(?:^|\n)(?:[ \t]*\d+(?:\u2192|\t))?[+\- ]?\[[^[\]\n]{1,200}\])|\.(?:pypirc|my\.cnf)(?=[\r\n]|$)/g;
+/** `name = value`, up to the value. A name with a dot is code (`self.password`). */
+const INI_OPTION = /^[ \t]*([A-Za-z_][A-Za-z0-9_-]{0,63})[ \t]*=[ \t]*(?=[^\s=])/;
+/** A line a section can hold: nothing, a comment, or a name alone or before `=` or `:`. Any other line ends it: under `[tool_result]` stands code. */
+const INI_BODY = /^[ \t]*(?:[#;]|$|@@|[A-Za-z0-9_.-]{1,100}[ \t]*(?:[=:]|$))/;
+/** `a.b2`, `a?.b2`, `a::b2`, `a->b2`, `a.b2()`, `a["b"]`: code. */
+const DOTTED_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\?\.|\.|::|->)[A-Za-z_$][A-Za-z0-9_$]*)+$/;
+const CALL_OR_ELEMENT = /^[A-Za-z_$][A-Za-z0-9_$.]*(?:\(.*\)|\[.*\]);?$/;
+/**
+ * In a section nobody knows, a value is a password only when it can't be a word of any language, code, a time or a name (`p1`, `token1`): a translation file
+ * has a `login` and a `password` under `[es]` too.
+ */
+const isPlainIniValue = (value) => !/[\p{N}\p{P}\p{S}]/u.test(value) || /^[!#&*|>@]|[;,]$/.test(value) || /^\d{1,2}(?::\d{2}){1,2}$/.test(value) || /^[A-Za-z_]\w{0,4}$/.test(value) || !redactsNamedValue("name", trailingCloser(value), true);
+/**
+ * The passwords of `name = value` lines: a bare value without a blank, under a section that is a login's. That is one with a known name, or one that names a
+ * user too. ⛔ Without a section nothing is taken: `password = Sha256Digest` is a line of code, and reads like any password.
+ */
+function findIniValues(source, patch) {
+    const spans = [];
+    const starts = new RegExp(INI_START.source, INI_START.flags);
+    for (let m = starts.exec(source); m !== null; m = starts.exec(source)) {
+        const { line: first, next } = lineAt(source, source.lastIndexOf("\n", m.index) + 1, patch());
+        starts.lastIndex = next === -1 ? source.length : next;
+        const text = source.slice(first.from, first.to);
+        const head = INI_SECTION.exec(text);
+        if (head === null && !LOGIN_FILE.test(text))
+            continue;
+        const known = head === null || LOGIN_SECTION.test(head[1]);
+        let user = false;
+        const held = [];
+        for (let at = next; at !== -1;) {
+            const { line, next: after } = lineAt(source, at, patch());
+            const body = source.slice(line.from, line.to);
+            if (!INI_BODY.test(body) || LOGIN_FILE.test(body))
+                break; // another section starts with `[`, which no line of this one does
+            starts.lastIndex = after === -1 ? source.length : after;
+            at = after;
+            const option = INI_OPTION.exec(body);
+            if (option === null)
+                continue;
+            const from = option[0].length;
+            const comment = body.slice(from).search(/[ \t][#;]/);
+            const value = body.slice(from, comment === -1 ? undefined : from + comment).trimEnd();
+            if (/\s|^["'`]/.test(value))
+                continue;
+            if (/^(?:user|username|login)$/i.test(option[1]))
+                user = true;
+            if (DOTTED_NAME.test(value) || CALL_OR_ELEMENT.test(value))
+                continue;
+            // a value of one character is a switch, a number is no token (`BYTES_PER_TOKEN = 4`), and the code rule reads what is quoted
+            if (keyArmOf(option[1]) !== "name" || value.length < 2 || (/token$/i.test(option[1]) && /^[\d_.]+$/.test(value)))
+                continue;
+            if (isPlaceholder(value) || isUrlValue(value) || isPathShaped(value, "name") || /^(?:\[.*\]|\{.*\})$/.test(value))
+                continue;
+            if (!known && isPlainIniValue(value))
+                continue;
+            held.push({ start: line.from + from, end: line.from + from + value.length, rule: "ini" });
+        }
+        if (known || user)
+            pushAll(spans, held);
+    }
+    return spans;
+}
+// --- kubeconfig ---------------------------------------------------------------
+/** `name:` of a YAML line, up to its value. Group 1: what the name stands behind, whose length is its depth. */
+const YAML_KEY = /^([ \t]*(?:-[ \t]+)*)([A-Za-z_][A-Za-z0-9_.-]{0,63})[ \t]*:(?=[ \t]|$)[ \t]*/;
+/** `client-key-data` and its `:`, in YAML or in JSON at any depth of escaping, up to the value. */
+const CLIENT_KEY_DATA = /client-key-data(?:\\{0,15}["'])?[ \t]{0,8}:[ \t]{0,8}(?:\\{0,15}["'])?/g;
+/** THE CUES of the two: the list, and a key written as a block. */
+const KUBECONFIG_USERS = /users[ \t]*:[ \t]*(?:[#\r\n]|$)/;
+const KEY_DATA_BLOCK = /client-key-data[ \t]*:[ \t]*[|>]/;
+/** A key in base64: 16 characters or more, in both cases (`DATA+OMITTED` is what `kubectl config view` prints). */
+const isKeyData = (value) => value.length >= 16 && /[a-z]/.test(value) && /[A-Z]/.test(value);
+/** Every `client-key-data` with its key right behind it. In JSON text too: there it is one string's, and the quoted-key rule gives up on a long key. */
+function findKeyData(source) {
+    const spans = [];
+    for (const m of source.matchAll(CLIENT_KEY_DATA)) {
+        const start = m.index + m[0].length;
+        const end = start + runLength(source, start, isBase64RunCode);
+        if (isKeyData(source.slice(start, end)))
+            spans.push({ start, end, rule: "kubeconfig" });
+    }
+    return spans;
+}
+/**
+ * A kubeconfig's other secrets. `client-key-data` written as a block, the lines below it. And any `token` right under the `user:` of an item with a name, in the
+ * list `users:` opens, over comments and empty lines.
+ */
+function findKubeconfigSecrets(source, lines) {
+    const spans = [];
+    let users = -1; // the depth of the open `users:`, of the dashes of its items, and of the `name:` of the item it stands at
+    let dashes = -1;
+    let item = -1;
+    let user = -1; // the depth of the open `user:`, and of the names right under it
+    let child = -1;
+    lines.forEach(({ from, to }, i) => {
+        const line = source.slice(from, to);
+        const key = YAML_KEY.exec(line);
+        if (key?.[2] === "client-key-data" && /^[|>]/.test(line.slice(key[0].length))) {
+            const rows = [];
+            for (let j = i + 1; j < lines.length; j += 1) {
+                const text = source.slice(lines[j].from, lines[j].to);
+                const row = text.trim();
+                if (row === "")
+                    continue;
+                const start = text.length - text.trimStart().length;
+                if (start <= key[1].length || runLength(row, 0, isBase64RunCode) < row.length)
+                    break;
+                rows.push({ start: lines[j].from + start, end: lines[j].from + start + row.length, rule: "kubeconfig" });
+            }
+            if (isKeyData(rows.map((row) => source.slice(row.start, row.end)).join("")))
+                pushAll(spans, rows);
+        }
+        if (/^[ \t]*(?:#|$)/.test(line))
+            return;
+        const depth = key === null ? line.length - line.trimStart().length : key[1].length;
+        if (depth <= user)
+            user = -1;
+        if (depth <= users)
+            users = -1;
+        if (key === null)
+            return;
+        const rest = line.slice(key[0].length);
+        const opens = /^(?:#|$)/.test(rest);
+        if (users === -1) {
+            if (key[2] === "users" && opens)
+                [users, dashes, item, user] = [depth, -1, -1, -1];
+            return;
+        }
+        if (user === -1) {
+            const dash = key[1].indexOf("-");
+            if (dash !== -1 && dashes === -1)
+                dashes = dash;
+            if (dash !== -1 && dash === dashes)
+                item = key[2] === "name" ? depth : -1;
+            else if (key[2] === "user" && opens && depth === item)
+                [user, child] = [depth, -1];
+            return;
+        }
+        if (child === -1)
+            child = depth;
+        if (key[2] !== "token" || depth !== child)
+            return;
+        // the value, without its quotes and the comment after it: what stands between the quotes can hold one too
+        const quote = /^["']/.exec(rest)?.[0] ?? "";
+        const comment = rest.search(quote === "" ? /[ \t]#/ : /["'][ \t]+#/);
+        const whole = (comment === -1 ? rest : rest.slice(0, comment + quote.length)).trimEnd();
+        const value = quote === "" ? whole : whole.slice(1, whole.lastIndexOf(quote));
+        if (/\s/.test(value) || isPlaceholder(value) || (quote === "" && /^[#|>&*!{[]/.test(value)))
+            return;
+        const start = from + key[0].length + quote.length;
+        spans.push({ start, end: start + value.length, rule: "kubeconfig" });
+    });
+    return spans;
+}
+// --- `.pgpass` ------------------------------------------------------------------
+/** What can stand before a row: a patch's mark, a `#`, and what grep prints before a line (`/home/x/.pgpass:12:`, `12:`). */
+const PGPASS_PREFIX = /[+-]?[ \t]*(?:#[ \t]*)?(?:[^\s:]{0,300}pgpass(?!word)[^\s:]{0,30}:(?:\d+:)?|\d{1,6}:(?=[A-Za-z*/]))?/iy;
+/** The file's name. `PGPASSWORD` is a variable. */
+const PGPASS_FILE = /pgpass(?!word)/i;
+/** THE CUE: a row from its port on: `:5432:database:user:p`. */
+const PGPASS_ROW = /:(?:\*|[1-9]\d{0,4}):(?=[A-Za-z_*\\])(?:\\.|[^\s"'`,:\\\u2192])+:(?=[A-Za-z_*\\])(?:\\.|[^\s"'`,:\\\u2192])+:(?=\S)/g;
+const PGPASS_HOST = /^(?:\*|[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*|\/[A-Za-z0-9_./-]*|(?:[0-9A-Fa-f.]|\\:)+)$/;
+/** A database or a user: a name, or `*`. The number of a column or the minutes of a time is neither. */
+const PGPASS_NAME = /^(?:\*|[A-Za-z_\\])/;
+const HEX_GROUP = /^[0-9A-Fa-f]{1,4}$/;
+/** What a log line or a compiler's message says in a database's place. */
+const LOG_LEVEL = /^(?:trace|debug|info|note|notice|warn|warning|error|fatal|critical)$/i;
+/** A file's name, which search output, a linter and a log print before a line's number. */
+const FILE_NAME = /\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|kt|swift|php|c|cc|cpp|cs|h|hpp|sh|sql|css|scss|html?|vue|svelte|xml|ya?ml|json|jsonl|toml|ini|cfg|conf|env|lock|tf|md|mdx|txt|log|out|csv|tsv)$/i;
+/**
+ * The password of the `.pgpass` row `[from, to)`, `host:port:database:user:password`, or null when it is none. `named`: the row's line or
+ * its text names the file. Lint output, logs and cache keys have five fields too. So the host is no file's name, and the port is a Postgres one or `*`, unless
+ * the line names the file, or the text does and the host reads like one.
+ */
+function pgpassPassword(source, from, to, named) {
+    const fields = [];
+    let start = from;
+    for (let at = from; fields.length < 4; at += 1) {
+        const c = source[at];
+        if (at >= to || /[\s"'`,\u2192]/.test(c))
+            return null;
+        if (c === ":") {
+            fields.push(source.slice(start, at));
+            start = at + 1;
+        }
+        else if (c === "\\")
+            at += 1; // a `:` or a `\` in a field stands behind one
+    }
+    const [host, port, database, user] = fields;
+    if (!PGPASS_HOST.test(host) || !/^(?:\*|[1-9]\d{0,4})$/.test(port) || !PGPASS_NAME.test(database) || !PGPASS_NAME.test(user))
+        return null;
+    const value = source.slice(start, to).trimEnd();
+    if (/^\s/.test(value) || isPlaceholder(value) || LOG_LEVEL.test(database) || FILE_NAME.test(host) || /^(?:\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2})/.test(value))
+        return null;
+    // a name of one word can be anything: a scope (`repo:*:read:user:alice`), a service in a log
+    const isHost = host === "*" || host === "localhost" || /[.\\/]/.test(host);
+    const isPort = /^(?:543\d|6432)$/.test(port) || (port === "*" && (isHost || !isIdentifierWord(value)));
+    if (named !== null)
+        return isPort || isHost || named === "line" ? { start, end: start + value.length, rule: "pgpass" } : null;
+    // an IPv6 address: its first group holds a digit, and a host named `db` does not
+    if (/\d/.test(host) && [host, database, user, value.split(":", 1)[0]].every((f) => HEX_GROUP.test(f)))
+        return null;
+    if (!isPort || value.length < 4 || /\s/.test(value) || /^[A-Z]{3,}$/.test(database) || /^[A-Z]{3,}$/.test(user))
+        return null;
+    return { start, end: start + value.length, rule: "pgpass" };
+}
+/** The passwords of `.pgpass` rows: a whole line, and on a line that names the file also a quoted or bare word (`echo "db:5432:…" >> ~/.pgpass`). */
+function findPgpassPasswords(source, patch) {
+    const spans = [];
+    let named;
+    const rows = new RegExp(PGPASS_ROW.source, PGPASS_ROW.flags);
+    for (let m = rows.exec(source); m !== null; m = rows.exec(source)) {
+        const { line: { from, to }, next } = lineAt(source, source.lastIndexOf("\n", m.index) + 1, patch());
+        rows.lastIndex = next === -1 ? source.length : next;
+        if (named === undefined)
+            named = PGPASS_FILE.test(source) ? "text" : null; // ⛔ once: `??=` would search the whole text again for every row
+        PGPASS_PREFIX.lastIndex = from;
+        const prefix = PGPASS_PREFIX.exec(source)?.[0] ?? "";
+        const row = pgpassPassword(source, Math.min(to, from + prefix.length), to, PGPASS_FILE.test(prefix) ? "line" : named);
+        if (row !== null)
+            spans.push(row);
+        else if (named !== null && PGPASS_FILE.test(source.slice(from, to))) {
+            for (const piece of source.slice(from, to).matchAll(/(["'])(.*?)\1|[^\s"']+/g)) {
+                let at = from + piece.index + (piece[1] === undefined ? 0 : 1);
+                const text = piece[2] ?? piece[0];
+                const redirect = piece[2] === undefined ? text.search(REDIRECT) : -1;
+                // `printf 'a:5432:…\nb:5432:…\n'` writes several rows
+                for (const part of (redirect === -1 ? text : text.slice(0, redirect)).split("\\n")) {
+                    const found = pgpassPassword(source, at, at + part.length, "line");
+                    if (found !== null)
+                        spans.push(found);
+                    at += part.length + 2;
+                }
+            }
+        }
+    }
+    return spans;
+}
+// --- `.netrc` -------------------------------------------------------------------
+/** Where a `.netrc` entry can start: `machine`, or `default`. The `n` before one can be a line break in a command's quotes (`printf 'machine a\nlogin b\n'`). */
+const NETRC_ENTRY = /(?:(?<![A-Za-z0-9_.$-])|(?<=\\n)|(?<=(?:^|\n)-))(?:machine|default)(?=\s|\\n)/g;
+/** THE CUES of an entry with a password. */
+const NETRC_PASSWORD = /password[\s\\]/;
+const NETRC_OPENS = /(?:machine|default)(?:\s|\\n)/;
+const NETRC_KEYWORD = /(?:machine|default|macdef|login|user|account|port|password)(?=\s|\\n|["'`]|$)/y;
+/** What stands before an entry that starts its line: nothing, or a line number, a patch's mark, blanks and a `#`. */
+const NETRC_LINE_START = /(?:^|\n)(?:[ \t]*\d+(?:\u2192|\t))?[+-]?[ \t]*(?:#[ \t]*)?$/;
+/** How much comment one gap between two words is read over: every entry of a long text can stand before the same comments. */
+const NETRC_COMMENT_LINES = 16;
+const NETRC_COMMENT_LENGTH = 1_000;
+/**
+ * The passwords of `.netrc` entries, `machine <host> login <name> password <password>`, on one line or on several, in any order, over comments. An entry is one
+ * when it names a login or its host has a dot or is `localhost`, and when its words end where an entry's do (`default login and password reset flow` is
+ * prose). A password that is a plain word counts only behind such a host or in an entry with a line for each name (`machine learning login page password
+ * policy`). Linear: the next entry is looked for past the last word read.
+ */
+function findNetrcPasswords(source, patch) {
+    const spans = [];
+    const entry = new RegExp(NETRC_ENTRY.source, NETRC_ENTRY.flags);
+    let quotes = ""; // what closes the quotes the entry stands in: there a `\n` is a line break
+    const breakAt = (i) => quotes !== "" && source[i] === "\\" && source[i + 1] === "n";
+    const redirectAt = (i) => source[i] === ">" && source.slice(i, i + 80).search(REDIRECT) === 0;
+    /** Past blanks and line breaks, and before a keyword past comments too. */
+    const gap = (from, comments) => {
+        let line = false;
+        let left = comments ? NETRC_COMMENT_LINES : 0;
+        for (let i = from;;) {
+            const c = source[i];
+            if (c === "\n") {
+                line = true;
+                i = lineStart(source, i + 1, patch);
+            }
+            else if (c === " " || c === "\t" || c === "\r")
+                i += 1;
+            else if (breakAt(i)) {
+                line = true;
+                i += 2;
+            }
+            else if (c === "#" && i > from && left > 0) {
+                left -= 1;
+                const comment = source.slice(i, i + NETRC_COMMENT_LENGTH);
+                const length = comment.indexOf("\n");
+                if (length === -1 && i + comment.length < source.length)
+                    return { at: i, line };
+                i += length === -1 ? comment.length : length;
+            }
+            else
+                return { at: i, line };
+        }
+    };
+    /** The word at `i`: in quotes, or to the next blank that no backslash stands before. */
+    const word = (i) => {
+        if (source[i] === '"' && !quotes.includes('"')) {
+            let j = i + 1;
+            while (j < source.length && source[j] !== '"' && source[j] !== "\n")
+                j += source[j] === "\\" ? 2 : 1;
+            if (source[j] === '"')
+                return { start: i + 1, end: j, next: j + 1 };
+        }
+        let j = i;
+        while (j < source.length && !/\s/.test(source[j]) && !quotes.includes(source[j]) && !breakAt(j) && !(quotes === "" && redirectAt(j)))
+            j += source[j] === "\\" && !/[\r\n]/.test(source[j + 1] ?? "\n") ? 2 : 1;
+        return { start: i, end: j, next: j };
+    };
+    const keywordAt = (i) => {
+        NETRC_KEYWORD.lastIndex = i;
+        return NETRC_KEYWORD.exec(source)?.[0];
+    };
+    let chained = -1; // where an entry follows one directly
+    for (let m = entry.exec(source); m !== null; m = entry.exec(source)) {
+        const before = source[m.index - 1] ?? "\n";
+        quotes = /["'`]/.test(before) ? before : source.slice(m.index - 2, m.index) === "\\n" ? "\"'`" : "";
+        const opens = quotes !== "" || m.index === chained || NETRC_LINE_START.test(source.slice(Math.max(0, m.index - 100), m.index));
+        let at = m.index + m[0].length;
+        const followed = chained;
+        let isEntry = false;
+        let isHost = false;
+        let rows = true; // each name begins a line
+        if (m[0] === "machine") {
+            const host = word(gap(at, false).at);
+            if (host.end === host.start)
+                continue;
+            at = host.next;
+            isHost = /[^.]\.[^.]|^localhost$/.test(source.slice(host.start, host.end));
+            isEntry = isHost;
+        }
+        else if (!opens)
+            continue;
+        const passwords = [];
+        let ended = false;
+        for (;;) {
+            const next = gap(at, true);
+            const key = next.at > at ? keywordAt(next.at) : undefined;
+            if (key === undefined || /^(?:machine|default|macdef)$/.test(key)) {
+                ended = key !== undefined || next.line || next.at >= source.length || quotes.includes(source[next.at]) || /[>|&;)]/.test(source[next.at]);
+                if (key !== undefined)
+                    chained = opens ? next.at : -1;
+                break;
+            }
+            rows &&= next.line;
+            const behind = gap(next.at + key.length, false);
+            const value = word(behind.at);
+            if (value.end === value.start || (behind.line && /^(?:machine|default)$/.test(keywordAt(behind.at) ?? ""))) {
+                ended = true;
+                break;
+            }
+            at = value.next;
+            const text = source.slice(value.start, value.end);
+            if (key === "login")
+                isEntry = true;
+            // in the middle of a line, or behind a `default` that no `machine` came before, a plain word after `password` reads as prose (`password reset?`)
+            const plainWord = isIdentifierWord(trailingCloser(text).replace(/[?!]{1,3}$/, ""));
+            if (key === "password" && !isPlaceholder(text) && (!plainWord || (opens && (isHost || (m[0] === "machine" && rows) || m.index === followed))))
+                passwords.push({ start: value.start, end: value.end, rule: "netrc" });
+        }
+        if (isEntry && ended)
+            pushAll(spans, passwords);
+        entry.lastIndex = Math.max(entry.lastIndex, at);
+    }
+    return spans;
+}
+const CREDENTIAL_FILE_CUE = new RegExp([INI_START, PGPASS_ROW, NETRC_PASSWORD, /client-key-data/, KUBECONFIG_USERS].map((cue) => cue.source).join("|"));
+/** The four readers, see the section's head. ⛔ Each runs only where its own cue stands: most texts hold none of these forms, and every string of a session comes by here. */
+export const CREDENTIAL_FILE_PATTERN = {
+    kind: "env",
+    regex: NETRC_ENTRY,
+    findMatches: (source, options) => {
+        if (options?.decoded !== true)
+            return source.includes("client-key-data") ? findKeyData(source) : [];
+        if (!CREDENTIAL_FILE_CUE.test(source))
+            return [];
+        const keyData = source.includes("client-key-data");
+        let known;
+        const patch = () => (known ??= PATCH.test(source));
+        const found = [findIniValues(source, patch), findPgpassPasswords(source, patch)];
+        if (keyData)
+            found.push(findKeyData(source));
+        if ((keyData && KEY_DATA_BLOCK.test(source)) || (source.includes("token") && KUBECONFIG_USERS.test(source)))
+            found.push(findKubeconfigSecrets(source, fileLines(source, patch())));
+        if (NETRC_PASSWORD.test(source) && NETRC_OPENS.test(source))
+            found.push(findNetrcPasswords(source, patch()));
+        return mergeSpans(...found).flatMap((span) => {
+            const end = endBehindToken(source, span.start, span.end);
+            return end === null ? [] : [{ ...span, end }];
+        });
+    },
+    cue: CREDENTIAL_FILE_CUE,
     jsonInsideString: true,
 };
 // ---------------------------------------------------------------------------
@@ -1701,6 +2181,55 @@ export const FLY_PATTERN = {
     cue: /FlyV1[ \t]+[A-Za-z0-9+/=_,]{32}|(?:fm1[ar]|fm2|fo1)_[A-Za-z0-9+/=_-]{32}/,
 };
 /**
+ * ⛔ The kinds of 2026-12-24 leave a record's JSON text alone and are found in its strings, after the older rules. In the JSON text they would come first, and
+ * of a longer password or bearer that begins like one of them the rest would stay (`Bearer hvs.….Rest`).
+ */
+const inStrings = (find) => (source, options) => options?.json === true ? [] : find(source);
+/** A PyPI (or TestPyPI) upload token: `pypi-` and a macaroon, whose first bytes are always `AgE` in base64url. */
+export const PYPI_PATTERN = {
+    kind: "pypi",
+    regex: /(?<![A-Za-z0-9_-])pypi-AgE[A-Za-z0-9_-]{20,}/g,
+    findMatches: inStrings((source) => findPrefixedRuns(source, /(?<![A-Za-z0-9_-])pypi-AgE/g, isTokenRunCode, 20)),
+    cue: /pypi-AgE[A-Za-z0-9_-]{20}/,
+};
+/** HashiCorp Vault tokens since 1.10: service, batch and recovery (`hvs.…`, `hvb.…`, `hvr.…`). The older `s.` + 24 characters reads like code and is not one here. */
+export const VAULT_PATTERN = {
+    kind: "vault",
+    regex: /(?<![A-Za-z0-9_.-])hv[sbr]\.[A-Za-z0-9_-]{20,}/g,
+    findMatches: inStrings((source) => findPrefixedRuns(source, /(?<![A-Za-z0-9_.-])hv[sbr]\./g, isTokenRunCode, 20)),
+    cue: /hv[sbr]\.[A-Za-z0-9_-]{20}/,
+};
+/** What stands in the middle of every Terraform token. */
+const TERRAFORM_MARK = ".atlasv1.";
+/**
+ * Terraform tokens, read from their mark: the run after it, and the letters and digits before it. ⛔ In JSON text an escape's letter stands right before a
+ * token on a new line (`\nAbCd…`), and it is no part of it: without the `n` the text is no longer JSON.
+ */
+function findTerraformTokens(source) {
+    const spans = [];
+    for (let mark = source.indexOf(TERRAFORM_MARK); mark !== -1; mark = source.indexOf(TERRAFORM_MARK, mark + 1)) {
+        const run = mark + TERRAFORM_MARK.length;
+        const end = run + runLength(source, run, isTokenRunCode);
+        if (end - run < 40)
+            continue;
+        let start = mark;
+        while (mark - start <= 25 && isAlnumCode(source.charCodeAt(start - 1)))
+            start -= 1;
+        if (source[start - 1] === "\\")
+            start += /^(?:u[0-9a-fA-F]{4}|[bfnrt]|)/.exec(source.slice(start, start + 5))[0].length;
+        if (mark - start >= 10 && mark - start <= 20)
+            spans.push({ start, end });
+    }
+    return spans;
+}
+/** A Terraform Cloud or Enterprise token: 14 characters (taken from 10 to 20), `.atlasv1.`, and 60 or more (taken from 40). */
+export const TERRAFORM_PATTERN = {
+    kind: "terraform",
+    regex: /(?<![A-Za-z0-9])[A-Za-z0-9]{10,20}\.atlasv1\.[A-Za-z0-9_-]{40,}/g,
+    findMatches: inStrings(findTerraformTokens),
+    cue: /\.atlasv1\.[A-Za-z0-9_-]{40}/,
+};
+/**
  * A bearer token: 16 or more characters of RFC 6750's token charset after `Bearer `, in any case, with or without the `Authorization:`
  * header name (`curl -H "Authorization: Bearer …"`, `bearer …`). Only the token is redacted, so the command still reads as written. A shell
  * reference (`$TOKEN`, `${TOKEN}`) is not in the charset and is never touched. A JWT bearer is already `[REDACTED:jwt]` by the time this runs.
@@ -1725,6 +2254,16 @@ function findBearerTokens(source) {
     for (let m = head.exec(source); m !== null; m = head.exec(source)) {
         const blanks = runLength(source, m.index + m[0].length, isBlank);
         const start = m.index + m[0].length + blanks;
+        TOKEN_HERE.lastIndex = start;
+        const marker = blanks > 0 && source[start] === "[" ? TOKEN_HERE.exec(source) : null;
+        if (marker !== null) {
+            // a token that begins like a provider's: that part is gone by now, and the rest goes too (`findTokenTails`)
+            const rest = start + marker[0].length;
+            const end = rest + runLength(source, rest, (c) => isToken(c) || c === 61);
+            if (/[A-Za-z0-9]/.test(source.slice(rest, end)))
+                spans.push({ start: rest, end, rule: "tail", replacement: "" });
+            continue;
+        }
         const run = runLength(source, start, isToken);
         if (blanks === 0 || run < 16)
             continue;
@@ -1955,6 +2494,11 @@ export const CANONICAL_PATTERNS = Object.freeze([
     AWS_SECRET_KEY_PATTERN,
     AZURE_KEY_PATTERN,
     AZURE_CONN_PATTERN,
+    // The kinds of 2026-12-24, after every older rule: what one of those takes (`Bearer hvs.…`, a password that begins with a token) is taken whole, as before.
+    PYPI_PATTERN,
+    VAULT_PATTERN,
+    TERRAFORM_PATTERN,
+    CREDENTIAL_FILE_PATTERN,
     // Structured PII (deterministic, self-gating filters). Appended AFTER the
     // secret patterns: the `[REDACTED:<kind>]` tokens emitted above contain no
     // 13–19-digit run and no `XXX-XX-XXXX`, so they never re-match here, and
@@ -1986,6 +2530,9 @@ export const SECRET_KINDS = Object.freeze([
     "huggingface",
     "sendgrid",
     "fly",
+    "pypi",
+    "vault",
+    "terraform",
 ]);
 /** Structured-PII kinds (for audit-counter zeroing). */
 export const PII_KINDS = Object.freeze(["credit_card", "ssn"]);

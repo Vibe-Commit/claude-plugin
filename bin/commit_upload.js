@@ -15,8 +15,11 @@
  * drifted version's extra field, a nested object) is not sent. The body is never logged or printed, and the only thing read back is a capped, validated JSON receipt.
  *
  * What leaves the outbox: a receipt that is exactly contract D4's grammar (one result per entry, each with the id of the entry at its position, `stored`, `duplicate` or `rejected`), a 400
- * (the batch is a client defect), a 403 `repository_excluded` (THIS identity's records of that repository only), and a record that still gets a 413 alone. Everything else stays: a receipt
- * that does not fit is no receipt at all, and nothing of the batch is deleted on one.
+ * `invalid_commits_request` (the server read the request and its envelope is wrong, so the batch is a client defect), a 403 `repository_excluded` (THIS identity's records of that
+ * repository only), and a record that still gets a 413 alone. Everything else stays: a receipt that does not fit is no receipt at all, and nothing of the batch is deleted on one.
+ *
+ * ⛔ **ANY OTHER 400 SAYS NOTHING ABOUT THE RECORDS.** An HTTP server answers a bare one when the request breaks off on the way, and the same bytes sent again are stored. It is `later`,
+ * with no count of its own: the repository backs off alone, and a record that is never taken ends at its own expiry.
  */
 import { noteGrantEpoch, queuedRecordStanding, readAccountState, writeAccountState } from "./consent.js";
 import { loadCredential } from "./credential.js";
@@ -31,6 +34,8 @@ export const MAX_OBSERVATIONS_PER_REQUEST = 16;
 /** The server refuses a body over 4 MiB (413); a batch is closed a little under it. */
 export const MAX_BODY_BYTES = 3.5 * 1024 * 1024;
 export const COMMITS_TIMEOUT_MS = 30_000;
+/** The one 400 that is about the request itself (contract D4): sent again, it is refused again. */
+const INVALID_COMMITS_REQUEST = "invalid_commits_request";
 const SHA = /^[0-9a-f]{40}$/;
 const HEX16 = /^[0-9a-f]{16}$/;
 const HEX32 = /^[0-9a-f]{32}$/;
@@ -285,7 +290,7 @@ async function send(cfg, credential, sendable, elapsed) {
         }
         if (res.status === 401)
             return { kind: "fatal", why: "rejected", elapsedMs: elapsed(), fingerprint: credentialFingerprint(credential) };
-        if (res.status === 400) {
+        if (res.status === 400 && errorCodeOf(await readCappedJson(res, controller.signal, MAX_ERROR_BODY_BYTES)) === INVALID_COMMITS_REQUEST) {
             removeObservations(paths);
             return { kind: "dropped", elapsedMs: elapsed(), count: paths.length, repo: next.repo };
         }

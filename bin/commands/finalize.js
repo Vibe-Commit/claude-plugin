@@ -61,7 +61,7 @@ import { loadSessionState, openTailForRepo, stuckForRepo } from "../state.js";
 import { renderErrorBlock, wrap } from "../term.js";
 import { notAGitRepoBlock, writeFailure, writeLines } from "./context.js";
 import { credentialProblem } from "./credential_problem.js";
-import { SEND_BUDGET_MS, closeSession, closeSpecOf } from "../close_session.js";
+import { SEND_BUDGET_MS, closeSession, closeSpecOf, observedIsolation } from "../close_session.js";
 /** A transcript modified this recently is a session still being written. */
 export const STILL_WRITING_MS = 5_000;
 // U6b (found by U8's C26): the check reads a FRESH `ctx.now()`. It used the `nowMs` taken when the verb started, BEFORE the wait for the session's writer
@@ -227,13 +227,15 @@ export async function resolveSessionTargets(env, sessionId, transcriptPath, know
         throw error;
     }
     const record = res.record;
+    const isolates = dialectIsolates(env.home, env.env, transcriptPath);
     const targets = res.targets.filter((target) => record.stopped[stopKeyOf(target)] === undefined);
     return {
         kind: "ok",
         targets,
         scan: Object.fromEntries(Object.entries(record.scan).map(([fileKey, cursor]) => [fileKey, cursor.offset])),
         record,
-        capRepos: dialectIsolates(env.home, env.env, transcriptPath),
+        isolates,
+        capRepos: isolates,
         heartbeat,
     };
 }
@@ -660,12 +662,14 @@ async function finalizeBody(ctx, argv, releases) {
             if (!resolved.capRepos && onlyWorkTree(resolved.record) !== projectKey)
                 return missing(FINALIZE.lastTurnUnplaced(sessionId));
             const own = resolved.targets.find((target) => target.worktrees.includes(projectKey) || target.ledgerKey === projectKey);
+            const redactionRoots = confinementRoots(keys);
             const manual = {
                 projectKey,
-                redactionRoots: confinementRoots(keys),
+                redactionRoots,
                 repoSlug: slugOf(),
                 worktrees: [projectKey],
                 allowNeverCaptured: false,
+                isolation: observedIsolation({ kind: "repo", ownRoots: redactionRoots, multi: onlyWorkTree(resolved.record) !== projectKey, calls: resolved.record.calls, folders: resolved.record.folders }, resolved.scan, resolved),
                 target: null,
             };
             specs = [

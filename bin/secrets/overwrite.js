@@ -79,10 +79,10 @@ class Text {
         for (const pattern of CANONICAL_PATTERNS) {
             const spans = spansOf(this.text, pattern, options);
             if (spans.length > 0)
-                this.replace(spans, pattern);
+                this.replace(spans, pattern, options.decoded === true);
         }
     }
-    replace(spans, pattern) {
+    replace(spans, pattern, decoded) {
         const tokens = spans.map((m) => m.replacement ?? pattern.replacement ?? `[REDACTED:${pattern.kind}]`);
         const grown = spans.reduce((n, m, i) => n + tokens[i].length - (m.end - m.start), 0);
         const from = new Int32Array(this.text.length + grown).fill(-1);
@@ -101,7 +101,7 @@ class Text {
         spans.forEach(({ start, end, rule }, i) => {
             copy(start);
             const secret = this.text.slice(start, end);
-            const filler = fill(secret, pattern, rule);
+            const filler = fill(secret, pattern, rule, decoded);
             // A match can begin on an escape's letter (the `n` of a newline before a key), which stays, as every character behind backslashes does.
             for (let k = this.text[start - 1] === "\\" ? 1 : 0; k < secret.length; k += 1)
                 if (filler[k] !== secret[k])
@@ -138,7 +138,8 @@ class Text {
                     this.put(start + at + 2 + h, hex[h]);
             }
             else
-                throw new Error("a filler is never written over an escaped character");
+                for (let r = 0; r < 2; r += 1)
+                    this.put(start + at + r, c); // a backslash, written as two characters
         });
     }
 }
@@ -384,15 +385,6 @@ export function overwriteSecrets(line) {
     }
     catch {
         return errorRecord(length);
-    }
-}
-/** A plain text (a session's name) with its secrets overwritten. Never throws. */
-export function overwriteSecretsInText(text) {
-    try {
-        return written(text, (write) => overwriteString(new Text(text, write), 0, "data"));
-    }
-    catch {
-        return "[REDACTED:scrub_error]";
     }
 }
 /** A span of transcript lines with its secrets overwritten, the same number of bytes in every line. */

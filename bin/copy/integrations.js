@@ -6,8 +6,8 @@
  */
 export const INTEGRATIONS = {
     // --- the notice (D232): what the bot can read and who receives it ---
-    noticeCopilot: (repos) => `GitHub Copilot will be able to read every conversation linked to ${repos}. A session that worked in several repositories is linked to each, so it can include prompts about the others. The text goes to GitHub and its model providers, which includes Copilot's coding agent. What Copilot writes on GitHub can be read by everyone who can read the pull request.`,
-    noticeCodeRabbit: (repos) => `CodeRabbit will be able to read every conversation linked to ${repos}. A session that worked in several repositories is linked to each, so it can include prompts about the others. The text goes to CodeRabbit and its model providers. What CodeRabbit writes on GitHub can be read by everyone who can read the pull request.`,
+    noticeCopilot: (repos) => `GitHub Copilot will be able to read every conversation linked to ${repos}. A session that worked in several repositories is linked to each, with everything it did in the others. The text goes to GitHub and its model providers, which includes Copilot's coding agent. What Copilot writes on GitHub can be read by everyone who can read the pull request.`,
+    noticeCodeRabbit: (repos) => `CodeRabbit will be able to read every conversation linked to ${repos}. A session that worked in several repositories is linked to each, with everything it did in the others. The text goes to CodeRabbit and its model providers. What CodeRabbit writes on GitHub can be read by everyone who can read the pull request.`,
     question: "Connect it? [y/N]",
     declined: "Nothing was connected.",
     // --- the list ---

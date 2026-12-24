@@ -39,7 +39,7 @@ import { SESSION_END_EVENT, settleDelayMs, settledSize } from "./hooks/session_e
 import { CAPTURE_NOT_APPROVED, credentialFingerprint } from "./post.js";
 import { sessionFileStem } from "./paths.js";
 import { promptBegins } from "./pending_bound.js";
-import { LockLostError, resolveTargets } from "./session_targets.js";
+import { LockLostError, dialectIsolates, resolveTargets } from "./session_targets.js";
 import { fileState, gapsOf, loadSessionState } from "./state.js";
 import { gitToplevel } from "./project.js";
 import { isRecordedCredential, otherAccountOf, uploadIdentity } from "./upload_account.js";
@@ -437,7 +437,7 @@ export function sealGuardAllows(cfg, transcript, from, size) {
 export async function closeForSeal(args) {
     const { cfg, target, resolution } = args;
     const scan = scannedOffsets(resolution.record.scan);
-    const spec = closeSpecOf(target, scan, { record: resolution.record, capRepos: false });
+    const spec = closeSpecOf(target, scan, { record: resolution.record, isolates: dialectIsolates(cfg.home, cfg.env, args.transcript), capRepos: false });
     const sentOffset = fileState(loadSessionState(cfg.home, { repoKey: target.ledgerKey, sessionId: args.sessionId }), "main").sentOffset;
     const eof = spec.sizeCap === undefined ? args.size : Math.max(sentOffset, Math.min(args.size, spec.sizeCap.main ?? 0));
     const transcriptAgent = agentForTranscript(cfg.home, cfg.env, args.transcript);

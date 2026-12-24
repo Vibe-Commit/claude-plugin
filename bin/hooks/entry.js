@@ -42,10 +42,10 @@ import { envCredentialToken, loadCredential } from "../credential.js";
 import { cliChatOf, signMainChat } from "../cursor_calls.js";
 import { EXIT } from "../exit.js";
 import { headRef, onceRepoSlug } from "../git.js";
+import { elsewhereLine, rememberElsewhere } from "../elsewhere_line.js";
 import { redactSpan, rulesForTranscript } from "../redact.js";
 import { carriedOver } from "../resume/carried_over.js";
-import { rememberSessionName, usableSessionName } from "../session_name.js";
-import { overwriteSecretsInSpan, overwriteSecretsInText } from "../secrets/overwrite.js";
+import { overwriteSecretsInSpan } from "../secrets/overwrite.js";
 import { authCommandFor, connectCommandFor, signInCommandFor } from "../install.js";
 import { installForWorkerTarget, installOnce, sessionStartPayload } from "./session_start.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, stickyBudget } from "../post.js";
@@ -1379,25 +1379,18 @@ function streamKeyOf(path) {
     return subagentFileKey(basename(path)) ?? "main";
 }
 /**
- * Read `[from, to)` of the transcript, REDACT it, and compress it.
+ * Read `[from, to)` of the transcript, blank what stays out of it (`redact.ts`), overwrite its secrets (`secrets/overwrite.ts`), and compress it.
  *
- * The path is already confined to the Claude Code transcript root by the caller
- * (`/cso` finding 1) — this function must never be handed one that is not.
- * Returns null on any failure, because a hook cannot report a read error.
+ * The path is already confined to the agents' transcript roots by the caller (`/cso` finding 1) — this function must never be handed one that is not.
+ * Returns null on any failure, because a hook cannot report a read error: the bytes are held and nothing is sent.
  *
  * ## The one chokepoint
  *
- * This is the single place transcript bytes become a request body, which is why
- * `CR-024d`'s redaction goes HERE and nowhere else — the same discipline
- * `post.ts` applies to `expose()`: one call site, greppable, reviewable. Any
- * future path that reads transcript bytes for upload must come through here or
- * it silently bypasses the confidentiality boundary.
+ * This is the single place transcript bytes become a request body. Any future path that reads transcript bytes for upload must come through here, or it
+ * sends secrets and recorded conversations as they are.
  *
- * `redactSpan` is length-preserving BY CONTRACT (see `redact.ts`), which the
- * server's offset accounting depends on — so the compressed body still covers
- * exactly `[from, to)`.
- *
- * SECRETS ARE OVERWRITTEN HERE TOO, after the redaction and under the same length rule (`secrets/overwrite.ts`): what this returns is what leaves.
+ * Both steps keep every line's length, which the server's offset accounting depends on: the frame holds exactly `[from, to)`, and after it, when some of
+ * its records are from elsewhere, the line that says which (`elsewhere_line.ts`).
  *
  * ## ⛔ The SCRUBBER is chosen HERE, from the path, and never from `ctx.agentId`
  *
@@ -1421,14 +1414,11 @@ function streamKeyOf(path) {
  * set is the ordinary main-clone case and behaves exactly as the old parameter
  * did.
  *
- * ## ⛔ `isolation` — what a TARGET's stream may contain beyond the path rule (any-folder capture)
+ * ## ⛔ `isolation` — whose copy this is (any-folder capture)
  *
- * R6 · R17. A session that worked in N granted repos uploads N copies, so the chokepoint also knows WHOSE copy it is cutting.
- * For a REPO target, a record whose `cwd` resolves inside a work tree other than the target's is withheld (length-preserving, the
- * same markers): another repo's commands and output must not reach this repo's readers. For a FOLDER target, anything inside a
- * git work tree nested in the folder is withheld (exclusion roots). Records run from the launch folder are kept in every copy;
- * that residual (prompts and prose from the parent folder) is stated in the README and the claims register. Absent: the
- * structured-path rule alone, exactly as before.
+ * R6 · R17. A session that worked in N granted repos uploads N copies, each of them whole. What differs is what each copy is credited with. For a REPO
+ * target, a record that ran in another work tree is labelled as from elsewhere; for a FOLDER target, anything inside a git work tree nested in the folder.
+ * Records run from the launch folder count for every copy. Absent: only the paths a record names are judged.
  *
  * EXPORTED for `connect`'s test capture (`CR-025`), which reads a transcript on
  * a path the hook never takes. It reuses this rather than opening one itself,
@@ -1436,7 +1426,7 @@ function streamKeyOf(path) {
  * exactly what the chokepoint note above warns about.
  */
 export function readSpan(path, from, to, projectRoots, home, env, 
-/** A-T4: the target's isolation (R17 record isolation for a repo, R6 exclusion roots for a folder). Absent: structured-path redaction only. */
+/** A-T4: the target's isolation (R17 for a repo, R6 exclusion roots for a folder). Absent: only the paths a record names are judged. */
 isolation, 
 /** The stream this file is. Default: derived from the path (Claude's `subagents/agent-<id>.jsonl`); a Codex delegated file is announced, not found by directory, so its caller says. */
 streamKey) {
@@ -1459,18 +1449,18 @@ streamKey) {
         // C42: a read that reaches past the scan cursor first observes whatever lies between the observed bytes and its start, then each record as it is cut.
         if (spec !== undefined)
             isolation?.past?.begin(spec, path, fileKey, from, to, over.held);
-        // Session names: the MAIN transcript's span remembers the name of each title record a multi-repository copy withholds (`session_name.ts`).
-        const names = {};
-        const baseScope = isolation === undefined || spec === undefined ? undefined : redactionScopeFor(isolation, spec.cwdKeys, { fileKey, trackCalls: spec.trackCalls === true, codex: spec.codexFolders === true });
-        const scope = 
-        // Not a spread: the scope's `multi` may be a getter that is read per record (a session that turns multi-repository mid-span).
-        baseScope !== undefined && fileKey === "main"
-            ? Object.defineProperties({ withheldName: (kind, name) => void (usableSessionName(name) ? (names[kind] = overwriteSecretsInText(name)) : undefined) }, Object.getOwnPropertyDescriptors(baseScope))
-            : baseScope;
+        const scope = isolation === undefined || spec === undefined ? undefined : redactionScopeFor(isolation, spec.cwdKeys, { fileKey, trackCalls: spec.trackCalls === true, codex: spec.codexFolders === true });
         const redacted = redactSpan(raw, projectRoots, rules, scope, start, planFolders(home, env), over.retold);
         isolation?.past?.end(fileKey, to);
-        const body = zstdCompressSync(overwriteSecretsInSpan(redacted.bytes.subarray(from - start)));
-        rememberSessionName(body, names);
+        // The label line counts the lines of what is SENT, so the lines read again before it are left out of the count.
+        let before = 0;
+        for (let at = raw.indexOf(0x0a); at !== -1 && at < from - start; at = raw.indexOf(0x0a, at + 1))
+            before += 1;
+        const label = elsewhereLine(redacted.elsewhere.map((line) => line - before).filter((line) => line >= 0));
+        const sent = overwriteSecretsInSpan(redacted.bytes.subarray(from - start));
+        const body = zstdCompressSync(label === null ? sent : Buffer.concat([sent, label]));
+        if (label !== null)
+            rememberElsewhere(body, label.length);
         return body;
     }
     catch {

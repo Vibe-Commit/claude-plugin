@@ -18,7 +18,7 @@
  *   4. otherwise the TURN FOLDER in force, the latest `session_meta` / `turn_context` cwd at or before the record in the SAME stream.
  *
  * The common failure the rules are built against: a record whose folder cannot actually be read must come out UNKNOWN, never as a KNOWN but wrong folder
- * (usually the turn folder), because UNKNOWN is withheld from a multi-repo copy and a wrong known folder is kept.
+ * (usually the turn folder), because UNKNOWN is labelled in a multi-repo copy and a wrong known folder is credited.
  *
  * Pure: no filesystem, no clock. The caller supplies the turn folder, the call table and the two maps, so the resolver's scan (which writes the checkpoint)
  * and the redactor (which reads it) share ONE definition of "where a record ran".
@@ -355,7 +355,7 @@ const TURN_EVENT_KINDS = new Set([
     "exited_review_mode",
 ]);
 /**
- * C48 (10): only a MEASURED record kind takes the turn folder. Everything else is UNKNOWN (kept in a single-repo copy, withheld in a multi-repo one), so a
+ * C48 (10): only a MEASURED record kind takes the turn folder. Everything else is UNKNOWN (labelled only in a multi-repo copy), so a
  * kind Codex adds later, a `compacted` summary of earlier turns (which can describe another repo's work), or an old-format item with no `payload` is never
  * placed by a guess. The kinds C40 (2) withholds from every copy (`world_state`, `additional_tools`, `entered_review_mode`, a user or developer message)
  * need no placing: nothing of theirs is sent.
@@ -413,7 +413,7 @@ function reviewFiles(record, turn) {
                     truncated = true;
                     return;
                 }
-                // The cap bounds the work: the 4,097th distinct path is not added, the walk stops, and the record is withheld whole.
+                // The cap bounds the work: the 4,097th distinct path is not added, the walk stops, and the record is labelled.
                 if (!out.has(file) && out.size >= 4096) {
                     truncated = true;
                     return;
@@ -428,8 +428,18 @@ function reviewFiles(record, turn) {
     walk(p, 0);
     return truncated ? null : [...out];
 }
-/** A "file" that lies inside no copy's tree: a record whose named files could not all be judged names it, so it is withheld from every copy. */
-export const UNJUDGED_FILE = "\u0000unjudged";
+/** A "file" that lies inside no copy's tree: a record whose named files could not all be judged names it, so it counts as from elsewhere in every copy. */
+export const UNJUDGED_FILE = "\u0000unplaced";
+/**
+ * The mark of a call that opens a recorded conversation (`redact.ts`, rule A): its record, its output and whatever polls it are blanked in every copy. It travels
+ * with the files, as `UNJUDGED_FILE` does.
+ *
+ * ⛔ The text is the ONE mark a client up to 0.26.1 has. That client writes it for a recorded conversation AND for whatever it couldn't judge, and nothing in its
+ * checkpoint tells the two apart, so whatever it left is blanked here. It blanks both marks itself (it knows neither as a file of any tree). So the two versions
+ * can take turns on one checkpoint, and what one adds to an entry of the other still says what it said. Never give this text to anything else.
+ */
+export const CONVERSATION_FILE = "\u0000unjudged";
+const isMark = (file) => file === UNJUDGED_FILE || file === CONVERSATION_FILE;
 // C75 (8): a call whose stored places (`paths` and `files`) alone pass the log budget is UNKNOWN (null), like one that names more than MAX_PLACED_FILES: it is never stored.
 const placed = (paths, files = [], inputFiles = []) => (bytesOf(paths) + bytesOf(files) > CALL_LOG_BUDGET_BYTES ? null : { paths, files, inputFiles });
 /**
@@ -467,7 +477,7 @@ export function placeCall(record, ctx) {
         const unique = [...new Set(files)];
         if (unique.length > MAX_PLACED_FILES)
             return null;
-        // C59 (2): an explicit working directory is an INPUT file (the scrub knows neither `working_directory` nor `command`): the command is withheld when the
+        // C59 (2): an explicit working directory is an INPUT file (the scrub knows neither `working_directory` nor `command`): the command is labelled when the
         // folder is outside the copy's tree (C48 (11) parity); its output stays the residual.
         return placed([...new Set([base, ...unique])], unique, dir !== undefined ? [base] : []);
     }
@@ -522,7 +532,7 @@ export function placeCall(record, ctx) {
             const unique = [...new Set(files)];
             if (unique.length > MAX_PLACED_FILES)
                 return null;
-            // C61 (1): an EXPLICIT working folder is an input file here too (`shell`'s `command` array is a key the scrub does not know): the call's text is withheld
+            // C61 (1): an EXPLICIT working folder is an input file here too (`shell`'s `command` array is a key the scrub does not know): the call is labelled
             // when the folder is outside the copy's tree. An absent `workdir` is the turn folder: no input file.
             return placed([...new Set([base, ...unique])], unique, args.workdir !== undefined ? [base] : []);
         }
@@ -557,7 +567,7 @@ export function readableOf(record, ctx) {
     const evidence = new Set();
     const files = new Set();
     const inputFiles = new Set();
-    // C54: wherever partial information would be lost (a cap, a path that cannot be resolved), the record carries UNJUDGED_FILE and is withheld from every copy.
+    // C54: wherever partial information would be lost (a cap, a path that cannot be resolved), the record carries UNJUDGED_FILE and is labelled in every copy.
     let unjudged = false;
     // C56 (10): a folder the call names that cannot be read is an UNRESOLVED candidate (a folder, not a file): the session is multi, the record is NOT unjudged.
     let incomplete = false;
@@ -567,8 +577,8 @@ export function readableOf(record, ctx) {
     };
     const done = () => {
         const over = evidence.size > MAX_READABLE || files.size > MAX_READABLE || inputFiles.size > MAX_READABLE;
-        const outFiles = [...files].slice(0, MAX_READABLE);
-        if (over || unjudged)
+        const outFiles = [...[...files].filter((file) => !isMark(file)).slice(0, MAX_READABLE), ...[...files].filter(isMark)];
+        if ((over || unjudged) && !files.has(UNJUDGED_FILE))
             outFiles.push(UNJUDGED_FILE);
         return { evidence: [...evidence].slice(0, MAX_READABLE), files: outFiles, inputFiles: [...inputFiles].slice(0, MAX_READABLE), ...(over || incomplete ? { overflow: true } : {}) };
     };
@@ -649,7 +659,7 @@ export function readableOf(record, ctx) {
                 for (const place of ctx.allSessions?.() ?? []) {
                     for (const file of place.files)
                         files.add(file);
-                    if (place.files.length > 0 && (place.unknown === true || place.files.includes(UNJUDGED_FILE)))
+                    if (place.files.length > 0 && (place.unknown === true || place.files.some(isMark)))
                         unjudged = true;
                 }
             }
@@ -697,7 +707,7 @@ export function callFolders(record, ctx) {
 /**
  * An `exec` program's folders: its whole-literal workdirs, the TURN folder always (a command with no `workdir` runs there), and the folders of every session
  * it polls. A program that holds a patch, a workdir that is not a whole literal, or a session id that is not a numeric literal naming a known session is
- * UNKNOWN. Its workdirs are also `inputFiles`: the program text is withheld when one lies outside the copy's tree.
+ * UNKNOWN. Its workdirs are also `inputFiles`: the call is labelled when one lies outside the copy's tree.
  */
 function programFolders(source, ctx) {
     if (source.includes(PATCH_BEGIN))
@@ -793,8 +803,8 @@ function idEntryText(entry) {
         total += Buffer.byteLength(learned.dir, "utf8") + DIR_OVERHEAD_BYTES;
     return total + storedBytes(entry.files ?? []) + storedBytes(entry.evidence ?? []);
 }
-/** The tombstone a collapse leaves: it withholds its polls and outputs, and stores one short mark. */
-const isCollapsed = (entry) => entry.tomb === true && entry.dirs.length === 0 && entry.evidence === undefined && entry.files?.length === 1 && entry.files[0] === UNJUDGED_FILE;
+/** The tombstone a collapse leaves: its polls and outputs are labelled, and it stores one short mark. */
+const isCollapsed = (entry) => entry.tomb === true && entry.dirs.length === 0 && entry.evidence === undefined && entry.files?.length === 1 && isMark(entry.files[0]);
 /** The most tombstones (evicted ids) a map keeps; past that the whole map is UNKNOWN from that offset (sticky). */
 export const MAX_ID_TOMBS = 4096;
 /** The map key that holds the "whole map is unknown from `unknownAt`" mark. */
@@ -871,8 +881,8 @@ export class IdMap extends Map {
         return was;
     }
     /**
-     * C75 (9): the map's byte budget. Past `ID_MAP_BUDGET_BYTES` of freeable text the OLDEST entry that stores any is collapsed to a tombstone whose only file is `UNJUDGED_FILE` (its
-     * polls and outputs are withheld from every copy), live entries first, then tombstones that kept files. A collapse loses evidence: the caller counts the session as multi (C54 (1)).
+     * C75 (9): the map's byte budget. Past `ID_MAP_BUDGET_BYTES` of freeable text the OLDEST entry that stores any is collapsed to a tombstone whose only file is a mark (its
+     * polls and outputs are labelled in every copy), live entries first, then tombstones that kept files. A collapse loses evidence: the caller counts the session as multi (C54 (1)).
      * C76: each step takes the oldest text-bearing entry from an index, so learning one id costs O(1) amortized whatever the map holds.
      */
     fit(at) {
@@ -893,9 +903,10 @@ export class IdMap extends Map {
     oldestText() {
         return this.liveTextOrder.oldest() ?? this.tombTextOrder.oldest();
     }
-    /** Store `id` as a tombstone that withholds its polls and outputs, whatever it held. */
-    collapse(id, at) {
-        this.put(id, { dirs: [], unknownAt: at, tomb: true, files: [UNJUDGED_FILE] });
+    /** Store `id` as a tombstone whose polls and outputs are labelled, whatever it held, and blanked when it held a recorded conversation. */
+    collapse(id, at, held = this.get(id)) {
+        const conversation = held?.files?.includes(CONVERSATION_FILE) === true || held?.dirs.some((learned) => learned.dir === CONVERSATION_FILE) === true;
+        this.put(id, { dirs: [], unknownAt: at, tomb: true, files: [conversation ? CONVERSATION_FILE : UNJUDGED_FILE] });
         this.collapsed = true;
     }
     /** Enforce the bounds after a learning at offset `at`. */
@@ -987,7 +998,7 @@ export function lookupIn(map, id, position) {
     if (map === undefined)
         return undefined;
     const all = map.get(ALL_UNKNOWN);
-    // C54: a whole-map mark lost every entry's files: whatever is polled from here on is unjudged (withheld from every copy).
+    // C54: a whole-map mark lost every entry's files: whatever is polled from here on is unjudged (labelled in every copy).
     if (all?.unknownAt !== undefined && (position === undefined || all.unknownAt < position))
         return { paths: [], files: [UNJUDGED_FILE], unknown: true };
     return lookupId(map.get(id), position);
@@ -1026,17 +1037,17 @@ export function lookupId(entry, position) {
     const live = position === undefined ? entry.dirs : entry.dirs.filter((learned) => learned.at < position);
     if (live.length === 0)
         return undefined;
-    // The guard's UNJUDGED mark (learned as a file, C59 (1)) is never a folder.
-    return { paths: live.map((learned) => learned.dir).filter((dir) => dir !== UNJUDGED_FILE), files: live.filter((learned) => learned.file === true).map((learned) => learned.dir) };
+    // A guard's mark (learned as a file, C59 (1)) is never a folder.
+    return { paths: live.map((learned) => learned.dir).filter((dir) => !isMark(dir)), files: live.filter((learned) => learned.file === true).map((learned) => learned.dir) };
 }
-/** A set union that never silently slices: past the bound the list gains UNJUDGED_FILE (the record is withheld from every copy). */
+/** A set union that never silently slices: past the bound the list gains UNJUDGED_FILE. A mark is never sliced off. */
 function unionCapped(a, b) {
     const all = [...new Set([...(a ?? []), ...(b ?? [])])];
     if (all.length === 0)
         return undefined;
     if (all.length <= MAX_ID_FOLDERS)
         return all;
-    return [...all.filter((value) => value !== UNJUDGED_FILE).slice(0, MAX_ID_FOLDERS), UNJUDGED_FILE];
+    return [...all.filter((value) => !isMark(value)).slice(0, MAX_ID_FOLDERS), ...new Set([...all.filter(isMark), UNJUDGED_FILE])];
 }
 function learnInto(map, id, call, at) {
     const previous = map.get(id);
@@ -1092,12 +1103,12 @@ function learnInto(map, id, call, at) {
         // The folders past the bound are dropped: any file among them goes with them, so the id is unjudged from here on.
         dirs.length = MAX_ID_FOLDERS;
         unknownAt = unknownAt ?? at;
-        files = unionCapped(files, [UNJUDGED_FILE]);
+        files = unionCapped(files, [...(call.files ?? []).filter(isMark), UNJUDGED_FILE]);
     }
     const learned = { dirs, ...(unknownAt === undefined ? {} : { unknownAt }), ...(files === undefined ? {} : { files }), ...(evidence === undefined ? {} : { evidence }) };
     // C75 (9): an entry that alone passes the map's budget is stored as the tombstone the budget would make of it.
     if (idEntryText(learned) > ID_MAP_BUDGET_BYTES)
-        map.collapse(id, at);
+        map.collapse(id, at, learned);
     else
         map.put(id, learned);
     map.bound(at);
@@ -1171,8 +1182,8 @@ function placeRecord(record, env) {
     // C50 (1): the files a record names (its call's files for an output, a review's) are judged whether or not it carries an own folder.
     const output = outputIdOf(record);
     if (output !== null) {
-        // The unjudged mark is the guard's (`outputGuard`); the placement only needs the real files for the folders it reports.
-        const files = env.callFiles(output).filter((file) => file !== UNJUDGED_FILE);
+        // The marks are the guard's (`outputGuard`); the placement only needs the real files for the folders it reports.
+        const files = env.callFiles(output).filter((file) => !isMark(file));
         if (own === null)
             return unknownWith(files);
         if (own !== undefined) {
@@ -1196,7 +1207,7 @@ function placeRecord(record, env) {
         return UNKNOWN;
     const turn = own ?? env.turnFolder();
     const files = reviewFiles(record, turn);
-    // C50 (2), amended: a truncated walk cannot vouch for the files it did not reach, and a file outside the tree is withheld in EVERY copy: so is the record,
+    // C50 (2), amended: a truncated walk cannot vouch for the files it did not reach, and a file outside the tree is labelled in EVERY copy: so is the record,
     // whether or not its folder is known (C52 (1)).
     if (files === null)
         return turn === null ? unknownWith([UNJUDGED_FILE]) : { dirs: [turn], files: [UNJUDGED_FILE] };
@@ -1287,8 +1298,8 @@ export function codexCallReadsConversation(record, turn, held) {
     const reads = codexCallNamesConversationFolder(record, turn) || (program !== null && loadsKept(program, held));
     return { reads, keeps: reads && program !== null ? keptBy(program) : [] };
 }
-/** The names a cell map holds. */
-const keptIn = (cell) => (name) => cell(name)?.files.includes(UNJUDGED_FILE) === true;
+/** The names a cell map holds: only a program that read a recorded conversation leaves one. */
+const keptIn = (cell) => (name) => cell(name)?.files.includes(CONVERSATION_FILE) === true;
 /**
  * C57 G1 + G2, for ANY call, placed or not: unreadable arguments, or a patch marker anywhere in the raw payload (arguments of any type serialized, input,
  * action) that the call's own patch rule did not read, name files nobody judged: the call, and with it its output, is unjudged.
@@ -1300,9 +1311,9 @@ function callGuard(record, turn, cell) {
     if (unreadableArguments(p))
         return [UNJUDGED_FILE];
     // RU2 (`conversation_files.ts`): a call whose input names the conversation folder reads a recorded conversation: the call, and with it its output, is
-    // withheld from every copy (the unjudged mark travels to the output through the call table, as the patch guard's does).
+    // blanked in every copy (the mark travels to the output through the call table, as the patch guard's does).
     if (codexCallReadsConversation(record, turn, keptIn(cell)).reads)
-        return [UNJUDGED_FILE];
+        return [CONVERSATION_FILE];
     // C58 (2): an `exec` program that names `apply_patch` ANYWHERE (a call, a comment) may build a patch the marker count cannot see (a JS-escaped or concatenated
     // marker): it is source text, so it is unjudged. (A fully computed name, `tools["apply" + "_patch"]`, is the stated residual.)
     if (p.type === "custom_tool_call" && p.name === "exec" && typeof p.input === "string" && p.input.includes("apply_patch"))
@@ -1369,7 +1380,7 @@ function callTextNamesConversationFolder(p, turn) {
         const dir = typeof action.working_directory === "string" ? resolveFrom(action.working_directory, turn) : turn;
         return callReachesConversationFolder({ command: action.command }, dir);
     }
-    // Arguments that are not JSON are read as text (the call guard already withholds them as unreadable; the redactor's in-span rule reads them too).
+    // Arguments that are not JSON are read as text (the call guard already labels them as unreadable; the redactor's in-span rule reads them too).
     const decoded = decodedArguments(p.arguments);
     if (inputNamesConversationFolder(decoded === undefined ? p.arguments : decoded, NO_KEYS, NO_KEYS, isPatch, tool))
         return true;
@@ -1440,9 +1451,9 @@ function decodedArguments(value) {
 }
 /** C57 G1 for a record kind nobody measured (UNKNOWN): a patch it carries names files nobody judged. */
 function unmeasuredGuard(record, turn = null) {
-    // RU2: a command event that names the conversation folder carries that command's output: withheld from every copy.
+    // RU2: a command event that names the conversation folder carries that command's output: blanked in every copy.
     if (codexEventNamesConversationFolder(record, turn))
-        return [UNJUDGED_FILE];
+        return [CONVERSATION_FILE];
     if (record.type === "session_meta" || record.type === "turn_context" || takesTurnFolder(record))
         return [];
     return (JSON.stringify(record) ?? "").includes(PATCH_BEGIN) ? [UNJUDGED_FILE] : [];
@@ -1451,13 +1462,17 @@ function unmeasuredGuard(record, turn = null) {
 const UNKNOWN_CALL = { tool: "", paths: [] };
 /** C56 (1): a call whose files were lost (it was evicted from a bounded table, or its entry is gone): its output and the ids it started are unjudged. */
 export const DROPPED_CALL = { tool: "", paths: [], files: [UNJUDGED_FILE] };
+/** What a program that read a recorded conversation kept (`KEPT`). */
+const KEPT_CONVERSATION = { tool: "", paths: [], files: [CONVERSATION_FILE] };
 /**
  * C62 (3): a call that opens an id ALREADY KNOWN in its stream (still open, closed, dropped, or in the checkpoint) POISONS it: from that call on the id's entry
- * carries the unjudged mark and `named`, so the repeated call, every later output with the id and every id learned from such an output are withheld from
+ * carries the unjudged mark and `named`, so the repeated call, every later output with the id and every id learned from such an output are labelled in
  * every copy. ONE function, shared by the checkpoint fold and `CodexTracker`, so the two views agree.
+ * `other`: the other call with the id. ⛔ Whichever of the two opened a recorded conversation, an output with the id can be its.
  */
-export function poisonRepeated(info) {
-    return { ...info, files: [...new Set([...(info.files ?? []), UNJUDGED_FILE])], named: true };
+export function poisonRepeated(info, other) {
+    const conversation = other?.files?.includes(CONVERSATION_FILE) === true ? [CONVERSATION_FILE] : [];
+    return { ...info, files: [...new Set([...(info.files ?? []), ...conversation, UNJUDGED_FILE])], named: true };
 }
 /** The call carried files or evidence (so evicting it loses something). */
 export function carriesNames(info) {
@@ -1596,10 +1611,10 @@ export class CodexTracker {
             const evidence = partial !== null && partial.evidence.length > 0 ? partial.evidence : undefined;
             const base = { tool, paths, ...(files === undefined ? {} : { files }), ...(evidence === undefined ? {} : { evidence }) };
             // C62 (3): a repeated id is poisoned, before it is registered (the same function the checkpoint fold uses).
-            const info = this.repeated(id) ? poisonRepeated(base) : base;
+            const info = this.repeated(id) ? poisonRepeated(base, this.callInfo(id)) : base;
             this.register(id, info);
             for (const name of codexCallReadsConversation(record, callCtx.turn, keptIn(callCtx.cell)).keeps)
-                learnInto(this.cells, name, DROPPED_CALL, at);
+                learnInto(this.cells, name, KEPT_CONVERSATION, at);
             return {
                 open: { id, tool, paths, ...(info.files === undefined ? {} : { files: [...info.files] }), ...(evidence === undefined ? {} : { evidence }), ...(partial?.overflow === true ? { overflow: true } : {}) },
                 unknown: placed_ === null,
@@ -1617,7 +1632,7 @@ export class CodexTracker {
                 // C56 (1) / C63 (1): the tool of a dropped call is lost, and the tool of a POISONED id (a repeated call id) is whichever call the table happened to keep: an
                 // output whose call carries the unjudged mark is read by EVERY announcement rule (the exec_command / write_stdin header, an exec program's session_id
                 // field, the cell header), so a process it started is learned as UNJUDGED whatever tool announced it.
-                const unjudged = call === UNKNOWN_CALL || call === DROPPED_CALL || (call.files ?? []).includes(UNJUDGED_FILE);
+                const unjudged = call === UNKNOWN_CALL || call === DROPPED_CALL || (call.files ?? []).some(isMark);
                 const learned = unjudged ? mergeLearned(learnFromOutput("exec_command", text), learnFromOutput("exec", text)) : learnFromOutput(call.tool, text);
                 for (const session of learned.sessions)
                     learnInto(this.sessions, session, call, at);

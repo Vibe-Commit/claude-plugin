@@ -26,10 +26,13 @@ import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionL
 /**
  * The line format this build writes; it reads every version up to it. A reader sees a NEWER `v` as a stop sign, never as garbage (§3.14).
  *
- * 2 has the fields of 1. It says that the line needs a worker that knows which part of a continued session is not sent (`resume/carried_over.ts`, 0.26.0):
- * a worker of an older build can outlive the update by up to an hour, and would send that part. It stops at such a line instead.
+ * 2 and 3 have the fields of 1. A worker of an older build can outlive the update by up to an hour, so each says what the line needs of its worker, and one
+ * that doesn't know it stops there:
+ *  - 2 (0.26.0): it knows which part of a continued session is not sent (`resume/carried_over.ts`). An older one would send that part.
+ *  - 3 (0.27.0): it sends what happened in other places too, with a label, and overwrites more kinds of secrets. What an older one blanks is lost to the
+ *    record for good, and it would send those secrets. ⛔ A version that goes back to blanking keeps 3.
  */
-export const FIRING_VERSION = 2;
+export const FIRING_VERSION = 3;
 /** A line longer than this is not written: a firing is ~300 bytes, and one `O_APPEND` write of a small buffer is what keeps hooks lock-free. */
 export const MAX_FIRING_BYTES = 32 * 1024;
 /** After this many uncaught throws on one firing, the worker skips it. A firing only sets an EOF, so the next one still covers its bytes. */
