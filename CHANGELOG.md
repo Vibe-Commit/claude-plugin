@@ -2,6 +2,26 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.16]
+
+### Changed
+
+- **The bundled client is capture 0.27.0. Nothing in a session is hidden any more except secrets.** Files Claude Code opens outside the
+  repository, and work a session does in another repository (one where capture is off included), were blanked on your machine before upload.
+  They are now uploaded with the session. Everyone who can read a repository's sessions sees all of a session that touched it.
+- **What counts for a repository doesn't change.** The client marks the records from elsewhere, and VibeCommit links no commit, edit or other
+  work from them.
+- **More secrets are overwritten before upload:** PyPI, Vault and Terraform tokens, and the passwords and keys in `.netrc`, `.pgpass`, `.ini`
+  files such as `.pypirc`, and a kubeconfig. It is still a list of patterns: a secret it has no pattern for is uploaded.
+- **Two things still stay out:** a conversation VibeCommit already recorded, when `vibecommit resume` or `resume_session` loads it or Claude
+  opens the file that `vibecommit read` wrote, and Claude Code's internal records, such as the summary it writes when it compacts a
+  conversation.
+- A 400 from the server no longer deletes the records of your commits, unless the server says that the request itself is invalid. They stay
+  queued for up to 14 days.
+- What is already uploaded keeps its blanks. What a running session had not uploaded before the update goes out under the new rules, and a
+  repository that gets its first copy of a session after the update receives it from the beginning, earlier work elsewhere included.
+- If the npm package is installed on the same computer, update it too.
+
 ## [1.1.15]
 
 ### Changed
