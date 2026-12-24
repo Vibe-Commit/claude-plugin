@@ -12,17 +12,18 @@ import { chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSyn
 import { dirname, join, relative } from "node:path";
 import { CLAUDE_NAME_LIMIT, encodeProjectPath } from "../agents/claude_code.js";
 import { codexThreadIdOf } from "../agents/codex_cli.js";
+import { encodePiFolder } from "../agents/pi.js";
 import { readEntries } from "../agents/session_listing.js";
 import { AGENT_NAMES } from "../copy/history_tools.js";
 import { RESUME } from "../copy/resume.js";
-import { codexTranscriptRoot, rootDir, transcriptRoot } from "../paths.js";
+import { codexTranscriptRoot, piFlatSessions, piTranscriptRoot, rootDir, transcriptRoot } from "../paths.js";
 import { carriedOver } from "./carried_over.js";
 import { importIntoCodex } from "./codex_import.js";
 import { cursorStorePath, writeCursorStore } from "./cursor_store.js";
 import { endLine, newCode, openingLine, startLine } from "./marker.js";
-import { claudeSessionFile } from "./session_file.js";
+import { claudeSessionFile, piSessionFile } from "./session_file.js";
 /** The command line program of each agent. */
-export const PROGRAMS = { "claude-code": "claude", "codex-cli": "codex", cursor: "cursor-agent", antigravity: "agy" };
+export const PROGRAMS = { "claude-code": "claude", "codex-cli": "codex", cursor: "cursor-agent", antigravity: "agy", pi: "pi" };
 /**
  * ⛔ OFF until a real run shows what Cursor writes into its own transcript, the file capture uploads, for a session it was given: one that repeats the old
  * messages without both marker lines would send them again. Tried once, 2026-12-23: Cursor opened the store, and its usage limit refused the turn before
@@ -33,12 +34,12 @@ const CURSOR_LOADS = false;
 const LEFT_BEHIND_MS = 60 * 60 * 1000;
 export async function load(given) {
     const program = PROGRAMS[given.agent];
-    const native = given.agent === "claude-code" ? intoClaude : given.agent === "codex-cli" ? intoCodex : given.agent === "cursor" && CURSOR_LOADS ? intoCursor : null;
+    const native = NATIVE[given.agent];
     if (native !== null && given.messages.length > 0) {
         try {
-            const id = await inWorkFolder(given, native);
-            if (id !== null)
-                return { loaded: true, program, args: given.agent === "codex-cli" ? ["resume", id] : ["--resume", id] };
+            const args = await inWorkFolder(given, native);
+            if (args !== null)
+                return { loaded: true, program, args };
         }
         catch {
             // A disk that is full, a folder that can't be written: the agent can still read the conversation through its tools.
@@ -62,44 +63,62 @@ async function inWorkFolder(given, native) {
     }
     const work = mkdtempSync(join(parent, "load-"));
     try {
-        const cwd = realpathSync(given.cwd);
-        const folder = encodeProjectPath(cwd);
-        // Claude Code cuts a longer name and adds a hash of its own, which can't be made here
-        if (folder.length > CLAUDE_NAME_LIMIT)
-            return null;
-        const sessionId = randomUUID();
-        const file = join(work, ".claude", "projects", folder, `${sessionId}.jsonl`);
-        mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
         const text = { start: startLine(given.conversation, code), messages: given.messages, end: endLine(code) };
-        writeFileSync(file, claudeSessionFile(text, { sessionId, cwd, atMs: given.nowMs }), { mode: 0o600 });
-        return await native(given, { work, folder, file, text, sessionId, cwd });
+        return await native(given, { work, text, sessionId: randomUUID(), cwd: realpathSync(given.cwd) });
     }
     finally {
         rmSync(work, { recursive: true, force: true });
     }
 }
-async function intoClaude(given, made) {
-    if (!heldWhole(given, made.file))
+/** Claude Code's file, in the work folder as in a home: Codex's importer looks for it there. Null when Claude Code has no place for it. */
+function claudeFile(given, made) {
+    const folder = encodeProjectPath(made.cwd);
+    // Claude Code cuts a longer name and adds a hash of its own, which can't be made here
+    if (folder.length > CLAUDE_NAME_LIMIT)
+        return null;
+    const file = join(made.work, ".claude", "projects", folder, `${made.sessionId}.jsonl`);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, claudeSessionFile(made.text, { sessionId: made.sessionId, cwd: made.cwd, atMs: given.nowMs }), { mode: 0o600 });
+    return { folder, file };
+}
+const intoClaude = async (given, made) => {
+    const at = claudeFile(given, made);
+    if (at === null || !heldWhole(given, at.file))
         return null;
     // A name of its own, never the old session's: it goes with what the person does next, so it is recorded.
-    writeFileSync(made.file, `${JSON.stringify({ type: "custom-title", customTitle: titleOf(given), sessionId: made.sessionId })}\n`, { flag: "a" });
-    put(made.file, join(transcriptRoot(given.home, given.env), made.folder, `${made.sessionId}.jsonl`));
-    return made.sessionId;
-}
-async function intoCodex(given, made) {
-    const imported = await importIntoCodex({ program: given.program, path: given.env.PATH, home: made.work, file: made.file, cwd: made.cwd, title: titleOf(given) });
+    writeFileSync(at.file, `${JSON.stringify({ type: "custom-title", customTitle: titleOf(given), sessionId: made.sessionId })}\n`, { flag: "a" });
+    put(at.file, join(transcriptRoot(given.home, given.env), at.folder, `${made.sessionId}.jsonl`));
+    return ["--resume", made.sessionId];
+};
+const intoCodex = async (given, made) => {
+    const at = claudeFile(given, made);
+    const imported = at === null ? null : await importIntoCodex({ program: given.program, path: given.env.PATH, home: made.work, file: at.file, cwd: made.cwd, title: titleOf(given) });
     if (imported === null || !heldWhole(given, imported.rollout))
         return null;
     const id = codexThreadIdOf(imported.rollout);
     if (id === null)
         return null;
     put(imported.rollout, join(dirname(codexTranscriptRoot(given.home, given.env)), relative(imported.codexHome, imported.rollout)));
-    return id;
-}
-async function intoCursor(given, made) {
+    return ["resume", id];
+};
+const intoCursor = async (given, made) => {
     writeCursorStore(cursorStorePath(given.home, made.cwd, made.sessionId), made.text, { id: made.sessionId, title: titleOf(given), atMs: given.nowMs });
-    return made.sessionId;
-}
+    return ["--resume", made.sessionId];
+};
+/** Opened by its whole path: Pi looks for an id where its own settings point, which can be another folder. */
+const intoPi = async (given, made) => {
+    const name = `${new Date(given.nowMs).toISOString().replaceAll(":", "-").replaceAll(".", "-")}_${made.sessionId}.jsonl`;
+    const file = join(made.work, name);
+    writeFileSync(file, piSessionFile(made.text, { sessionId: made.sessionId, cwd: made.cwd, atMs: given.nowMs, title: titleOf(given) }), { mode: 0o600 });
+    if (!heldWhole(given, file))
+        return null;
+    const store = piTranscriptRoot(given.home, given.env);
+    const place = join(store, ...(piFlatSessions(given.home, given.env) === null ? [`--${encodePiFolder(made.cwd)}--`] : []), name);
+    put(file, place);
+    return ["--session", place];
+};
+/** How a session is loaded into each agent; null for one that starts with a first message. */
+const NATIVE = { "claude-code": intoClaude, "codex-cli": intoCodex, cursor: CURSOR_LOADS ? intoCursor : null, antigravity: null, pi: intoPi };
 const titleOf = (given) => RESUME.title(AGENT_NAMES[given.from] ?? "another agent");
 /** Where a record says it ran. Such a field can equal something said in the conversation (the output of `pwd`), and it is no piece of it. */
 const FOLDER_KEYS = new Set(["cwd", "workdir", "workspace_roots", "writable_roots"]);

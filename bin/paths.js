@@ -322,6 +322,10 @@ export function sessionFiringsPath(home, sessionId) {
 export function sessionFiringsCursorPath(home, sessionId) {
     return join(targetsDir(home), `${sanitise(sessionId)}.firings.cursor`);
 }
+/** One thing that is kept about a Pi session (`agents/pi_held.ts`), beside its target record. */
+export function piFactPath(home, sessionId, fact) {
+    return join(targetsDir(home), `${sanitise(sessionId)}.pi-${fact}`);
+}
 /** U5 — the machine-wide upload worker's lock for ONE identity (`identity.ts`). Beside the session records; neither a `.targets` nor a `.json`; the status file is `.status` for the same reason. */
 export function uploaderLockPath(home, identity) {
     return join(targetsDir(home), `uploader.${identity.slice(0, 32)}.lock`);
@@ -559,6 +563,45 @@ export function isAntigravityTranscript(root, path) {
         return false;
     const segments = realPath.slice(realRoot.length + 1).split(sep);
     return segments.length === 6 && ANTIGRAVITY_APPS.includes(segments[0] ?? "");
+}
+/**
+ * A folder one of Pi's environment variables names, or null. Pi expands a leading `~` itself, and resolves a relative path in whatever folder it
+ * runs in, which nothing here can know: such a value counts as not set.
+ */
+export function piFolder(home, value) {
+    const path = value === "~" ? home : value?.startsWith("~/") === true ? join(home, value.slice(2)) : (value ?? "");
+    return isAbsolute(path) ? path : null;
+}
+/** Pi's own folder: `~/.pi/agent`, or where `PI_CODING_AGENT_DIR` moved it. Its sign-in files are directly in it, one level above the sessions. */
+export function piAgentDir(home, env) {
+    return piFolder(home, env.PI_CODING_AGENT_DIR) ?? join(home, ".pi", "agent");
+}
+/** The folder `PI_CODING_AGENT_SESSION_DIR` names, or null. Every project's sessions lie directly in it, without a folder per project. */
+export function piFlatSessions(home, env) {
+    return piFolder(home, env.PI_CODING_AGENT_SESSION_DIR);
+}
+export function piTranscriptRoot(home, env) {
+    return piFlatSessions(home, env) ?? join(piAgentDir(home, env), "sessions");
+}
+/** `<when it began>_<session id>.jsonl`. An id somebody chose (`pi --session-id`) can be the same in two projects, so only Pi's own form counts. */
+const PI_FILE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/;
+/** The session id in a Pi session file's name, or null when the name is not one Pi gives. */
+export function piSessionOf(path) {
+    return PI_FILE.exec(basename(path))?.[1] ?? null;
+}
+/**
+ * Is `path` one of Pi's sessions? By its name, and by where it lies once links are resolved: in a folder `--<project>--` of the store, or directly in the
+ * store when the environment moved it.
+ */
+export function isPiTranscript(root, path) {
+    if (!isInside(root, path))
+        return false;
+    const realRoot = physicalPath(root, "fail");
+    const realPath = physicalPath(path, "fail");
+    if (realRoot === null || realPath === null || piSessionOf(realPath) === null)
+        return false;
+    const segments = realPath.slice(realRoot.length + 1).split(sep);
+    return segments.length === 1 || (segments.length === 2 && /^--.*--$/.test(segments[0] ?? ""));
 }
 /**
  * Where Claude Code writes DELEGATED work — `CR-124`, D76.
@@ -935,5 +978,9 @@ export function cursorHooksPath(home) {
 /** The file Antigravity's documentation names for hooks that run in every project. */
 export function antigravityHooksPath(home) {
     return join(antigravityRoot(home), "config", "hooks.json");
+}
+/** The add-on `connect` puts into Pi. The folder `extensions` may not exist yet. */
+export function piAddonPath(home, env) {
+    return join(piAgentDir(home, env), "extensions", "vibecommit.js");
 }
 //# sourceMappingURL=paths.js.map

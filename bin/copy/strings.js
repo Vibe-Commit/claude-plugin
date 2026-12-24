@@ -24,7 +24,7 @@ import { INGEST_TOKEN_PREFIX } from "../credential.js";
 /** `--help` copy. The `why` line is verbatim-approved (D61 §PS6) — do not reword. */
 export const HELP = {
     usage: "vibecommit <command> [options]",
-    tagline: "Record coding-agent sessions (Claude Code, Codex, Cursor, Antigravity) against the commits they produced.",
+    tagline: "Record coding-agent sessions (Claude Code, Codex, Cursor, Antigravity, Pi) against the commits they produced.",
     /**
      * PR-A T14 (plan 4.3): the one-line descriptions the TOP-LEVEL help lists. `commands` below stays the full sentence each
      * verb's own `--help` opens with. `off` and `auth` keep today's meanings until PR-B and PR-C (ENG-7).
@@ -74,7 +74,7 @@ export const HELP = {
         why: "Show the recorded conversations behind the commits that changed a line or a range of lines.",
         // DRAFT copy (PR-a, the file lane; plan section 2.6).
         read: "Write a recorded conversation to a file in this workspace, so an agent can search it and read one turn at a time. The folder is never committed.",
-        resume: "Go on with a recorded session in Claude Code, Codex, Cursor or Antigravity, on any computer you are signed in on. With no conversation it lists the recent ones of this repository to pick from. Run by an agent, or with no terminal, it takes the newest one that isn't running and prints the command that opens it.",
+        resume: "Go on with a recorded session in Claude Code, Codex, Cursor, Antigravity or Pi, on any computer you are signed in on. With no conversation it lists the recent ones of this repository to pick from. Run by an agent, or with no terminal, it takes the newest one that isn't running and prints the command that opens it.",
         // FB4 (review finding 7, plan 4.3): the approved text. The coverage is the whole repository, so no window is named (4.16).
         report: "Show this repository's capture coverage.",
         erase: "Erase a recorded session: its text and its title. In a terminal it asks first and deletes at once. Run by an agent, or with no terminal, it hides the session at once and deletes it 24 hours later, and until then it can be cancelled. The copy of the session on this computer is not touched.",
@@ -96,7 +96,7 @@ export const HELP = {
         connect: {
             usage: "vibecommit connect [owner/repo | owner/ | .]... [--agents <list>] [--github <account>] [--device] [--sign-in] [--no-backfill] [--typed]",
             options: [
-                ["--agents", "The agents that get VibeCommit's history tools: claude-code, codex, cursor, antigravity, or several with commas. They can read every session you can read."],
+                ["--agents", "The agents that get VibeCommit's history tools: claude-code, codex, cursor, antigravity, pi, or several with commas. They can read every session you can read."],
                 ["--github", "The GitHub account to sign in as. A machine signed in as another one switches to it."],
                 ["--device", "Sign in with a code approved on another device, for a machine with no browser."],
                 // T7 (4.9, DX-12 as amended by ENG-16): the amended line. DX-12's own "Send nothing written before this run" overclaimed (a session
@@ -225,7 +225,7 @@ export const HELP = {
         },
         resume: {
             usage: "vibecommit resume [<conversation>] [--in <agent>]",
-            options: [["--in", "The agent to go on in: claude-code, codex, cursor or antigravity. Default: it asks, or takes the agent that runs it."]],
+            options: [["--in", "The agent to go on in: claude-code, codex, cursor, antigravity or pi. Default: it asks, or takes the agent that runs it."]],
             exits: [
                 ["0", "The session was opened, or the command that opens it was printed."],
                 ["1", "Failed, or stopped at the read limit. The same command goes on."],
@@ -1040,6 +1040,9 @@ export const AGENT_HOOKS = {
     // until the user says so. Claiming success without it would ship exactly the
     // false install claim this unit exists to delete.
     codexTrust: "Codex asks you to trust new hooks the next time it starts — until you do, it will not run them.",
+    /** Under the table when Pi's add-on was written this run: a Pi that is open doesn't have it yet. */
+    piReload: "Pi loads VibeCommit's add-on the next time it starts. In a Pi that is open now, type /reload.",
+    piElsewhere: (folder) => `Pi is set to keep its sessions in ${folder} (\`sessionDir\` in its settings.json). VibeCommit doesn't read that folder, so they are not recorded. To record them, take \`sessionDir\` out, or set PI_CODING_AGENT_SESSION_DIR to the folder in your shell profile.`,
     refusedWhat: (agent) => `Session capture could NOT be set up for ${agent}.`,
     // DRAFT copy (CLI UX PR-A review 2): true for every refusal kind, the unreadable and the wrong-shape documents as well as a syntax error.
     refusedWhy: (path, why) => `${path} was left exactly as it is (${why}). Rewriting a file we cannot read, or cannot merge our hooks into, would lose what is in it now.`,
@@ -1235,7 +1238,7 @@ export const SCAN = {
     sessions: (count) => `${count} ${count === 1 ? "session" : "sessions"}`,
     since: (date) => `since ${date}`,
     /** What an agent is called on a repo's second line. The ids are wire values, not labels. */
-    agent: { "claude-code": "Claude Code", "codex-cli": "Codex", cursor: "Cursor", antigravity: "Antigravity" },
+    agent: { "claude-code": "Claude Code", "codex-cli": "Codex", cursor: "Cursor", antigravity: "Antigravity", pi: "Pi" },
     notListed: "Not listed here:",
     noRemote: (count, connect) => count === 1 ? `1 repo with no remote: run \`${connect}\` inside it` : `${count} repos with no remote: run \`${connect}\` inside each`,
     /**
@@ -1250,6 +1253,8 @@ export const SCAN = {
     nonRepo: (count) => count === 1
         ? "1 session in a folder that isn't a git repository"
         : `${count} sessions in folders that aren't git repositories`,
+    /** Git took too long or failed. Another run asks it again. */
+    gitSilent: (count) => count === 1 ? "1 session in a folder where git didn't answer (try again)" : `${count} sessions in folders where git didn't answer (try again)`,
     missingFolder: (count) => count === 1
         ? "1 session in a folder that no longer exists"
         : `${count} sessions in folders that no longer exist`,
@@ -1337,6 +1342,12 @@ export const BACKFILL = {
     noReflogNote: (count, path) => count === 1
         ? `1 session in a clone with no reflog isn't uploaded: ${path}`
         : `${count} sessions in a clone with no reflog aren't uploaded: ${path}`,
+    /** Sessions git gave no answer about: nobody knows if they are in a repository that was chosen, so the line doesn't say they are waiting. */
+    gitSilentNote: (count, backfill) => `${count === 1 ? "1 session wasn't checked" : `${count} sessions weren't checked`}, because git didn't answer. Run \`${backfill}\` again to upload what is left.`,
+    /** What this program keeps about a Pi session can't be read, so nothing of the session is sent. */
+    recordUnreadableNote: (count) => count === 1
+        ? "1 Pi session isn't uploaded: what VibeCommit keeps about it can't be read."
+        : `${count} Pi sessions aren't uploaded: what VibeCommit keeps about them can't be read.`,
     uploadNote: ["They upload one at a time, the same way new sessions do, without the", "commit links of commits they made."],
     question: (sessions) => sessions === 1 ? "Upload this session now? [y/N] " : `Upload these ${sessions} sessions now? [y/N] `,
     /** A no. A completed consent flow (§13.7), not an error. */
@@ -1367,6 +1378,7 @@ export const BACKFILL = {
     /** Skip reasons. */
     overSize: "over 50 MiB",
     folderDiffers: "folder differs",
+    olderThanClone: "older than the clone",
     folderNotRecorded: "folder not recorded",
     /** The transcript could not be opened at all (permissions), which is a different fact from one that records no folder. */
     couldntBeRead: "couldn't be read",
@@ -1379,6 +1391,9 @@ export const BACKFILL = {
     refusedByServer: "the server refused it",
     repositoryForbidden: "another organization owns this repository",
     noRepoIdentity: "no repository identity",
+    gitSilent: "git didn't answer",
+    /** How far a session was sent is saved before anything goes. Where that fails (a full disk), nothing goes. */
+    stateNotSaved: "its progress couldn't be saved",
     unrecognisedFileName: "the file name isn't a session id",
     /**
      * Codex sub-agents (2026-12-04): each travels under its parent session, so the run reports them on one line of their own, after every
@@ -1461,7 +1476,7 @@ export const PICKER = {
     /** After a folder grant (R3 · R7), once, under "Capture is on": which folders, and who can read what they capture. */
     onFolders: (names) => `Capture is on for the folders ${names} on this machine.`,
     /** `agents` names who a folder grant captures, built from the registry predicate (`folderCaptureAgents`), never typed here (C34). */
-    onFoldersProof: (agents) => `A ${agents} session started there that touches no repository is captured when it ends. It is visible only to you: no one else in your organization can read it unless you share it. A session that touches a repository goes to that repository when it is on.`,
+    onFoldersProof: (agents) => `A ${agents} session started there that touches no repository is captured when it ends. ${agents.includes("Pi") ? "With Pi it is captured each time Pi is idle, and what the folder already holds stays there if the session touches a repository later. " : ""}It is visible only to you: no one else in your organization can read it unless you share it. A session that touches a repository goes to that repository when it is on.`,
     stoppedFolders: "Stopped capturing the folders above.",
     stoppedMixed: "Stopped capturing the repositories and folders above.",
     /** The owner row ALWAYS states how many repos `aN` covers (D9), so a hidden repo is never covered unseen. */
@@ -1493,7 +1508,7 @@ export const PICKER = {
     emptyNone: "No coding-agent sessions were found on this machine.",
     emptyExpected: 
     // P7 ruling (2026-11-22): with the empty screen's separate Codex trust line removed (4bfd207), the limit is in the claim itself.
-    "That's expected on a new machine. Type the owners or repos to capture. Every clone of them is captured once Claude Code, Codex, Cursor or Antigravity runs in it; Codex runs new hooks only after you trust them.",
+    "That's expected on a new machine. Type the owners or repos to capture. Every clone of them is captured once Claude Code, Codex, Cursor, Antigravity or Pi runs in it; Codex runs new hooks only after you trust them.",
     emptyType: "Type owner/ or owner/repo, for example your-org/.",
     /** Sessions exist but none could be listed (the `Not listed here:` block is not empty): scan's own wording. */
     emptyListable: "Type owner/ or owner/repo, for example your-org/, to capture a repository that is not listed.",
@@ -1611,7 +1626,7 @@ export const PICKER = {
     /** "Capture is on" (D18 · 12A, D19 · 13A). */
     onFor: (summary) => `Capture is on for ${summary} on this machine.`,
     // T8: the proof is built by `AGENT_HOOKS.proof`, from the agents that were set up. This string is kept for its other callers.
-    onProof: "The next Claude Code, Codex, Cursor or Antigravity session in any of them is captured. In Claude Code, its first reply then shows \"VibeCommit captured this session.\"",
+    onProof: "The next Claude Code, Codex, Cursor, Antigravity or Pi session in any of them is captured. In Claude Code, its first reply then shows \"VibeCommit captured this session.\"",
     stopOne: "To stop one repo, run inside it:",
     onNewLaptop: (names) => `Capture is on for ${names} on this machine.`,
     onNewLaptopProof: "No clone of it is here yet. Clone one and open a coding agent in it; that session is captured.",

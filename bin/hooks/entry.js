@@ -45,6 +45,8 @@ import { headRef, onceRepoSlug } from "../git.js";
 import { elsewhereLine, rememberElsewhere } from "../elsewhere_line.js";
 import { redactSpan, rulesForTranscript } from "../redact.js";
 import { carriedOver } from "../resume/carried_over.js";
+import { readPiSession } from "../agents/pi_file.js";
+import { isAnotherPiFile, keepFromPi } from "../agents/pi_held.js";
 import { overwriteSecretsInSpan } from "../secrets/overwrite.js";
 import { authCommandFor, connectCommandFor, signInCommandFor } from "../install.js";
 import { installForWorkerTarget, installOnce, sessionStartPayload } from "./session_start.js";
@@ -56,13 +58,13 @@ import { fileState, loadSessionState, saveSessionState, sessionLostBytes, withFi
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor, } from "../agents/registry.js";
 import { antigravityHookInput } from "../agents/antigravity.js";
 import { UNKNOWN_AGENT_ID } from "../agents/types.js";
-import { FIRING_VERSION, MAX_FIRING_SUB_FILES, capRoots, recordFiring, liveAtOf, liveStampKeys, stampLive } from "../firing.js";
+import { FIRING_VERSION, PI_FIRING_VERSION, MAX_FIRING_SUB_FILES, capRoots, recordFiring, liveAtOf, liveStampKeys, stampLive } from "../firing.js";
 import { uploadIdentity } from "../upload_account.js";
 import { readUploaderStatus } from "../uploader_status.js";
 import { uploaderAlive } from "./fire_lock.js";
 import { spawnUploader } from "../uploader_wake.js";
 import { checkoutKeyHeaderFor } from "../line_keys.js";
-import { announcedSubagentFileKey, planFolders, sessionFileStem, sessionLivePath, sessionStatePath, subagentFileKey, } from "../paths.js";
+import { announcedSubagentFileKey, planFolders, sessionFileStem, sessionLivePath, sessionStatePath, subagentFileKey, piSessionOf, } from "../paths.js";
 import { gitToplevel, resolveProjectKeys } from "../project.js";
 export { confinementRoots } from "../project.js";
 import { startSpawnBudget } from "../spawn_budget.js";
@@ -193,6 +195,7 @@ export function parseHookInput(raw) {
             ? { agentTranscriptPath: announced }
             : {}),
         ...(roots.length === 0 ? {} : { workspaceRoots: roots }),
+        ...(Number.isSafeInteger(o.transcript_size) && o.transcript_size >= 0 ? { transcriptSize: o.transcript_size } : {}),
     };
 }
 /**
@@ -384,7 +387,7 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     const parsed = parseHookInput(raw);
     if (parsed === null)
         return null;
-    const input = { ...parsed, cwd: turnEndCwd(ctx, parsed) };
+    let input = { ...parsed, cwd: turnEndCwd(ctx, parsed) };
     // `repoKey` is passed per call rather than captured, because the three
     // session-keyed states can fire BEFORE a project has been resolved at all —
     // `unsupported_runtime` fires before anything else runs. Only
@@ -429,6 +432,15 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     // reach that path: it branches off to its own handler, which installs git hooks and says so, opens no
     // transcript and makes no request. Keyed on `ctx.agentId` for the reason the comment further down gives.
     const event = canonicalHookEvent(dialectFor(ctx.agentId), input.eventName);
+    if (ctx.agentId === "pi") {
+        const folder = hearPi(ctx, input, event === "SessionStart");
+        if (event !== "SessionStart") {
+            if (folder === null)
+                return null;
+            // ⛔ The session's own folder, never the one Pi runs in: a session that went on in another repository would bring its whole past there.
+            input = { ...input, cwd: folder };
+        }
+    }
     if (event === "SessionStart") {
         return sessionStartPayload({
             agentId: ctx.agentId,
@@ -523,7 +535,7 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     // `slug` only when step 3 got a REAL one, never the `local:` fallback: what the worker passes the resolver becomes a target's sticky identity.
     const turnEndSlug = keys !== null && slugOf !== null ? slugOf() : null;
     const firing = {
-        v: FIRING_VERSION,
+        v: ctx.agentId === "pi" ? PI_FIRING_VERSION : FIRING_VERSION,
         at: firedAt,
         sid: input.sessionId,
         event: input.eventName,
@@ -586,6 +598,23 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     if (!uploaderAlive(ctx.home, identity))
         spawnWorker(ctx);
     return payload;
+}
+/**
+ * Keep what only Pi's add-on can say about a session (`agents/pi_held.ts`). Answers with the session's folder, or null when nothing of the file may be sent: it
+ * isn't the one recorded under its id, or what the add-on said could not be kept. Reads nothing on a machine that has chosen nothing.
+ */
+function hearPi(ctx, input, opened) {
+    if (!hasAnyConsent(ctx.home) || !admitsTranscript(ctx.home, ctx.env, input.transcriptPath) || piSessionOf(input.transcriptPath) !== input.sessionId)
+        return null;
+    try {
+        if (isAnotherPiFile(ctx.home, input.transcriptPath))
+            return null;
+        keepFromPi(ctx.home, input.transcriptPath, { opened: opened ? (input.transcriptSize ?? null) : null, cwd: input.cwd, nowMs: Date.now() });
+        return readPiSession(input.transcriptPath)?.cwd ?? null;
+    }
+    catch {
+        return null;
+    }
 }
 /**
  * U6b (F5, C33) — each sub-agent file's size NOW, for `Firing.sub`: what the worker may send of it when it replays this firing. The same two
@@ -1436,6 +1465,8 @@ streamKey) {
         // byte of it is not read at all. A file that can't be judged throws, which reads as a failed read here: held, never sent.
         const over = carriedOver(home, path, from);
         if (over.held !== null && from < over.held.to && to > over.held.from)
+            return null;
+        if (over.until !== undefined && from < to && to > over.until)
             return null;
         fd = openSync(path, "r");
         const rules = rulesForTranscript(home, env, path);

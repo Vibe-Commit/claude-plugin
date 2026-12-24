@@ -115,7 +115,10 @@ export function scanTranscriptKeys(path, start, end, spec, options = {}) {
         const size = options.maxEnd === undefined ? stat.size : Math.min(stat.size, Math.max(0, options.maxEnd));
         const held = options.held ?? null;
         /** Where the next line is read from: past the held bytes when `at` is in them, never past what this read may see. */
-        const past = (at) => (held !== null && at >= held.from && at < held.to ? Math.max(at, Math.min(held.to, size)) : at);
+        const past = (at) => {
+            const next = held !== null && at >= held.from && at < held.to ? Math.max(at, Math.min(held.to, size)) : at;
+            return options.until !== undefined && next >= options.until ? Math.max(next, size) : next;
+        };
         const from = past(start);
         // the bytes stepped over cost nothing, so they do not use up the window
         const to = held !== null && end > held.from && start < held.to ? end + (held.to - Math.max(start, held.from)) : end;
@@ -294,6 +297,9 @@ function needlesOf(spec, cwdOnly) {
     if (!cwdOnly && spec.trackCalls === true)
         for (const name of ["tool_use", "tool_result", "\\u"])
             names.add(name);
+    if (!cwdOnly && spec.places !== undefined)
+        for (const name of ["toolCall", "bashExecution"])
+            names.add(name);
     return [...names];
 }
 /** Returns true when it could NOT look at everything (the depth limit): the caller treats that like a capped scan. */
@@ -343,6 +349,8 @@ function collectFromLine(line, spec, needles, cwdOnly, note, calls) {
         note({ kind: "cwd", value });
     if (cwdOnly)
         return false;
+    for (const value of spec.places?.(record) ?? [])
+        note({ kind: "path", value });
     const unjudged = calls !== undefined ? noteCalls(record, spec, calls, false, note) : false;
     return walkForPaths(record, spec, note, 0) || unjudged;
 }
@@ -883,7 +891,7 @@ export function dialectIsolates(home, env, transcriptPath) {
 /** The evidence spec for a transcript: redaction's key lists (A3: one list) plus the dialect's `cwdKeys`. */
 export function evidenceSpecFor(home, env, transcriptPath) {
     const matches = DIALECTS.filter((dialect) => isInside(dialect.transcriptRoot(home, env), transcriptPath));
-    const rules = matches.length === 1 ? rulesFor(matches[0].redaction) : rulesForTranscript(home, env, transcriptPath);
+    const rules = matches.length === 1 && matches[0].redaction !== "pi" ? rulesFor(matches[0].redaction) : rulesForTranscript(home, env, transcriptPath);
     return {
         cwdKeys: matches.length === 1 ? matches[0].cwdKeys : DIALECTS.flatMap((dialect) => dialect.cwdKeys),
         pathKeys: rules.pathKeys,
@@ -893,6 +901,7 @@ export function evidenceSpecFor(home, env, transcriptPath) {
         ...(matches.length === 1 && matches[0].redaction === "claude-code" ? { trackCalls: true } : {}),
         // Part (b): Codex records name their folder on few types; the scan keeps the turn-folder timeline and every call.
         ...(matches.length === 1 && matches[0].redaction === "codex-cli" ? { trackCalls: true, codexFolders: true } : {}),
+        ...(rules.pi === undefined ? {} : { places: rules.pi.places }),
     };
 }
 /**
@@ -919,7 +928,7 @@ function unresolvable(path, cache) {
  * The work tree a place belongs to, found by `stat` alone (no spawn): the nearest ancestor holding `.git` (a directory, or
  * the file a linked worktree and a submodule have). ⛔ NEAREST WINS, so a nested repo beats its parent (Q4).
  */
-function workTreeRootOf(path, cache) {
+export function workTreeRootOf(path, cache) {
     if (!isAbsolute(path))
         return null;
     const start = nearestExisting(path);
@@ -2397,16 +2406,17 @@ export function resolveTargets(ctx) {
         const limit = stream.fileKey === "main" ? ctx.scanLimit : undefined;
         if (limit !== undefined && prior !== undefined && prior.offset >= limit)
             continue;
-        let held;
+        let over;
         try {
-            held = carriedOver(ctx.home, stream.path, from).held;
+            over = carriedOver(ctx.home, stream.path, from);
         }
         catch {
             allRead = false;
             continue;
         }
         const result = scanTranscriptKeys(stream.path, from, from + window, spec, {
-            held,
+            held: over.held,
+            ...(over.until === undefined ? {} : { until: over.until }),
             ...(limit === undefined ? {} : { maxEnd: limit }),
             includeUnterminatedTail: finalTail,
             maxLineBytes: ctx.seams?.maxLineBytes,

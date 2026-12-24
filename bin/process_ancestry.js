@@ -122,6 +122,13 @@ export function parseProcStat(text) {
     const ppid = Number(rest[1]);
     return rest[1] !== undefined && Number.isSafeInteger(ppid) && ppid >= 0 ? { comm: text.slice(open + 1, close), ppid } : null;
 }
+/**
+ * Node and Bun run many programs, and the link names only them. A program that says who it is does so in its title, which `stat` holds: Pi 1.11.0's link is
+ * `node` and its title is `pi` (measured in a container, 2026-12-24). Without this, an agent like that was passed over, and a commit made in it went to the
+ * agent it was started from. A plain script has a title nobody claims (`node`, `MainThread`), so it is still passed over.
+ */
+const INTERPRETERS = new Set(["node", "bun"]);
+const isInterpreter = (program) => INTERPRETERS.has(program.slice(program.lastIndexOf("/") + 1));
 function walkProc(stat, exe, start, now, deadline) {
     const out = [];
     const seen = new Set();
@@ -140,7 +147,8 @@ function walkProc(stat, exe, start, now, deadline) {
         if (parsed === null)
             return null;
         seen.add(pid);
-        out.push({ pid, comm: exe(pid) ?? parsed.comm });
+        const program = exe(pid);
+        out.push({ pid, comm: program === null || isInterpreter(program) ? parsed.comm : program });
         pid = parsed.ppid;
     }
     return out.length === 0 ? null : out;

@@ -51,7 +51,7 @@
  */
 import { lstatSync } from "node:fs";
 import { EXIT } from "../exit.js";
-import { admitsTranscript, agentForTranscript, committingSession } from "../agents/registry.js";
+import { admitsTranscript, agentForTranscript, committingSession, creditsNobody } from "../agents/registry.js";
 import { UNKNOWN_AGENT_ID } from "../agents/types.js";
 import { isCaptureAllowed } from "../consent.js";
 import { gitProbe, headRef, onceRepoSlug } from "../git.js";
@@ -150,6 +150,9 @@ export function observe(ctx) {
         recordDropped(ctx.home, toplevel, "walk_failed", 1, ctx.nowMs);
         return false;
     }
+    // Not counted as dropped: the session's own record of the command still carries this commit.
+    if (creditsNobody(ctx.home, ctx.env, committing))
+        return false;
     const attributed = attributionFor(ctx.home, toplevel, committing.sessionId, committing.agent);
     if (attributed.kind === "refused") {
         recordDropped(ctx.home, toplevel, "agent_mismatch", 1, ctx.nowMs);

@@ -424,6 +424,7 @@ export const CODEX_CLI = {
     // was `…/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex`. ⚠ `CODEX_CI=1` suggests `codex exec` marks itself as CI: an interactive Codex may differ
     // in markers (not in ids, per the source read).
     markedInEnv: (env) => envValue(env, "CODEX_VERSION") !== null || envValue(env, "CODEX_CI") !== null,
+    commitNeedsId: false,
     claimsProcess: (name) => name === "codex",
     sessionSource: codexSessionSource,
     // ⛔ NO `locateCurrentTranscript`, and the omission is the decision. Finding

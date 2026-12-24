@@ -266,6 +266,7 @@ export const CURSOR = {
     // MEASURED (T0 X3): `CURSOR_AGENT=1` and `CURSOR_INVOKED_AS=cursor-agent` (and an `AI_AGENT` variable, value not captured); the nearest agent ancestor of `git`
     // was `…/.local/bin/cursor-agent`. The desktop app's executable is not claimed (X4).
     markedInEnv: (env) => env.CURSOR_AGENT === "1",
+    commitNeedsId: false,
     claimsProcess: (name) => name === "cursor-agent",
     sessionSource: (home) => cursorSessionSource(home),
     // ⛔ NO `locateCurrentTranscript`, and the omission is the decision — the same

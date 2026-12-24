@@ -30,12 +30,13 @@
  * @provenance vibecommit-mcp src/conversation/ingest_session.ts — offset accounting, read
  */
 import { Buffer } from "node:buffer";
+import { NO_PI_FILE, piCalls, piMessage } from "./agents/pi_calls.js";
 import { DIALECTS } from "./agents/registry.js";
 import { REDACTION } from "./copy/index.js";
-import { isInside, isInsideAny, isPlanFile } from "./paths.js";
+import { isInside, isInsideAny, isPlanFile, piSessionOf } from "./paths.js";
 import { codexCallNamesConversationFolder, codexCallReadsConversation, codexEventNamesConversationFolder, codexPollsOf, codexStartedBy, CONVERSATION_FILE, outputIdOf } from "./codex_folders.js";
 import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, isToolNamed, namesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
-import { physicalPath } from "./physical_path.js";
+import { nearestExistingPhysical, physicalPath } from "./physical_path.js";
 /**
  * Keys whose STRING value is a filesystem path naming the record's subject.
  *
@@ -357,11 +358,13 @@ const ANTIGRAVITY_RULES = {
     patchKeys: new Set(),
     callsByPosition: true,
 };
+const PI_RULES = { pathKeys: new Set(), contentKeys: new Set(), nestedJsonKeys: new Set(), patchKeys: new Set(), pi: NO_PI_FILE };
 const RULES = {
     "claude-code": CLAUDE_CODE_RULES,
     "codex-cli": CODEX_CLI_RULES,
     cursor: CURSOR_RULES,
     antigravity: ANTIGRAVITY_RULES,
+    pi: PI_RULES,
 };
 /**
  * The rules a profile LABEL names.
@@ -448,7 +451,8 @@ function unionOf(pick) {
  * directory by environment (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` are both
  * operator-set, and both sides resolve through `realpath`), and a path inside
  * two roots is a path whose producer is not known. Exactly one match selects a
- * profile; zero or two select the strictest.
+ * profile; zero or two select the strictest. ⛔ A file with the name only Pi gives is
+ * read as Pi's in both cases: no key list, the strictest included, can place its results.
  *
  * ⚠ **Today no path reaching this function is unattributed**, because
  * `isInsideAny(transcriptRoots(...))` refuses everything outside the union
@@ -458,6 +462,8 @@ function unionOf(pick) {
  */
 export function rulesForTranscript(home, env, transcriptPath) {
     const matches = DIALECTS.filter((dialect) => isInside(dialect.transcriptRoot(home, env), transcriptPath));
+    if (matches.length === 1 ? matches[0].redaction === "pi" : piSessionOf(transcriptPath) !== null)
+        return { ...PI_RULES, pi: piCalls(home, env, transcriptPath) };
     return matches.length === 1 ? RULES[matches[0].redaction] : STRICTEST_RULES;
 }
 /**
@@ -515,6 +521,8 @@ span) {
     const outside = (file) => !resolver(projectRoots, file) || scope?.hole?.(file) === true;
     if (record !== null) {
         scope?.observe?.(record);
+        if (rules.pi !== undefined)
+            return piLine(line, record, rules.pi, { rules, scope, span, outside });
         if (span !== undefined) {
             noteConversationCalls(record, rules, span);
             noteStep(record, rules, span, outside);
@@ -606,6 +614,82 @@ function ranElsewhere(parsed, files, { rules, scope, span, outside }) {
 }
 /** The calls the server credits by their path alone (`EDIT_TOOLS` in its `file_attribution.ts`): one outside counts from elsewhere also when it writes nothing. An outside read has no credit to lose. */
 const WRITES = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+/** Rule B in a Pi file: the lines nobody is shown. Pi's own prompt is a `message` line like the person's, and a compaction holds a second copy of it. */
+const PI_EMPTIED = new Set(["compaction", "branch_summary", "custom", "context_edit"]);
+/** What stays of them, for the server to keep the session's lines in order. */
+const PI_LINE_KEYS = ["type", "id", "parentId", "timestamp"];
+/** What stays of a result, and of a typed command, that is rule A's. ⛔ Everything else goes, whole: Pi keeps a long output in `details` a second time. */
+const PI_RESULT_KEYS = new Set(["role", "toolCallId", "toolName", "isError", "durationMs", "timestamp"]);
+const PI_TYPED_KEYS = new Set(["role", "command", "exitCode", "cancelled", "truncated", "excludeFromContext", "timestamp"]);
+/**
+ * One line of a Pi file. Only a result and a typed command can be from elsewhere, never the message that makes the calls: one message can edit a file here and
+ * commit in another repository, and each result has its own line.
+ */
+function piLine(line, record, pi, { rules, scope, span, outside }) {
+    const call = pi.answered(record, span?.at ?? 0);
+    const elsewhere = call !== null && (call.unknown === true || call.conversation === true || call.places.some((place) => outsidePi(place, scope, outside)));
+    const whole = piWhole(line, record, call);
+    if (whole !== null)
+        return { line: whole, redacted: 1, elsewhere };
+    const ctx = { rules, span, judging: false, outside: conversationFile, resultOutside: () => false, redacted: 0, slots: null };
+    withholdHandedOver(record, ctx);
+    withholdAttached(record, pi, ctx);
+    if (ctx.redacted === 0)
+        return { line, redacted: 0, elsewhere };
+    const out = JSON.stringify(record);
+    return { line: Buffer.byteLength(out) === Buffer.byteLength(line) ? out : withheldLine(line), redacted: ctx.redacted, elsewhere };
+}
+/** Is this place outside this copy's repository? A file that isn't there is judged by the nearest folder that is, and one that can't be resolved is outside. */
+function outsidePi(place, scope, outside) {
+    const real = nearestExistingPhysical(place);
+    // a repository inside this one is another: the scope knows it by the folder, which Pi's first line names
+    return real === null || outside(real) || scope?.foreignRecord?.({ type: "session", cwd: real }) === true;
+}
+/** The line of a record that is blanked as a whole, or null: rule B's kinds, and the result of a call that is rule A's. As many bytes as before. */
+function piWhole(line, record, call) {
+    let blanked = null;
+    const base = Object.fromEntries(PI_LINE_KEYS.flatMap((key) => (key in record ? [[key, record[key]]] : [])));
+    if (PI_EMPTIED.has(record.type) || piMessage(record, "system") !== null)
+        blanked = (text) => ({ ...base, _: text });
+    else if (call?.conversation === true) {
+        const typed = piMessage(record, "bashExecution");
+        const keys = typed === null ? PI_RESULT_KEYS : PI_TYPED_KEYS;
+        const kept = Object.fromEntries(Object.entries(record.message).filter(([key]) => keys.has(key)));
+        blanked = (text) => ({ ...base, message: { ...kept, ...(typed === null ? { content: [{ type: "text", text }] } : { output: text }) } });
+    }
+    if (blanked === null)
+        return null;
+    const room = Buffer.byteLength(line) - Buffer.byteLength(JSON.stringify(blanked("")));
+    const out = room < 0 ? null : JSON.stringify(blanked(withholdString("x".repeat(room)) ?? ""));
+    return out !== null && Buffer.byteLength(out) === Buffer.byteLength(line) ? out : withheldLine(line);
+}
+const ATTACHED = /<file name="([^\x22\n]+)">/g;
+const ATTACHED_END = "</file>";
+/**
+ * `pi @file` puts a whole file into the person's message. Where that file holds a recorded conversation it is blanked, up to the message's last closing tag:
+ * the conversation can hold one too.
+ */
+function withholdAttached(record, pi, ctx) {
+    const message = piMessage(record, "user");
+    if (message === null)
+        return;
+    const cut = (text) => {
+        const open = [...text.matchAll(ATTACHED)].find((match) => pi.isConversation(match[1]));
+        if (open === undefined)
+            return text;
+        const from = open.index + open[0].length;
+        const close = text.lastIndexOf(ATTACHED_END);
+        const to = close < from ? text.length : close;
+        ctx.redacted += 1;
+        return `${text.slice(0, from)}${withholdString(text.slice(from, to)) ?? ""}${text.slice(to)}`;
+    };
+    if (typeof message.content === "string")
+        message.content = cut(message.content);
+    else if (Array.isArray(message.content))
+        for (const block of message.content)
+            if (isPlainObject(block) && typeof block.text === "string")
+                block.text = cut(block.text);
+}
 /** The content blocks of a record's message. */
 function blocksOf(record) {
     const content = isPlainObject(record.message) ? record.message.content : undefined;
@@ -698,7 +782,7 @@ plans = [],
 retold = false) {
     const resolver = containment(rules === STRICTEST_RULES || rules === CODEX_CLI_RULES ? [] : plans);
     const byKind = { ...rules, alwaysWithheld: (record) => rules.alwaysWithheld?.(record) ?? (codexHandsOver(record) || (retold && retellsSession(record)) ? "strict" : null) };
-    const calls = { ids: new Set(), held: new Set(), turn: null, sessions: new Set(), cells: new Set(), kept: new Set(), waiting: null };
+    const calls = { at: spanStart, ids: new Set(), held: new Set(), turn: null, sessions: new Set(), cells: new Set(), kept: new Set(), waiting: null };
     const NEWLINE = 0x0a;
     const out = [];
     const elsewhere = [];
@@ -708,6 +792,7 @@ retold = false) {
         const end = newline === -1 ? span.length : newline;
         const segment = span.subarray(start, end);
         scope?.at?.(spanStart + start);
+        calls.at = spanStart + start;
         const text = segment.toString("utf8");
         if (Buffer.byteLength(text) === segment.length) {
             const result = redactLine(text, projectRoots, byKind, resolver, scope, calls);

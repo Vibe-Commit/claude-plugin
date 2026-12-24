@@ -24,7 +24,7 @@ import { dirname, isAbsolute } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionLivePath, targetsDir } from "./paths.js";
 /**
- * The line format this build writes; it reads every version up to it. A reader sees a NEWER `v` as a stop sign, never as garbage (§3.14).
+ * The line format this build writes; it reads every version up to `NEWEST_FIRING_VERSION`. A reader sees a NEWER `v` as a stop sign, never as garbage (§3.14).
  *
  * 2 and 3 have the fields of 1. A worker of an older build can outlive the update by up to an hour, so each says what the line needs of its worker, and one
  * that doesn't know it stops there:
@@ -33,6 +33,13 @@ import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionL
  *    record for good, and it would send those secrets. ⛔ A version that goes back to blanking keeps 3.
  */
 export const FIRING_VERSION = 3;
+/**
+ * What a line of a Pi session carries: 4. The npm package and the plugin share one queue, and a worker of a build that doesn't know Pi would take such a line,
+ * find no agent for its file and throw the turn away. It stops there instead. Every other agent's lines keep `FIRING_VERSION`, so that worker still takes
+ * those. ⛔ A later version of either is higher than both.
+ */
+export const PI_FIRING_VERSION = 4;
+export const NEWEST_FIRING_VERSION = PI_FIRING_VERSION;
 /** A line longer than this is not written: a firing is ~300 bytes, and one `O_APPEND` write of a small buffer is what keeps hooks lock-free. */
 export const MAX_FIRING_BYTES = 32 * 1024;
 /** After this many uncaught throws on one firing, the worker skips it. A firing only sets an EOF, so the next one still covers its bytes. */
@@ -215,7 +222,7 @@ function parseFiring(text, stem) {
     const o = raw;
     if (typeof o.v !== "number" || !Number.isInteger(o.v) || o.v < 1)
         return null;
-    if (o.v > FIRING_VERSION)
+    if (o.v > NEWEST_FIRING_VERSION)
         return "newer";
     const str = (x) => typeof x === "string" && x !== "";
     if (typeof o.at !== "number" || !Number.isFinite(o.at) || o.at <= 0)
@@ -429,7 +436,7 @@ export function stampLive(home, key, atMs, agent) {
  * The agents a `.live` stamp may name. `Record<AgentId, true>` so another agent is a COMPILE error here until it is listed: a stamp naming an agent
  * this client does not know reads as "unknown", the same as no field.
  */
-const KNOWN_AGENTS = { "claude-code": true, "codex-cli": true, cursor: true, antigravity: true };
+const KNOWN_AGENTS = { "claude-code": true, "codex-cli": true, cursor: true, antigravity: true, pi: true };
 /** The `.live` stamp at `path`, or null when absent, unreadable or `at` is not a positive number. Unknown fields are ignored; an unknown `agent` reads as null. */
 export function readLiveStamp(path) {
     try {

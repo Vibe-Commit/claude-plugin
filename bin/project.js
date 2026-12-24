@@ -38,7 +38,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { gitProbe } from "./git.js";
+import { gitProbe, saidNo } from "./git.js";
 import { spawnTimeoutMs } from "./spawn_budget.js";
 /** This spawn's own ceiling, used when no hook budget is armed. */
 const TOPLEVEL_TIMEOUT_MS = 5_000;
@@ -61,10 +61,10 @@ const TOPLEVEL_TIMEOUT_MS = 5_000;
  * containing a space or a `;` is ordinary on a developer's machine and would be
  * a command-injection sink through `execSync`.
  */
-function revParse(dir, arg) {
+function revParse(dir, arg, strict) {
     const timeout = spawnTimeoutMs(TOPLEVEL_TIMEOUT_MS);
     if (timeout === null)
-        return null;
+        return saidNo(null, strict);
     try {
         const out = execFileSync("git", ["-C", dir, "rev-parse", arg], {
             encoding: "utf8",
@@ -74,8 +74,8 @@ function revParse(dir, arg) {
         const value = out.trim();
         return value === "" ? null : value;
     }
-    catch {
-        return null;
+    catch (error) {
+        return saidNo(error, strict);
     }
 }
 /**
@@ -94,8 +94,8 @@ function revParse(dir, arg) {
  * it `resolve`d against `process.cwd()` and returned as a toplevel — accepted
  * because it arrived where an answer was expected. Fail closed instead.
  */
-export function gitToplevel(dir) {
-    const top = revParse(dir, "--show-toplevel");
+export function gitToplevel(dir, strict = false) {
+    const top = revParse(dir, "--show-toplevel", strict);
     if (top === null || !isAbsolute(top))
         return null;
     return resolve(top);
@@ -137,8 +137,8 @@ export function gitToplevel(dir) {
  * ⚠ Existence alone would be a check the fixture can satisfy by accident
  * (`project_redaction_fixture_must_exist_on_disk` is the same shape of trap).
  */
-function gitConsentKey(dir) {
-    const raw = revParse(dir, "--git-common-dir");
+function gitConsentKey(dir, strict) {
+    const raw = revParse(dir, "--git-common-dir", strict);
     if (raw === null)
         return null;
     let canonical;
@@ -165,12 +165,14 @@ function gitConsentKey(dir) {
  * to migrate — writing one would be speculative code guarding a case that cannot
  * occur. The observable cost if that assumption were ever wrong is one re-run of
  * `vibecommit connect`, not a silent grant.
+ *
+ * `strict` throws `GitSilent` where git didn't answer, so that null means "not a repository" and nothing else.
  */
-export function resolveProjectKeys(dir) {
-    const worktree = gitToplevel(dir);
+export function resolveProjectKeys(dir, strict = false) {
+    const worktree = gitToplevel(dir, strict);
     if (worktree === null)
         return null;
-    const consent = gitConsentKey(dir);
+    const consent = gitConsentKey(dir, strict);
     if (consent === null)
         return null;
     return { worktree, consent };

@@ -25,6 +25,9 @@ const KINDS = [
 export const UNKNOWN_KIND = "unknown";
 function kindOf(name) {
     const plain = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    // The whole name: many names start with these two letters.
+    if (plain === "pi")
+        return "pi";
     return KINDS.find(([prefix]) => plain.startsWith(prefix))?.[1] ?? UNKNOWN_KIND;
 }
 /**

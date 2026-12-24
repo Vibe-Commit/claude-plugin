@@ -55,6 +55,8 @@ export function setupReportLines(rows, colour, commit = null) {
     if (rows.some((row) => row.agentId === "codex-cli" && row.changed && isWorking(row))) {
         notes.push(...wrap(AGENT_HOOKS.codexTrust, INDENT).map((line) => paint(colour, "muted", line)));
     }
+    if (rows.some((row) => row.agentId === "pi" && row.changed && isWorking(row)))
+        notes.push(...wrap(AGENT_HOOKS.piReload, INDENT).map((line) => paint(colour, "muted", line)));
     return notes.length > 0 ? [...lines, "", ...notes] : lines;
 }
 /** `Claude Code, Codex or Cursor`: the names of the working agents, in the order given, joined the way the plan's sentence joins them. */

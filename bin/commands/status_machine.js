@@ -16,7 +16,7 @@
  * heavy machine), which `status` must not pay. The row says what is true without one: later clones are covered.
  */
 import { EXIT } from "../exit.js";
-import { AGENT_HOOKS, COMMANDS, PICKER, STATUS, URLS, relativeAge } from "../copy/index.js";
+import { COMMANDS, PICKER, STATUS, URLS, relativeAge } from "../copy/index.js";
 import { emitJson } from "../json.js";
 import { terminalSafe } from "../printable.js";
 import { credentialProblemBlock } from "./credential_problem.js";
@@ -31,7 +31,7 @@ import { writeFailure, writeLines } from "./context.js";
 import { readAccountView } from "../grants_verb.js";
 import { revokeThisMachine } from "./status_account.js";
 import { setupState } from "../setup_state.js";
-import { agentConfigWarnLines, codexHooksHere, hookStateLines, setupUnfinished, setupUnfinishedJson, setupUnfinishedLines } from "./status_hooks.js";
+import { agentConfigWarnLines, agentOwnWayLines, hookStateLines, setupUnfinished, setupUnfinishedJson, setupUnfinishedLines } from "./status_hooks.js";
 /** §10.3 indents the gutter rows four columns under the state line. */
 const ROW_INDENT = 4;
 /** `rows` on the label gutter: the first carries the label, the rest hang under it. Values wrap at 80 columns. */
@@ -228,9 +228,8 @@ export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, accou
     lines.push(labelled(ROW_INDENT, STATUS.dashboardLabel, paint(ctx.colour, "accent", URLS.dashboard)));
     if (writtenOff.gaps > 0)
         lines.push("", ...wrap(STATUS.writtenOff(writtenOff.bytes, writtenOff.sessions), 2));
-    // Codex runs no user-level hook until the user trusts it. T8 (D-CODEX): said only where Codex hooks exist on this machine.
-    if (capture.kind === "on" && codexHooksHere(ctx))
-        lines.push("", ...wrap(AGENT_HOOKS.codexTrust, 2));
+    if (capture.kind === "on")
+        lines.push(...agentOwnWayLines(ctx));
     lines.push(...account);
     const pairs = [
         [STATUS.changeLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)],

@@ -61,7 +61,7 @@ import { connectCommandFor } from "../install.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { normalizeSlug } from "../consent.js";
 import { EXIT } from "../exit.js";
-import { firstReflogSeconds, gitProbe, resolveRepoSlug } from "../git.js";
+import { firstReflogSeconds, gitProbe, resolveRepoSlug, strictProbe, unlessSilent } from "../git.js";
 import { emitJson } from "../json.js";
 import { resolveProjectKeys } from "../project.js";
 import { paint, tildePath, truncatePath, wrap } from "../term.js";
@@ -172,20 +172,23 @@ function resolveFolder(name, source, find, deleted) {
     const deletedSibling = (deleted.get(name) ?? []).some((path) => !existsSync(path));
     return deletedSibling ? { kind: "ambiguous" } : { kind: "resolved", dir: found[0] };
 }
+/** ⛔ Asks strictly: a git that doesn't answer is no missing remote, and no missing reflog (which would skip the path-reuse test). */
 function probeTree(top, commonDir) {
     const hooksPath = gitProbe(top, ["config", "--get", "core.hooksPath"])?.trim() ?? "";
     return {
         top,
         commonDir,
-        slug: normalizeSlug(resolveRepoSlug(top)),
-        firstReflogSec: firstReflogSeconds(top),
+        slug: normalizeSlug(resolveRepoSlug(top, true)),
+        firstReflogSec: firstReflogSeconds(top, strictProbe),
         hooksPath: hooksPath === "" ? null : hooksPath,
     };
 }
+/** A session last written before its clone's first reflog entry: another repository can have been in that folder then. */
+export const olderThanClone = (mtimeMs, firstReflogSec) => Math.floor(mtimeMs / 1000) < firstReflogSec;
 /** The order the agents are shown in, and the keys every count record carries. */
 const AGENT_ORDER = DIALECTS.map((dialect) => dialect.id);
 function emptyAgents() {
-    return { "claude-code": 0, "codex-cli": 0, cursor: 0, antigravity: 0 };
+    return { "claude-code": 0, "codex-cli": 0, cursor: 0, antigravity: 0, pi: 0 };
 }
 /**
  * Scan this machine. Pure of ambient state: `home` and `env` arrive as data, so a
@@ -197,6 +200,7 @@ export function scanMachine(home, env, deps = {}) {
     let ambiguous = 0;
     let missing = 0;
     let nonRepo = 0;
+    let gitSilent = 0;
     let unindexed = 0;
     let reused = 0;
     const unreadable = [];
@@ -250,12 +254,14 @@ export function scanMachine(home, env, deps = {}) {
     const treeFor = (dir) => {
         if (byDir.has(dir))
             return byDir.get(dir) ?? null;
-        const keys = resolveProjectKeys(dir);
-        let tree = null;
-        if (keys !== null) {
-            tree = byTop.get(keys.worktree) ?? probeTree(keys.worktree, keys.consent);
-            byTop.set(keys.worktree, tree);
-        }
+        const tree = unlessSilent(() => {
+            const keys = resolveProjectKeys(dir, true);
+            if (keys === null)
+                return null;
+            const probed = byTop.get(keys.worktree) ?? probeTree(keys.worktree, keys.consent);
+            byTop.set(keys.worktree, probed);
+            return probed;
+        });
         byDir.set(dir, tree);
         return tree;
     };
@@ -265,6 +271,10 @@ export function scanMachine(home, env, deps = {}) {
     const noReflog = new Set();
     for (const { agent, session, dir } of placed) {
         const tree = treeFor(dir);
+        if (tree === "silent") {
+            gitSilent += 1;
+            continue;
+        }
         if (tree === null) {
             nonRepo += 1;
             const at = session.startedMs ?? session.mtimeMs;
@@ -279,7 +289,7 @@ export function scanMachine(home, env, deps = {}) {
         }
         if (tree.firstReflogSec === null)
             noReflog.add(tree.top);
-        else if (Math.floor(session.mtimeMs / 1000) < tree.firstReflogSec) {
+        else if (olderThanClone(session.mtimeMs, tree.firstReflogSec)) {
             reused += 1;
             continue;
         }
@@ -335,6 +345,7 @@ export function scanMachine(home, env, deps = {}) {
             ambiguousSessions: ambiguous,
             missingFolderSessions: missing,
             nonRepoSessions: nonRepo,
+            gitSilentSessions: gitSilent,
             pathReusedSessions: reused,
             noReflogClones: [...noReflog].sort(),
             unindexedSessions: unindexed,
@@ -357,6 +368,8 @@ function notListedLines(notListed, home, connectCommand) {
         lines.push(SCAN.ambiguous(notListed.ambiguousSessions));
     if (notListed.nonRepoSessions > 0)
         lines.push(SCAN.nonRepo(notListed.nonRepoSessions));
+    if (notListed.gitSilentSessions > 0)
+        lines.push(SCAN.gitSilent(notListed.gitSilentSessions));
     if (notListed.missingFolderSessions > 0) {
         lines.push(SCAN.missingFolder(notListed.missingFolderSessions));
     }
@@ -381,7 +394,7 @@ function notListedLines(notListed, home, connectCommand) {
 }
 /**
  * The picker's subset of the `Not listed here:` lines (§10.12): repos with no remote and their fix, folders that can't be
- * matched to one repo, and an agent whose store couldn't be read. The other five are scan-only (§10.13).
+ * matched to one repo, folders git didn't answer about, and an agent whose store couldn't be read. The other five are scan-only (§10.13).
  */
 export function pickerNotListedLines(notListed, connectCommand) {
     const lines = [];
@@ -389,6 +402,8 @@ export function pickerNotListedLines(notListed, connectCommand) {
         lines.push(SCAN.noRemote(notListed.noRemote.length, connectCommand));
     if (notListed.ambiguousSessions > 0)
         lines.push(SCAN.ambiguous(notListed.ambiguousSessions));
+    if (notListed.gitSilentSessions > 0)
+        lines.push(SCAN.gitSilent(notListed.gitSilentSessions));
     for (const { agent, reason } of notListed.unreadableAgents) {
         lines.push(SCAN.unreadable(SCAN.agent[agent], UNREADABLE_CAUSE[reason]));
     }
@@ -467,6 +482,7 @@ export function scanDocument(result) {
             ambiguous_sessions: result.notListed.ambiguousSessions,
             missing_folder_sessions: result.notListed.missingFolderSessions,
             non_repo_sessions: result.notListed.nonRepoSessions,
+            git_silent_sessions: result.notListed.gitSilentSessions,
             path_reused_sessions: result.notListed.pathReusedSessions,
             no_reflog_clones: result.notListed.noReflogClones,
             unindexed_sessions: result.notListed.unindexedSessions,

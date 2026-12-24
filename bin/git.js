@@ -172,8 +172,8 @@ export const REPO = /^[A-Za-z0-9._-]+$/;
  * remote whose path is not `owner/repo` and therefore cannot be named without
  * guessing (`parseRemoteSlug` refuses rather than guesses — `CR-019d`).
  */
-export function resolveRepoSlug(toplevel) {
-    const remote = gitRemoteUrl(toplevel);
+export function resolveRepoSlug(toplevel, strict = false) {
+    const remote = gitRemoteUrl(toplevel, strict);
     const slug = remote === null ? null : parseRemoteSlug(remote);
     return slug ?? localSlug(toplevel);
 }
@@ -255,6 +255,27 @@ export function remoteSlugOfCommonDir(commonDir) {
     const remote = gitRemoteUrl(commonDir);
     return remote === null ? null : parseRemoteSlug(remote);
 }
+/** Git said nothing: it took too long, didn't start, or ended other than with the two codes it says no with. Only a `strict` question throws it. */
+export class GitSilent extends Error {
+}
+/** What a failed git call answers: null, the no. ⛔ THROWS `GitSilent` for a `strict` question that git didn't answer: that is not a no. */
+export function saidNo(error, strict) {
+    const status = error?.status;
+    if (strict && status !== 2 && status !== 128)
+        throw new GitSilent();
+    return null;
+}
+/** The answer to strict questions, or "silent" when git left one of them open. */
+export function unlessSilent(ask) {
+    try {
+        return ask();
+    }
+    catch (error) {
+        if (error instanceof GitSilent)
+            return "silent";
+        throw error;
+    }
+}
 /**
  * `origin`'s URL, or null when there is no `origin` (or git cannot say).
  *
@@ -263,10 +284,10 @@ export function remoteSlugOfCommonDir(commonDir) {
  * would be a command-injection sink through `execSync`. Same discipline as
  * `project.ts`'s `gitToplevel`, for the same reason.
  */
-export function gitRemoteUrl(dir) {
+export function gitRemoteUrl(dir, strict = false) {
     const timeout = spawnTimeoutMs(GIT_TIMEOUT_MS);
     if (timeout === null)
-        return null;
+        return saidNo(null, strict);
     try {
         const out = execFileSync("git", ["-C", dir, "remote", "get-url", "origin"], {
             encoding: "utf8",
@@ -276,10 +297,11 @@ export function gitRemoteUrl(dir) {
         const url = out.trim();
         return url === "" ? null : url;
     }
-    catch {
+    catch (error) {
         // No `origin`, not a work tree, git missing, timeout — all the same answer:
         // we cannot name a remote, so the caller falls back to the local identity.
-        return null;
+        // (`strict` tells the last two from the first two.)
+        return saidNo(error, strict);
     }
 }
 /**
@@ -297,10 +319,10 @@ export function gitRemoteUrl(dir) {
  * are byte-identical afterwards — `test/why.test.ts` is the oracle for that,
  * and the move changes no behaviour: this is the same function.
  */
-export function gitProbe(dir, args, env) {
+export function gitProbe(dir, args, env, strict = false) {
     const timeout = spawnTimeoutMs(GIT_TIMEOUT_MS);
     if (timeout === null)
-        return null;
+        return saidNo(null, strict);
     try {
         return execFileSync("git", ["-C", dir, ...args], {
             encoding: "utf8",
@@ -311,10 +333,12 @@ export function gitProbe(dir, args, env) {
             ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
         });
     }
-    catch {
-        return null;
+    catch (error) {
+        return saidNo(error, strict);
     }
 }
+/** `gitProbe`, asked strictly. */
+export const strictProbe = (dir, args) => gitProbe(dir, args, undefined, true);
 /**
  * Is a rebase running in the repository `dir` is in? `rebase-merge` (the merge and interactive backends) or `rebase-apply` (the apply backend, and `git am`) exists in the git dir.
  *

@@ -38,6 +38,7 @@
 import { rerunLine } from "../args.js";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { findPiSession } from "../agents/pi.js";
 import { AmbiguousCodexSession, findCodexRollout } from "../agents/codex_cli.js";
 import { DEFAULT_AGENT_ID, admitsTranscript, transcriptRoots } from "../agents/registry.js";
 import { BACKFILL, COMMANDS, CREDENTIAL, ERRORS, FINALIZE, REJECTED, relativeAge } from "../copy/index.js";
@@ -927,7 +928,7 @@ function recentSessions(home, repoKey, nowMs) {
  * `<root>/<project dir>/<session>.jsonl` under any of the agents' transcript roots, confined as a hook's is, or Cursor's
  * `<root>/<project dir>/agent-transcripts/<session>/<session>.jsonl` (or without the folder of its own, as its session source accepts too).
  *
- * Then an Antigravity conversation, which is a folder of that name.
+ * Then an Antigravity conversation, which is a folder of that name, and a Pi session, whose file name ends with the id.
  *
  * 0.17.8: when that finds nothing, a Codex rollout by thread id (`findCodexRollout`: the id is checked before any path is built, and
  * several rollouts throw `AmbiguousCodexSession` rather than one being picked), admitted by the same registry gate. The loop above is
@@ -956,6 +957,9 @@ export function findTranscript(home, env, sessionId) {
         if (candidate !== null && admitsTranscript(home, env, candidate))
             return candidate;
     }
+    const pi = findPiSession(home, env, sessionId);
+    if (pi !== null && admitsTranscript(home, env, pi))
+        return pi;
     const rollout = findCodexRollout(home, env, sessionId);
     return rollout !== null && admitsTranscript(home, env, rollout) ? rollout : null;
 }

@@ -36,6 +36,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 import { classifyCodexRollout, codexThreadRows } from "../agents/codex_children.js";
 import { codexThreadIdOf } from "../agents/codex_cli.js";
+import { isAnotherPiFile } from "../agents/pi_held.js";
 import { loadCodexThreadNotes, saveCodexThreadNotes } from "../codex_children_state.js";
 import { admitsTranscript, agentIsolatesRecords, DIALECTS, runningAgent } from "../agents/registry.js";
 import { BACKFILL, COMMANDS, REJECTED, SCAN, URLS, shortDate } from "../copy/index.js";
@@ -43,13 +44,13 @@ import { captureStanding, grantsUnreadable, hasAnyConsent, isCaptureAllowed } fr
 import { folderStandingOf } from "../folder_grants.js";
 import { envCredentialToken, loadCredential } from "../credential.js";
 import { EXIT } from "../exit.js";
-import { firstReflogSeconds, onceStrictRepoSlug } from "../git.js";
+import { firstReflogSeconds, onceStrictRepoSlug, strictProbe, unlessSilent } from "../git.js";
 import { FOLDER_REPOSITORY_FORBIDDEN } from "../policy.js";
 import { CAPTURE_NOT_APPROVED, ingestUrl } from "../post.js";
-import { antigravityConversationOf, isCodexFoldId } from "../paths.js";
+import { antigravityConversationOf, isCodexFoldId, piSessionOf } from "../paths.js";
 import { readAncestry } from "../process_ancestry.js";
 import { resolveProjectKeys } from "../project.js";
-import { TOP_LEVEL_CWD_ONLY, codexFoldSkipOf, findSubagentTranscriptsChecked, forgetCodexFoldSkips, groupKey, loadTargetRecord, scanTranscriptKeys, stopKeyOf, stopTarget } from "../session_targets.js";
+import { TOP_LEVEL_CWD_ONLY, codexFoldSkipOf, findSubagentTranscriptsChecked, forgetCodexFoldSkips, groupKey, loadTargetRecord, scanTranscriptKeys, stopKeyOf, stopTarget, workTreeRootOf } from "../session_targets.js";
 import { SESSION_LIVE_WINDOW_MS } from "../spool.js";
 import { forgetOffer } from "../machine_state.js";
 import { fileState, loadSessionState, sealIsCurrent } from "../state.js";
@@ -62,7 +63,7 @@ import { authCommandFor, channelCommand, connectCommandFor } from "../install.js
 import { uploadIdentity } from "../upload_account.js";
 import { closeSession, closeSpecOf } from "../close_session.js";
 import { ingestUrlUnavailableBlock, resolveSessionTargets } from "./finalize.js";
-import { scanMachine } from "./scan.js";
+import { olderThanClone, scanMachine } from "./scan.js";
 import { renderVerbHelp } from "../verb_help.js";
 /** A transcript larger than this on disk is not offered (the 50 MiB policy cap). Sub-agent streams are not capped. */
 const MAX_SESSION_BYTES = 50 * 1024 * 1024;
@@ -89,6 +90,8 @@ function sessionIdOf(agent, path) {
     }
     if (agent === "antigravity")
         return antigravityConversationOf(path);
+    if (agent === "pi")
+        return piSessionOf(path);
     // Claude Code: `<session id>.jsonl`. Cursor: `<conversation id>/<conversation id>.jsonl`.
     return stem === "" ? null : stem;
 }
@@ -110,16 +113,28 @@ export function planBackfill(ctx, scanFn = scanMachine) {
     const scanned = scanFn(ctx.home, ctx.env);
     // Asked of git here and not read from the scan: `connect`'s seam hands this the picker's repos and not the scan's whole answer.
     const reflogOf = new Map();
-    const hasReflog = (clone) => {
+    const firstReflogOf = (clone) => {
         if (!reflogOf.has(clone))
-            reflogOf.set(clone, firstReflogSeconds(clone) !== null);
-        return reflogOf.get(clone) === true;
+            reflogOf.set(clone, unlessSilent(() => firstReflogSeconds(clone, strictProbe)));
+        return reflogOf.get(clone) ?? null;
     };
     const keysOf = new Map();
     const keysFor = (clone) => {
         if (!keysOf.has(clone))
-            keysOf.set(clone, resolveProjectKeys(clone));
+            keysOf.set(clone, unlessSilent(() => resolveProjectKeys(clone, true)));
         return keysOf.get(clone) ?? null;
+    };
+    let gitSilent = scanned.notListed.gitSilentSessions ?? 0;
+    let recordUnreadable = 0;
+    /** A second file with the id of a recorded session (`agents/pi_held.ts`) is not offered, and neither is one whose record can't be read. */
+    const isTaken = (path) => {
+        try {
+            return isAnotherPiFile(ctx.home, path);
+        }
+        catch {
+            recordUnreadable += 1;
+            return true;
+        }
     };
     const repos = [];
     const noReflog = new Map();
@@ -132,15 +147,18 @@ export function planBackfill(ctx, scanFn = scanMachine) {
         const admitted = new Map();
         for (const member of repo.members ?? []) {
             const keys = keysFor(member.clone);
-            if (keys === null)
+            // The scan found a repository here, so "none" is no answer either.
+            if (keys === null || keys === "silent") {
+                gitSilent += 1;
                 continue;
+            }
             if (!admitted.has(member.clone)) {
                 admitted.set(member.clone, isCaptureAllowed(ctx.home, keys, () => repo.slug));
             }
             if (admitted.get(member.clone) !== true)
                 continue;
             const found = statFile(member.session.path);
-            if (found === null)
+            if (found === null || isTaken(member.session.path))
                 continue;
             const sessionId = sessionIdOf(member.agent, member.session.path);
             const sent = sessionId === null
@@ -155,15 +173,23 @@ export function planBackfill(ctx, scanFn = scanMachine) {
                 continue;
             }
             // A clone with no reflog skips backfill entirely: its transcripts cannot be told from a previous repo's at the same path.
-            if (!hasReflog(member.clone)) {
+            const firstReflogSec = firstReflogOf(member.clone);
+            if (firstReflogSec === "silent") {
+                gitSilent += 1;
+                continue;
+            }
+            if (firstReflogSec === null) {
                 noReflog.set(member.clone, (noReflog.get(member.clone) ?? 0) + 1);
                 continue;
             }
+            // ⛔ The scan's own test once more: it makes none where git told it that there is no reflog, whatever the reason.
+            if (olderThanClone(found.mtimeMs, firstReflogSec))
+                continue;
             if (found.size > MAX_SESSION_BYTES) {
                 overSize += 1;
                 continue;
             }
-            candidates.push(candidateOf(member, repo.slug, sessionId, found));
+            candidates.push({ ...candidateOf(member, repo.slug, sessionId, found), firstReflogSec });
         }
         if (candidates.length === 0)
             continue;
@@ -172,7 +198,7 @@ export function planBackfill(ctx, scanFn = scanMachine) {
         repos.push({ slug: repo.slug, candidates });
         total += candidates.length;
     }
-    const parent = planParentSessions(ctx, scanned, notes);
+    const parent = planParentSessions(ctx, scanned, notes, isTaken);
     total += parent.length;
     return {
         repos,
@@ -180,6 +206,8 @@ export function planBackfill(ctx, scanFn = scanMachine) {
         total,
         cursorSessions,
         overSize,
+        gitSilent,
+        recordUnreadable,
         noReflog: [...noReflog.entries()].map(([path, sessions]) => ({ path, sessions })).sort((a, b) => (a.path < b.path ? -1 : 1)),
     };
 }
@@ -190,7 +218,7 @@ export function planBackfill(ctx, scanFn = scanMachine) {
  * record says it is settled with every target's ledger at its end is done; one that touched nothing chosen is re-checked each run
  * (cheap, and a later grant may change the answer), which the offer says plainly.
  */
-function planParentSessions(ctx, scanned, notes) {
+function planParentSessions(ctx, scanned, notes, isTaken) {
     const nowMs = (ctx.now ?? (() => new Date()))().getTime();
     if (!hasAnyConsent(ctx.home))
         return [];
@@ -203,7 +231,7 @@ function planParentSessions(ctx, scanned, notes) {
             if (!agentIsolatesRecords(member.agent))
                 continue;
             const found = statFile(member.session.path);
-            if (found === null || found.size > MAX_SESSION_BYTES)
+            if (found === null || found.size > MAX_SESSION_BYTES || isTaken(member.session.path))
                 continue;
             const sessionId = sessionIdOf(member.agent, member.session.path);
             if (sessionId === null)
@@ -352,7 +380,7 @@ const AGENT_ORDER = DIALECTS.map((dialect) => dialect.id);
 function folderRows(repo) {
     const byDir = new Map();
     for (const candidate of repo.candidates) {
-        const counts = byDir.get(candidate.dir) ?? { "claude-code": 0, "codex-cli": 0, cursor: 0, antigravity: 0 };
+        const counts = byDir.get(candidate.dir) ?? { "claude-code": 0, "codex-cli": 0, cursor: 0, antigravity: 0, pi: 0 };
         counts[candidate.agent] += 1;
         byDir.set(candidate.dir, counts);
     }
@@ -459,7 +487,7 @@ export function firstRecordedCwd(path) {
     return found === undefined ? { kind: "none" } : { kind: "found", cwd: found.value };
 }
 /**
- * Does the folder the session recorded still resolve to the clone it was matched to?
+ * Does the folder the session recorded still resolve to the clone it was matched to? "silent": git didn't say.
  *
  * ⛔ The recorded value must be ABSOLUTE. A relative one (`.`) would resolve against whatever directory this process runs in,
  * and a crafted transcript could then name the clone it is run from.
@@ -468,8 +496,8 @@ function folderMatches(recorded, commonDir) {
     if (!isAbsolute(recorded))
         return false;
     try {
-        const keys = resolveProjectKeys(realpathSync(recorded));
-        return keys !== null && keys.consent === commonDir;
+        const folder = realpathSync(recorded);
+        return unlessSilent(() => resolveProjectKeys(folder, true)?.consent === commonDir);
     }
     catch {
         // Deleted, or not reachable: a folder that is not this clone.
@@ -491,6 +519,13 @@ function runningSessionIds(env) {
 }
 /** The disposition classes of §10.14, from what the close returned. */
 function classify(outcome) {
+    // Nothing went, and not because everything had: true under every outcome, also a `delivered` that owed no seal.
+    if ("delivery" in outcome && outcome.delivery.kind === "nothing-to-send") {
+        if (outcome.delivery.why === "read-failed")
+            return { kind: "failed", reason: BACKFILL.couldntBeRead };
+        if (outcome.delivery.why === "unwritable")
+            return { kind: "failed", reason: BACKFILL.stateNotSaved };
+    }
     switch (outcome.kind) {
         case "stopped":
             return { kind: "rejected" };
@@ -677,7 +712,12 @@ async function uploadOne(run, candidate) {
     }
     if (candidate.sessionId === null)
         return { kind: "failed", reason: BACKFILL.unrecognisedFileName };
-    const keys = resolveProjectKeys(candidate.clone);
+    // ⛔ The plan's test for this file too: a Codex sub-agent's candidate comes here again with its parent's, which the plan may have left out.
+    if (candidate.firstReflogSec !== undefined && olderThanClone(found.mtimeMs, candidate.firstReflogSec))
+        return { kind: "skipped", reason: BACKFILL.olderThanClone };
+    const keys = unlessSilent(() => resolveProjectKeys(candidate.clone, true));
+    if (keys === "silent")
+        return { kind: "failed", reason: BACKFILL.gitSilent };
     if (keys === null)
         return { kind: "failed", reason: BACKFILL.noRepoIdentity };
     // ⛔ THE CONSENT GATE AGAIN, BEFORE ANYTHING IS READ. The offer was planned a while ago; `vibecommit off` (or a removed grant)
@@ -690,14 +730,17 @@ async function uploadOne(run, candidate) {
         if (codex !== null)
             return codex;
     }
-    // Exception 1. A Claude Code session says where it started inside its own transcript; Codex's index already did.
-    if (candidate.agent === "claude-code") {
+    // Exception 1. A session of Claude Code or Pi says where it started inside its own transcript; Codex's index already did.
+    if (candidate.agent === "claude-code" || candidate.agent === "pi") {
         const recorded = run.readCwd(candidate.path);
         if (recorded.kind === "unreadable")
             return { kind: "skipped", reason: BACKFILL.couldntBeRead };
         if (recorded.kind === "none")
             return { kind: "skipped", reason: BACKFILL.folderNotRecorded };
-        if (!folderMatches(recorded.cwd, candidate.commonDir))
+        const matches = folderMatches(recorded.cwd, candidate.commonDir);
+        if (matches === "silent")
+            return { kind: "failed", reason: BACKFILL.gitSilent };
+        if (!matches)
             return { kind: "skipped", reason: BACKFILL.folderDiffers };
     }
     const quiet = ctx.now().getTime() - found.mtimeMs >= SESSION_LIVE_WINDOW_MS;
@@ -788,6 +831,10 @@ async function uploadParent(run, candidate) {
         if (codex !== null)
             return codex;
     }
+    // ⛔ The scan was told that this folder is in no repository. If it is in one, the session belongs to that one's offer: only there is it asked whether it
+    // is older than the clone, and so may be another repository's. The disk says it, not git, which may be wrong twice.
+    if (workTreeRootOf(candidate.dir, new Map()) !== null)
+        return { kind: "failed", reason: BACKFILL.gitSilent };
     run.closed.add(candidate.sessionId);
     const releases = [];
     try {
@@ -962,13 +1009,25 @@ export async function runBackfill(ctx, deps = {}) {
         return stop(EXIT.failure, "refused");
     }
     const plan = planBackfill(ctx, deps.scanMachine ?? scanMachine);
+    const silent = plan.gitSilent ?? 0;
+    const unread = plan.recordUnreadable ?? 0;
+    if (unread > 0)
+        writeLines(ctx.stdout, ["", ...wrap(BACKFILL.recordUnreadableNote(unread), 2)]);
+    if (silent > 0)
+        writeLines(ctx.stdout, ["", ...wrap(BACKFILL.gitSilentNote(silent, channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill)), 2)]);
     if (plan.total === 0) {
+        // ⛔ Not "nothing to upload" where something wasn't looked at. After a silent git the offer stays open, as after any run with more to do.
+        const all = silent + unread === 0;
+        const end = stop(all ? EXIT.empty : EXIT.ok, silent > 0 ? "stopped" : "nothing");
         // T7 (4.9): inside `connect` nothing-to-offer is silent: the ending is the same as a run with nothing to offer (the recap and URL).
         if (deps.fromConnect === true)
-            return stop(EXIT.empty, "nothing");
+            return end;
         const notes = notOfferedLines(plan, ctx.colour, ctx.home);
-        writeLines(ctx.stdout, ["", ...wrap(BACKFILL.nothingToUpload, 2), ...(notes.length > 0 ? ["", ...notes] : [])]);
-        return stop(EXIT.empty, "nothing");
+        if (all)
+            writeLines(ctx.stdout, ["", ...wrap(BACKFILL.nothingToUpload, 2)]);
+        if (notes.length > 0)
+            writeLines(ctx.stdout, ["", ...notes]);
+        return end;
     }
     writeLines(ctx.stdout, renderOffer(plan, {
         colour: ctx.colour,
@@ -1186,6 +1245,7 @@ const NOTHING_NOT_LISTED = {
     ambiguousSessions: 0,
     missingFolderSessions: 0,
     nonRepoSessions: 0,
+    gitSilentSessions: 0,
     pathReusedSessions: 0,
     noReflogClones: [],
     unindexedSessions: 0,
