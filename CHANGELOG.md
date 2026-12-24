@@ -2,6 +2,19 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.17]
+
+### Changed
+
+- **The bundled client is capture 0.28.0. It also records Pi,** the terminal agent from earendil-works/pi. This plugin sets up Claude Code
+  only: to record Pi, install the CLI and run `vibecommit connect`. See the capture client's README, in the section "Pi (0.28.0)".
+- **If you use Pi on this computer, update this plugin and the npm package both.** An older copy of the client leaves Pi's turns alone, and
+  later turns of that session with them.
+- `vibecommit resume` can go on with a session in Pi, and with one from Pi in Claude Code.
+- `vibecommit backfill` and `scan` no longer read a git that crashes, can't start or takes longer than 5 seconds as "no repository". They
+  say how many sessions weren't checked, and running `backfill` again uploads what is left. Before, `backfill` could say "Nothing to upload".
+- `vibecommit backfill` counts a session as failed when its file can't be read or its progress can't be saved, no longer as uploaded.
+
 ## [1.1.16]
 
 ### Changed
