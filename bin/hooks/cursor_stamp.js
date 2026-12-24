@@ -3,7 +3,7 @@
  * `vibecommit mcp` takes when the call arrives (`cursor_calls.ts`). Claude Code's stamp (`stamp.ts`) can write the id into the call itself;
  * here the call belongs to Cursor, and the id never goes into another vendor's tool input.
  *
- *   - It acts on our two search tools only, and only for our own server: a command that starts `vibecommit mcp`. ⛔ Whatever the server is
+ *   - It acts on our search tools only, and only for our own server: a command that starts `vibecommit mcp`. ⛔ Whatever the server is
  *     called and whichever agent the flag names, because each such server takes notes from the same folder: a call without a note of its own
  *     could take another chat's. For any other server nothing is read further and nothing is kept.
  *   - ⛔ It answers `{}` every time: no `permission`, so whether the call runs is decided by Cursor and the person, exactly as without it.
@@ -13,8 +13,11 @@ import { cliChatOf, noteCall } from "../cursor_calls.js";
 import { readAncestors } from "../process_ancestry.js";
 import { SEARCH_TOOLS } from "./stamp.js";
 export const CURSOR_STAMP_EVENT = "beforeMCPExecution";
-/** Cursor tests a matcher against `MCP:<tool>`. Where it doesn't, the check below leaves every other tool alone. */
-export const CURSOR_STAMP_MATCHER = `^MCP:(${SEARCH_TOOLS.join("|")})$`;
+/**
+ * Cursor tests a matcher against `MCP:<tool>`. Where it doesn't, the check below leaves every other tool alone. One entry each: an entry is known as ours by
+ * its matcher, so a search that is added gets an entry of its own, and the ones people already have stay as they are.
+ */
+export const CURSOR_STAMP_MATCHERS = ["^MCP:(explain_code|find_conversations)$", "^MCP:resume_session$"];
 /** `vibecommit mcp`, however it is started: by `connect` with a flag (Claude Code's too, whose setup Cursor can read), or from the docs without one. */
 const OUR_COMMAND = /\smcp(?:\s--agent=\S+)?$/;
 /** A search is a handful of short strings. */

@@ -4,11 +4,19 @@
 import { mcpUrl } from "../oauth/discovery.js";
 import { createBridge } from "./bridge.js";
 const AGENT_FLAG = "--agent=";
+/** How long a call waits for a session's last turn to be closed. The whole call has `CALL_TIMEOUT_MS`. */
+const CLOSE_LIMIT_MS = 25_000;
 export function serveMcp(argv, env, home) {
+    const selfPath = process.argv[1] ?? "";
     const bridge = createBridge({
         home,
         env,
-        selfPath: process.argv[1] ?? "",
+        selfPath,
+        closeLastTurn: async (session) => {
+            // Only now: it loads `finalize`, which is most of the CLI, and few windows ever continue a session.
+            const { closeLastTurn } = await import("../resume/close_picked.js");
+            return await closeLastTurn({ home, env, cwd: process.cwd(), nodeVersion: process.versions.node, selfPath, now: () => new Date() }, session, CLOSE_LIMIT_MS);
+        },
         agentFlag: argv.find((arg) => arg.startsWith(AGENT_FLAG))?.slice(AGENT_FLAG.length) ?? null,
         startedBy: process.ppid,
         endpoint: mcpUrl(env),

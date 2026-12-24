@@ -697,6 +697,20 @@ export function leanSessionsForRepo(home, repoKey) {
     }
     return n;
 }
+/** How many sessions in this repo have a file whose carried-over part is marked by damaged lines, so that nothing of it is sent (`resume/carried_over.ts`). */
+export function resumeDamagedForRepo(home, repoKey) {
+    const dir = repoSessionsDir(home, repoKey);
+    if (dir === null)
+        return 0;
+    let entries;
+    try {
+        entries = readdirSync(dir);
+    }
+    catch {
+        return 0;
+    }
+    return entries.filter((entry) => entry.endsWith(".json") && Object.values(readStateAt(join(dir, entry)).files).some((f) => f.resumeDamaged === true)).length;
+}
 /** The newest main-stream receipt across this repo's sessions, or null. */
 export function lastReceiptForRepo(home, repoKey) {
     const dir = repoSessionsDir(home, repoKey);
@@ -924,6 +938,8 @@ function parseFileState(value) {
         // reads as `false` — "never gone lean" — the correct default: an old file's
         // history recorded no 431 for this to carry forward.
         lean: o.lean === true,
+        ...(o.resumeDamaged === true ? { resumeDamaged: true } : {}),
+        ...(o.resumeRetold === true ? { resumeRetold: true } : {}),
     };
 }
 function nonNegative(value) {

@@ -31,7 +31,7 @@
  * label, a time, a file, a tool call, a fold, an elision, a reason) is written as a JSON string unless it has a time's, a sha's or a marker's exact shape,
  * so a line in a conversation cannot pose as a heading, an index entry or a fact of the file.
  */
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -40,9 +40,9 @@ import { READ, SIGNIN, WHY } from "../copy/index.js";
 import { EXIT } from "../exit.js";
 import { channelCommand, readSignInCommandFor } from "../install.js";
 import { mcpUrl } from "../oauth/discovery.js";
-import { stateDir } from "../paths.js";
 import { readWithSession } from "../oauth/signin.js";
 import { terminalSafe } from "../printable.js";
+import { sealKey } from "../seal_key.js";
 import { spawnTimeoutMs } from "../spawn_budget.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { writeFailure, writeLines } from "./context.js";
@@ -68,15 +68,13 @@ export const MAX_PAGES = 2000;
 export const PARTIAL_MAX_AGE_MS = 60 * 60 * 1000;
 /** A saved read stamped later than this past now is refused (a clock step, or a planted file). */
 const PARTIAL_SKEW_MS = 60 * 1000;
-/** The key saved reads are sealed with, in capture's own state folder (never in the workspace). */
-const PARTIAL_KEY_FILE = "read-partial.key";
 /** The name `git check-ignore` is asked about before anything is read. */
 const PROBE_NAME = ".probe";
 /** How many index lines the summary repeats. */
 const SUMMARY_INDEX_LINES = 8;
 const READ_TIMEOUT_MS = 15_000;
 const GIT_TIMEOUT_MS = 5_000;
-const TOKEN_RE = /^[A-Za-z0-9_.:-]{1,256}$/;
+export const TOKEN_RE = /^[A-Za-z0-9_.:-]{1,256}$/;
 const TURNS_RE = /^([1-9][0-9]{0,6})(?:-([1-9][0-9]{0,6}))?$/;
 const VIEWS = ["compact", "prompts"];
 const STATUSES = new Set(["served", "erased", "unavailable", "pending"]);
@@ -117,11 +115,11 @@ function rerunOf(args, conversation) {
 // ---------------------------------------------------------------------------
 // Failures
 // ---------------------------------------------------------------------------
-function errorCopy(code, what, why, fixLabel, fixes) {
+export function errorCopy(code, what, why, fixLabel, fixes) {
     return { code, what, why: [why], fixLabel, fixes };
 }
 /** A failure block on stderr; every fix line follows the install channel. */
-function fail(ctx, copy, exit) {
+export function fail(ctx, copy, exit) {
     writeFailure(ctx, { kind: "bad", ...copy, fixes: copy.fixes.map((f) => channelCommand(ctx.env, ctx.selfPath, f)) });
     return exit;
 }
@@ -140,12 +138,12 @@ function notAuthorized(ctx, authorized, rerun) {
             return fail(ctx, errorCopy("RECORD_ANSWER_UNREADABLE", WHY.malformedWhat, WHY.malformedWhy, WHY.readFix, [rerun]), EXIT.failure);
     }
 }
-const obj = (v) => (v !== null && typeof v === "object" && !Array.isArray(v) ? v : {});
-const arr = (v) => (Array.isArray(v) ? v : []);
-const str = (v) => (typeof v === "string" ? v : null);
-const int = (v) => (typeof v === "number" && Number.isInteger(v) ? v : null);
+export const obj = (v) => (v !== null && typeof v === "object" && !Array.isArray(v) ? v : {});
+export const arr = (v) => (Array.isArray(v) ? v : []);
+export const str = (v) => (typeof v === "string" ? v : null);
+export const int = (v) => (typeof v === "number" && Number.isInteger(v) ? v : null);
 /** One line of server text, safe to write: no control or format characters, no newline. */
-const line1 = (v) => (typeof v === "string" ? terminalSafe(v) : "");
+export const line1 = (v) => (typeof v === "string" ? terminalSafe(v) : "");
 /** Server text of several lines, safe to write. */
 const lines = (v) => (typeof v === "string" ? terminalSafe(v, true).split("\n") : []);
 /** A server string on a structural line: a JSON string, so it reads as data and cannot pose as structure. */
@@ -181,16 +179,15 @@ function versionOf(doc) {
 function freshProgress(key, conversation) {
     return { v: 2, key, outlineDocs: [], outlineNext: { conversation }, turnDocs: [], requestedTo: 0, turnNext: null };
 }
-/** One call, repeated after each rate-limit wait while the run's bounds allow (D8): its total wait, its waits in a row, and its time. */
-async function callPage(s, args) {
+export async function callPage(s, args, mayBeGone = false) {
     let inRow = 0;
-    const elapsedMs = () => s.clock() - s.startedAt;
+    const elapsedMs = () => s.clock() - s.used.startedAt;
     for (;;) {
-        if (s.pages >= MAX_PAGES)
+        if (s.used.pages >= MAX_PAGES)
             return { kind: "exit", code: fail(s.ctx, errorCopy("RECORD_ANSWER_UNREADABLE", WHY.malformedWhat, WHY.malformedWhy, WHY.readFix, [s.rerun]), EXIT.failure) };
         if (elapsedMs() >= MAX_RUN_SECONDS * 1000)
             return { kind: "stopped", reason: "time", seconds: 0 };
-        const outcome = await s.read(s.endpoint, READ_TOOL, args, {
+        const outcome = await s.read(s.endpoint, s.tool, args, {
             home: s.ctx.home,
             fetch,
             nowMs: () => s.ctx.now().getTime(),
@@ -221,33 +218,35 @@ async function callPage(s, args) {
                     return { kind: "stopped", reason: "noNumber", seconds: 0 };
                 if (inRow > MAX_CONSECUTIVE_WAITS)
                     return { kind: "stopped", reason: "inRow", seconds: wait };
-                if (s.waited + wait > MAX_TOTAL_WAIT_SECONDS)
+                if (s.used.waited + wait > MAX_TOTAL_WAIT_SECONDS)
                     return { kind: "stopped", reason: "wait", seconds: wait };
                 if (elapsedMs() + wait * 1000 > MAX_RUN_SECONDS * 1000)
                     return { kind: "stopped", reason: "time", seconds: wait };
                 writeLines(s.ctx.stderr, [READ.waiting(wait)]);
                 await s.sleep(wait * 1000);
-                s.waited += wait;
+                s.used.waited += wait;
                 continue;
             }
             if (error === "cursor_stale")
                 return { kind: "restart", saved: false };
+            if (error === "not_found" && mayBeGone)
+                return { kind: "gone" };
             if (error === "not_found")
                 return { kind: "exit", code: fail(s.ctx, errorCopy("READ_NOT_FOUND", READ.notFoundWhat, READ.notFoundWhy, READ.notFoundFix, [READ.findCommand]), EXIT.failure) };
             if (error === "invalid_arguments") {
-                return { kind: "exit", code: fail(s.ctx, errorCopy("READ_INVALID_ARGUMENT", READ.invalidWhat, line1(doc.detail) || READ.invalidWhy, READ.usageFix, [READ.usageCommand]), EXIT.usage) };
+                return { kind: "exit", code: fail(s.ctx, errorCopy("READ_INVALID_ARGUMENT", READ.invalidWhat, line1(doc.detail) || READ.invalidWhy, READ.usageFix, [s.usage]), EXIT.usage) };
             }
             return { kind: "exit", code: fail(s.ctx, errorCopy("RECORD_SERVICE_ERROR", WHY.serverErrorWhat, WHY.serverErrorWhy, WHY.readFix, [s.rerun]), EXIT.failure) };
         }
-        if (versionOf(doc) === null || str(doc.read_id) === null) {
+        if (!s.isPage(doc) || str(doc.read_id) === null) {
             return { kind: "exit", code: fail(s.ctx, errorCopy("RECORD_ANSWER_UNREADABLE", WHY.malformedWhat, WHY.malformedWhy, WHY.readFix, [s.rerun]), EXIT.failure) };
         }
-        s.pages += 1;
+        s.used.pages += 1;
         return { kind: "page", doc };
     }
 }
 /** The next call a page names, or null when it is done. */
-function nextOf(doc) {
+export function nextOf(doc) {
     const next = obj(doc.next);
     if (next.action !== "continue")
         return null;
@@ -720,35 +719,11 @@ function shellWord(path) {
 // The saved read (D8)
 // ---------------------------------------------------------------------------
 /** The saved read's file name: one per conversation, view and range. */
-function partialName(key) {
+export function partialName(key) {
     return `.partial-${key}.json`;
 }
-/** The key saved reads are sealed with: 32 random bytes in capture's own state folder, made on first use when `create`. Null when it cannot be read or made. */
-function sealKey(home, create) {
-    const path = join(stateDir(home), PARTIAL_KEY_FILE);
-    try {
-        const stat = lstatSync(path);
-        if (!stat.isFile())
-            return null;
-        const hex = readFileSync(path, "utf8").trim();
-        return hex.length === 64 && only(hex, "", 64) ? Buffer.from(hex, "hex") : null;
-    }
-    catch {
-        if (!create)
-            return null;
-        try {
-            mkdirSync(stateDir(home), { recursive: true, mode: 0o700 });
-            const hex = randomBytes(32).toString("hex");
-            writeFileAtomic(path, `${hex}\n`, 0o600);
-            return Buffer.from(hex, "hex");
-        }
-        catch {
-            return null;
-        }
-    }
-}
 /** A read's place, sealed: the turn pages, the last turn asked for, the next call, and when it was saved, MAC'd with this machine's key. */
-function sealPartial(p, savedAt, key) {
+export function sealPartial(p, savedAt, key) {
     const body = JSON.stringify({ v: p.v, key: p.key, savedAt, turnDocs: p.turnDocs, requestedTo: p.requestedTo, turnNext: p.turnNext });
     return JSON.stringify({ mac: createHmac("sha256", key).update(body).digest("hex"), body });
 }
@@ -757,7 +732,7 @@ function sealPartial(p, savedAt, key) {
  * than `PARTIAL_MAX_AGE_MS`. The file is removed as it is read: a saved place is used once, so a read that then fails starts over next time. The outline is
  * read again (`savedStillHolds` checks the pages against it).
  */
-function takePartial(path, key, conversation, home, nowMs) {
+export function takePartial(path, key, conversation, home, nowMs) {
     let raw;
     try {
         if (!lstatSync(path).isFile())
@@ -792,7 +767,7 @@ function takePartial(path, key, conversation, home, nowMs) {
     }
 }
 /** SIGINT and SIGTERM save the read, then end the process as the signal would (130, 143). */
-function stopOnSignal(save) {
+export function stopOnSignal(save) {
     const handler = (signal) => {
         save();
         process.exit(signal === "SIGINT" ? 130 : 143);
@@ -805,7 +780,7 @@ function stopOnSignal(save) {
     };
 }
 /** The failure a stopped run prints: why it stopped, and when the same command continues it. */
-function stoppedCopy(step, rerun) {
+export function stoppedCopy(step, rerun) {
     switch (step.reason) {
         case "wait":
             return errorCopy("READ_RATE_LIMITED", READ.rateLimitedWhat, READ.rateLimitedWhy(step.seconds), READ.resumeFix(step.seconds), [rerun]);
@@ -860,7 +835,7 @@ export async function readVerb(ctx, argv, deps = {}) {
     const saved = join(dir, partialName(key));
     const clock = deps.clock ?? (() => performance.now());
     const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-    const s = { ctx, endpoint, read: deps.read ?? readWithSession, sleep, clock, startedAt: clock(), rerun, pages: 0, waited: 0 };
+    const s = { ctx, endpoint, tool: READ_TOOL, isPage: (doc) => versionOf(doc) !== null, usage: READ.usageCommand, read: deps.read ?? readWithSession, sleep, clock, rerun, used: { startedAt: clock(), pages: 0, waited: 0 } };
     const loaded = takePartial(saved, key, conversation, ctx.home, ctx.now().getTime());
     if (loaded !== null)
         writeLines(ctx.stderr, [READ.resuming(loaded.turnDocs.length)]);

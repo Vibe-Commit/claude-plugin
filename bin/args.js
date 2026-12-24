@@ -12,7 +12,7 @@
 import { INGEST_TOKEN_PREFIX, REVIEW_TOKEN_PREFIX } from "./credential.js";
 import { isGithubLogin } from "./github_login.js";
 /** The user verbs this check governs: PR-A's six, and PR-B's `status`, `off` and `backfill` (T22). */
-export const CHECKED_VERBS = ["connect", "auth", "scan", "why", "read", "finalize", "report", "status", "off", "backfill", "erase", "machines", "integrations"];
+export const CHECKED_VERBS = ["connect", "auth", "scan", "why", "read", "resume", "finalize", "report", "status", "off", "backfill", "erase", "machines", "integrations"];
 export function isCheckedVerb(value) {
     return value !== undefined && CHECKED_VERBS.includes(value);
 }
@@ -45,6 +45,7 @@ export const FLAG_TABLE = {
         { name: "--turns", value: true },
         { name: "--view", value: true },
     ],
+    resume: [{ name: "--in", value: true }],
     finalize: [
         { name: "--session", value: true },
         { name: "--latest", value: false },
@@ -64,7 +65,6 @@ export const FLAG_TABLE = {
     integrations: [
         { name: "--repo", value: true },
         { name: "--renew", value: false },
-        { name: "--scope-removed", value: false },
     ],
 };
 /**
@@ -79,6 +79,7 @@ export const POSITIONALS = {
     scan: "refuse",
     why: "target",
     read: "target",
+    resume: "target",
     finalize: "refuse",
     report: "refuse",
     status: "refuse",

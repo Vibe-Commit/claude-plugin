@@ -31,6 +31,7 @@ import { codexThreadIdOf } from "./agents/codex_cli.js";
 import { admitsTranscript, agentForTranscript, DIALECTS, dialectFor, transcriptRoots } from "./agents/registry.js";
 import { CALL_LOG_BUDGET_BYTES, DIR_OVERHEAD_BYTES, boundedId, bytesOf, storedBytes } from "./bounded_id.js";
 import { nearestExistingPhysical, pathTooLong, physicalPath } from "./physical_path.js";
+import { carriedOver } from "./resume/carried_over.js";
 import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
 import { ALL_UNKNOWN, CodexTracker, DROPPED_CALL, IdMap, UNJUDGED_FILE, boundedIdEntries, carriesNames, poisonRepeated, folderFromValue, lookupIn, placesIn, ownFoldersOf, recordFolders } from "./codex_folders.js";
 import { writeFileAtomic } from "./atomic_write.js";
@@ -90,7 +91,7 @@ export const TOP_LEVEL_CWD_ONLY = {
  * ⚠ Keys are matched by their plain names. A writer that escaped an ASCII key (`"file\u005fpath"`) would be missed: no real
  * transcript writer does (they emit keys verbatim), and the redactor, which parses the same lines, has the same reach.
  */
-export function scanTranscriptKeys(path, from, to, spec, options = {}) {
+export function scanTranscriptKeys(path, start, end, spec, options = {}) {
     const maxLine = options.maxLineBytes ?? EVIDENCE_MAX_LINE_BYTES;
     // ⛔ PROGRESS IS GUARANTEED: a call that starts on a line start can always finish one maximal line (or skip a chunk of an
     // oversize one). With a budget smaller than `maxLine` a line between the two could never complete and every firing would
@@ -112,6 +113,12 @@ export function scanTranscriptKeys(path, from, to, spec, options = {}) {
         if (!stat.isFile())
             return { kind: "unreadable" };
         const size = options.maxEnd === undefined ? stat.size : Math.min(stat.size, Math.max(0, options.maxEnd));
+        const held = options.held ?? null;
+        /** Where the next line is read from: past the held bytes when `at` is in them, never past what this read may see. */
+        const past = (at) => (held !== null && at >= held.from && at < held.to ? Math.max(at, Math.min(held.to, size)) : at);
+        const from = past(start);
+        // the bytes stepped over cost nothing, so they do not use up the window
+        const to = held !== null && end > held.from && start < held.to ? end + (held.to - Math.max(start, held.from)) : end;
         const needles = needlesOf(spec, options.first === true);
         const seen = new Set();
         const hits = [];
@@ -158,7 +165,7 @@ export function scanTranscriptKeys(path, from, to, spec, options = {}) {
             parts = [];
             partBytes = 0;
             skipping = false;
-            processedTo = end;
+            processedTo = past(end);
             // A line that STARTED before `to` is complete; the next one starts at or beyond it → stop. `first` stops on a cwd.
             if (processedTo >= to || (options.first === true && hits.length > 0))
                 done = true;
@@ -204,8 +211,14 @@ export function scanTranscriptKeys(path, from, to, spec, options = {}) {
                     cursor = n;
                 }
                 else {
-                    finishLine(position + newline + 1);
+                    const next = position + newline + 1;
+                    finishLine(next);
                     cursor = newline + 1;
+                    // the held bytes begin here: the rest of this block is not this session's own
+                    if (processedTo !== next) {
+                        position = processedTo - n;
+                        break;
+                    }
                 }
             }
             position += n;
@@ -561,6 +574,14 @@ export function loadTargetRecord(home, sessionId) {
     catch {
         return null;
     }
+}
+/**
+ * The one work tree a session's turns ended in, as its record knows them; null when it knows none, or more than one. For an agent whose records don't say
+ * where they ran (`dialectIsolates`): only then can the rest of its last turn be placed.
+ */
+export function onlyWorkTree(record) {
+    const [only, ...others] = record === null ? [] : [...new Set([...Object.keys(record.roots), ...record.unresolved])].map((root) => record.roots[root]);
+    return only?.state === "repo" && others.length === 0 ? only.toplevel : null;
 }
 /** Atomic (temp + rename), mode 0600. ⛔ The CALLER holds the one per-session lock (O5); this module never takes it. */
 export function saveTargetRecord(home, record) {
@@ -1279,7 +1300,7 @@ export function pastCursorOf(isolation, cursors, options = {}) {
             return sessionMulti !== null && (sessionMulti.fileKey !== fileKey || position >= sessionMulti.at);
         },
         codexEnv,
-        begin(spec, path, fileKey, from, to) {
+        begin(spec, path, fileKey, from, to, held = null) {
             // No facts at all (a test) judges nothing; an unreadable record (`null`) judges every call unknown: neither has an observer to trust.
             if (isolation.calls === undefined || isolation.calls === null)
                 return false;
@@ -1341,6 +1362,8 @@ export function pastCursorOf(isolation, cursors, options = {}) {
                 let stop = false;
                 // The bounds are BYTES, measured on the accumulated buffer before it is decoded (C45 (3)): a multi-byte line is far longer in bytes than in characters.
                 const feed = (raw, at) => {
+                    if (held !== null && at >= held.from && at < held.to)
+                        return;
                     if (raw.length > maxGapLineBytes) {
                         stop = true;
                         return;
@@ -2372,7 +2395,16 @@ export function resolveTargets(ctx) {
         const limit = stream.fileKey === "main" ? ctx.scanLimit : undefined;
         if (limit !== undefined && prior !== undefined && prior.offset >= limit)
             continue;
+        let held;
+        try {
+            held = carriedOver(ctx.home, stream.path, from).held;
+        }
+        catch {
+            allRead = false;
+            continue;
+        }
         const result = scanTranscriptKeys(stream.path, from, from + window, spec, {
+            held,
             ...(limit === undefined ? {} : { maxEnd: limit }),
             includeUnterminatedTail: finalTail,
             maxLineBytes: ctx.seams?.maxLineBytes,

@@ -43,6 +43,7 @@ import { cliChatOf, signMainChat } from "../cursor_calls.js";
 import { EXIT } from "../exit.js";
 import { headRef, onceRepoSlug } from "../git.js";
 import { redactSpan, rulesForTranscript } from "../redact.js";
+import { carriedOver } from "../resume/carried_over.js";
 import { rememberSessionName, usableSessionName } from "../session_name.js";
 import { overwriteSecretsInSpan, overwriteSecretsInText } from "../secrets/overwrite.js";
 import { authCommandFor, connectCommandFor, signInCommandFor } from "../install.js";
@@ -1438,15 +1439,23 @@ isolation,
 streamKey) {
     let fd;
     try {
+        // ⛔ THE LAST GUARD on the conversation `vibecommit resume` loaded (`resume/carried_over.ts`): delivery moves past it, and a span that would still hold a
+        // byte of it is not read at all. A file that can't be judged throws, which reads as a failed read here: held, never sent.
+        const over = carriedOver(home, path, from);
+        if (over.held !== null && from < over.held.to && to > over.held.from)
+            return null;
         fd = openSync(path, "r");
-        const buf = Buffer.alloc(to - from);
-        const read = readSync(fd, buf, 0, buf.length, from);
+        const rules = rulesForTranscript(home, env, path);
+        // Antigravity's results are judged by the calls before them, which can stand in an earlier span: that part is read again, and left out of what is returned.
+        const start = rules.callsByPosition === true ? lastCallsBefore(fd, from) : from;
+        const buf = Buffer.alloc(to - start);
+        const read = readSync(fd, buf, 0, buf.length, start);
         const raw = read === buf.length ? buf : buf.subarray(0, read);
         const spec = isolation === undefined ? undefined : evidenceSpecFor(home, env, path);
         const fileKey = streamKey ?? streamKeyOf(path);
         // C42: a read that reaches past the scan cursor first observes whatever lies between the observed bytes and its start, then each record as it is cut.
         if (spec !== undefined)
-            isolation?.past?.begin(spec, path, fileKey, from, to);
+            isolation?.past?.begin(spec, path, fileKey, from, to, over.held);
         // Session names: the MAIN transcript's span remembers the name of each title record a multi-repository copy withholds (`session_name.ts`).
         const names = {};
         const baseScope = isolation === undefined || spec === undefined ? undefined : redactionScopeFor(isolation, spec.cwdKeys, { fileKey, trackCalls: spec.trackCalls === true, codex: spec.codexFolders === true });
@@ -1455,9 +1464,9 @@ streamKey) {
         baseScope !== undefined && fileKey === "main"
             ? Object.defineProperties({ withheldName: (kind, name) => void (usableSessionName(name) ? (names[kind] = overwriteSecretsInText(name)) : undefined) }, Object.getOwnPropertyDescriptors(baseScope))
             : baseScope;
-        const redacted = redactSpan(raw, projectRoots, rulesForTranscript(home, env, path), scope, from, planFolders(home, env));
+        const redacted = redactSpan(raw, projectRoots, rules, scope, start, planFolders(home, env), over.retold);
         isolation?.past?.end(fileKey, to);
-        const body = zstdCompressSync(overwriteSecretsInSpan(redacted.bytes));
+        const body = zstdCompressSync(overwriteSecretsInSpan(redacted.bytes.subarray(from - start)));
         rememberSessionName(body, names);
         return body;
     }
@@ -1477,6 +1486,27 @@ streamKey) {
 }
 /** How much `recordCutter` reads at a time while it looks for a newline. */
 const CUT_BLOCK_BYTES = 1024 * 1024;
+/** Where the last record that makes calls begins, before `from` and no further back than one block; `from` when there is none. */
+function lastCallsBefore(fd, from) {
+    const block = Buffer.alloc(Math.min(CUT_BLOCK_BYTES, from));
+    const base = from - block.length;
+    readSync(fd, block, 0, block.length, base);
+    for (let at = block.lastIndexOf('"tool_calls"'); at !== -1; at = at === 0 ? -1 : block.lastIndexOf('"tool_calls"', at - 1)) {
+        const line = block.lastIndexOf(0x0a, at) + 1;
+        // the first line of a block that begins inside the file is a piece of a record
+        if (line === 0 && base > 0)
+            break;
+        try {
+            const record = JSON.parse(block.subarray(line, block.indexOf(0x0a, at) + 1).toString("utf8"));
+            if (Array.isArray(record?.tool_calls))
+                return base + line;
+        }
+        catch {
+            // the words stand in a record that is not whole: look further back
+        }
+    }
+    return from;
+}
 /**
  * PR 4a — where a transcript's records end, for `deliver()` to cut a delta on.
  *

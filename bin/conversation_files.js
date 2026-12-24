@@ -1215,7 +1215,7 @@ function isIdentifierChar(code) {
  * Comments are skipped; a regular-expression literal is not told apart (the literal reading of the whole program still runs). Linear. `visit` stops the
  * walk by returning true.
  */
-function programStrings(source, visit) {
+export function programStrings(source, visit) {
     const n = source.length;
     let lastName = null; // the identifier or string just before, a key if a `:` follows
     let key = null; // set by `name:`, for the literal right after it
@@ -1310,6 +1310,18 @@ function readingOf(key, tool) {
     return "literal";
 }
 /**
+ * The history tool that hands over a whole recorded session. Its result goes by the TOOL'S NAME, in every copy: the read marker in it is the server's to
+ * recognise, and a marker whose key has changed since, or a transcript with no place for one (Cursor's), would let the text through.
+ */
+const RESUME_TOOL = "resume_session";
+const isLetter = (code) => (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+/** Whether an agent's name for a tool is `tool`, with whatever it puts before it: nothing, or its server's name and a mark. */
+export const isToolNamed = (name, tool) => name.endsWith(tool) && (name.length === tool.length || !isLetter(name.charCodeAt(name.length - tool.length - 1)));
+/** Where an agent that wraps a history tool's call writes the tool's name. */
+const TOOL_NAME_KEYS = new Set(["name", "tool", "toolName", "tool_name", "ToolName"]);
+/** The same in a program that calls tools by name (Codex's `exec`): any mention counts. */
+export const programResumesSession = (program) => program.includes(RESUME_TOOL);
+/**
  * Does any string in this tool input name the conversation folder? Each string is read by its key (`readingOf`): a shell command as the shell splits and
  * expands it, a path-taking key as the tool expands it, anything else literally. Strings under `skipKeys` (the dialect's content keys: text being WRITTEN
  * to a file, an edit's old and new strings) are not read: they are a file's content, not a place the call reads from. A string under a `nestedKeys` key is
@@ -1317,6 +1329,8 @@ function readingOf(key, tool) {
  * outside its patch body (`patchOutsideBody`). Iterative (no recursion depth to exhaust) and linear in the input's size.
  */
 export function inputNamesConversationFolder(input, skipKeys, nestedKeys = new Set(), skipText = () => false, tool = null) {
+    if (tool !== null && isToolNamed(tool, RESUME_TOOL))
+        return true;
     // One expansion budget for the whole call: a call of many commands (a `command` array, nested arguments) FAILS CLOSED past it.
     const budget = callBudget();
     const stack = [{ node: input, key: null }];
@@ -1338,6 +1352,8 @@ export function inputNamesConversationFolder(input, skipKeys, nestedKeys = new S
             continue;
         }
         for (const [name, value] of Object.entries(node)) {
+            if (typeof value === "string" && TOOL_NAME_KEYS.has(name) && isToolNamed(value, RESUME_TOOL))
+                return true;
             if (skipKeys.has(name))
                 continue;
             if (typeof value === "string" && nestedKeys.has(name)) {
