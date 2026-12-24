@@ -2,6 +2,15 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.12]
+
+### Changed
+
+- **The bundled client is capture 0.25.0, which overwrites secrets on your machine before it uploads a transcript.** Earlier versions
+  uploaded them, and our server replaced them. The server still checks everything it receives, and your record looks the same:
+  `[REDACTED:<kind>]`. It works from a list of patterns, so a secret that matches none of them is still uploaded. See the capture
+  client's README, in the section "Secrets are overwritten on your machine, before upload (0.25.0)".
+
 ## [1.1.11]
 
 ### Changed
