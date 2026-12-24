@@ -15,17 +15,28 @@
  *   - NO START LINE, but an end line of ours in the part not sent yet: a copy that lost its beginning (a sub-agent given the last part of its parent's
  *     history). Nothing up to and including that line is sent.
  *
- * A fork copies the loaded conversation with its two lines, so the rule holds there with no note kept beside the session.
+ * A fork copies the loaded conversation with its two lines, so the rule holds there with no note kept beside the session. In Pi the whole copy is held back,
+ * whatever is in it, and so is everything after the session changed its folder (`until`): both are worked out in `agents/pi_held.ts`, and this rule reads on
+ * behind the copy.
  *
  * It also says whether the agent's own words about the session can be about the loaded one (`retold`): its automatic title, its recap, its compaction
  * record. True for a session with a start line, and for a file that STARTS at a compaction summary: a fork made after a compaction begins there, with
  * neither line, and nothing in it says what it was forked from. And for a file that lost its start line and has an end line: true for as long as the file
  * is sent, which is why delivery keeps it in the file's state (`resumeRetold`) and hands it back here. Such records are not sent (`redact.ts`).
  */
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync } from "node:fs";
+import { piFactsOf, piHeld } from "../agents/pi_held.js";
+import { piSessionOf } from "../paths.js";
+import { linesFrom, linesWith, parsedLine } from "../session_lines.js";
 import { END_NEEDLE, readEnd, readStart, START_NEEDLE } from "./marker.js";
-const CHUNK_BYTES = 256 * 1024;
-const NEWLINE = 0x0a;
+/** The bytes held back that a reader at `at` meets next, or null. What nothing is sent after (`until`) is held back to the end of the file, however long it gets. */
+export function heldAfter({ held, until }, at) {
+    if (until === undefined || held?.damaged === true)
+        return held;
+    if (held !== null && held.to >= until)
+        return { from: Math.min(held.from, until), to: Number.MAX_SAFE_INTEGER };
+    return held !== null && at < held.to ? held : { from: until, to: Number.MAX_SAFE_INTEGER };
+}
 /** An agent can write one message in two forms, with records of its own between them: how many lines after an end line may hold its other copy. */
 const COPY_LINES = 16;
 /** What a `user` record that only echoes a slash command begins with. */
@@ -48,7 +59,7 @@ const within = (text, tag) => {
     return text.slice(open + tag.length + 2, close < open ? text.length : close);
 };
 /**
- * The message to the agent that a record holds, in the four agents' forms, else null. `injected`: a form that also carries text no person sent (Codex's
+ * The message to the agent that a record holds, in the five agents' forms, else null. `injected`: a form that also carries text no person sent (Codex's
  * `response_item` twin of a message, which is also how it hands the agent its instructions), so by itself it does not make a first message.
  */
 function messageOf(record) {
@@ -68,6 +79,8 @@ function messageOf(record) {
     if (record.type === "USER_INPUT" && typeof record.content === "string")
         return { text: within(record.content, "USER_REQUEST") };
     const message = isObj(record.message) ? record.message : null;
+    if (record.type === "message")
+        return message?.role === "user" ? { text: joined(message.content, "\n") ?? "" } : null; // Pi
     if (message === null || (record.type !== "user" && record.role !== "user"))
         return null;
     // Claude Code's own notes and its summary of the conversation are `user` records too, and so are the echoes of a slash command
@@ -79,57 +92,24 @@ function messageOf(record) {
     // Cursor's records have a role and no type, and only Cursor puts the tag there: in Claude Code's it is part of what the person wrote
     return { text: record.type === "user" ? text : within(text, "user_query") };
 }
-/** The file's lines from `at`, each with where it starts and where the next one does. The last may lack its newline. */
-function* linesFrom(fd, at, size) {
-    let parts = [];
-    let start = at;
-    for (let position = at; position < size;) {
-        const block = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, size - position));
-        const n = readSync(fd, block, 0, block.length, position);
-        if (n <= 0)
-            throw new Error("the session file could not be read to its end");
-        let from = 0;
-        for (let i = block.subarray(0, n).indexOf(NEWLINE); i !== -1; i = block.subarray(0, n).indexOf(NEWLINE, from)) {
-            parts.push(block.subarray(from, i));
-            const end = position + i + 1;
-            yield { bytes: parts.length === 1 ? parts[0] : Buffer.concat(parts), start, end };
-            parts = [];
-            start = end;
-            from = i + 1;
-        }
-        if (from < n)
-            parts.push(block.subarray(from, n));
-        position += n;
-    }
-    if (parts.length > 0)
-        yield { bytes: Buffer.concat(parts), start, end: size };
-}
-function parsed(bytes) {
-    try {
-        return JSON.parse(bytes.toString("utf8"));
-    }
-    catch {
-        return null;
-    }
-}
 /** The message a line holds, when the line can hold one at all (`needle`: only when it has these bytes). */
 function messageIn(bytes, needle) {
     if (needle !== undefined ? !bytes.includes(needle) : !(bytes.includes("user") || bytes.includes("User") || bytes.includes("USER")))
         return null;
-    return messageOf(parsed(bytes));
+    return messageOf(parsedLine(bytes));
 }
-/** What a file's beginning says: a start line and what it holds back, or no start line at all (`held` null). */
-function fromTheStart(home, fd, size) {
+/** What a file's beginning says, read from `at`: a start line and what it holds back, or no start line at all (`held` null). */
+function fromTheStart(home, fd, size, at) {
     let retold = false;
     let start = null;
     let end = null;
     let since = 0;
-    for (const line of linesFrom(fd, 0, size)) {
+    for (const line of linesFrom(fd, at, size)) {
         if (start === null) {
             const message = messageIn(line.bytes);
             if (message === null) {
                 if (!retold && line.bytes.includes("isCompactSummary"))
-                    retold = parsed(line.bytes)?.isCompactSummary === true;
+                    retold = parsedLine(line.bytes)?.isCompactSummary === true;
                 continue;
             }
             const verdict = readStart(home, message.text);
@@ -160,36 +140,13 @@ function fromTheStart(home, fd, size) {
         return { held: null, retold };
     return { held: end === null ? { from: 0, to: size, damaged: true } : { from: start.from, to: end }, retold: true };
 }
-/**
- * Where the last end line of ours in `[from, to)` ends, or null. The bytes are searched for its opening words, and only a line that has them is read as a
- * record: a first upload can have hundreds of megabytes to look through.
- */
+/** Where the last end line of ours in `[from, to)` ends, or null. */
 function lastEndLine(home, fd, from, to, size) {
     let last = null;
-    const keep = END_NEEDLE.length - 1;
-    const block = Buffer.allocUnsafe(CHUNK_BYTES);
-    /** Where the line that is being read starts. */
-    let lineStart = from;
-    for (let position = from; position < to;) {
-        const n = readSync(fd, block, 0, Math.min(block.length, to - position), position);
-        if (n <= 0)
-            throw new Error("the session file could not be read to its end");
-        const bytes = block.subarray(0, n);
-        const at = bytes.indexOf(END_NEEDLE);
-        if (at !== -1) {
-            const before = bytes.lastIndexOf(NEWLINE, at);
-            const line = linesFrom(fd, before === -1 ? lineStart : position + before + 1, size).next().value;
-            const message = messageIn(line.bytes, END_NEEDLE);
-            if (message !== null && readEnd(home, message.text) !== null)
-                last = line.end;
-            lineStart = position = line.end;
-            continue;
-        }
-        const newline = bytes.lastIndexOf(NEWLINE);
-        if (newline !== -1)
-            lineStart = position + newline + 1;
-        // the words can lie across two blocks
-        position += position + n >= to ? n : Math.max(1, n - keep);
+    for (const line of linesWith(fd, END_NEEDLE, from, to, size)) {
+        const message = messageIn(line.bytes, END_NEEDLE);
+        if (message !== null && readEnd(home, message.text) !== null)
+            last = line.end;
     }
     return last;
 }
@@ -227,16 +184,22 @@ export function carriedOver(home, path, sent, retold = false) {
         if (!stat.isFile())
             return NOTHING;
         const name = [home, path, stat.dev, stat.ino].join("\0");
-        const id = [name, stat.size, stat.mtimeMs].join("\0");
+        const isPi = piSessionOf(path) !== null;
+        const id = [name, stat.size, stat.mtimeMs, isPi ? piFactsOf(home, path) : ""].join("\0");
         let file = known.get(id);
         if (file === undefined) {
-            file = { start: fromTheStart(home, fd, stat.size), searchedFrom: stat.size, lastEnd: null };
+            const pi = isPi ? piHeld(home, path, fd, stat.size) : null;
+            // a fork from inside a loaded conversation has its start line and not its end line, so the look begins behind what the fork copied
+            file = { pi, start: fromTheStart(home, fd, stat.size, pi?.recorded?.to ?? 0), searchedFrom: stat.size, lastEnd: null };
             if (known.size >= KNOWN_MAX)
                 known.clear();
             known.set(id, file);
         }
+        const until = file.pi === null || file.pi.until === null ? {} : { until: file.pi.until };
+        const recorded = file.pi?.recorded ?? null;
+        const both = (more) => recorded === null || more?.damaged === true ? more : { from: recorded.from, to: Math.max(recorded.to, more?.to ?? 0) };
         if (file.start.held !== null)
-            return file.start;
+            return { ...file.start, ...until, held: both(file.start.held) };
         // no start line: only an end line in what was not sent yet can still hold something back
         const unsent = sent > stat.size ? 0 : sent;
         if (unsent < file.searchedFrom) {
@@ -248,7 +211,8 @@ export function carriedOver(home, path, sent, retold = false) {
             lostStart.delete(name);
         if (retold || file.lastEnd !== null || lostStart.has(name))
             lostStart.set(name, stat.size);
-        return { held: file.lastEnd === null || file.lastEnd <= unsent ? null : { from: 0, to: file.lastEnd }, retold: file.start.retold || lostStart.has(name) };
+        const held = both(file.lastEnd === null || file.lastEnd <= unsent ? null : { from: 0, to: file.lastEnd });
+        return { held, retold: file.start.retold || lostStart.has(name), ...until };
     }
     finally {
         closeSync(fd);

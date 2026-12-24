@@ -26,7 +26,7 @@
  */
 import { revokeRepoLocally } from "../grants_apply.js";
 import { realpathSync } from "node:fs";
-import { AGENT_HOOKS, ARGS, COMMANDS, FINALIZE, OFF, STATUS, URLS, relativeAge } from "../copy/index.js";
+import { ARGS, COMMANDS, FINALIZE, OFF, STATUS, URLS, relativeAge } from "../copy/index.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { shownToken } from "../args.js";
 import { authCommandFor, channelCommand } from "../install.js";
@@ -53,7 +53,7 @@ import { accountStatusLines, revokeThisMachine } from "./status_account.js";
 import { accountRowsFor, machineStatus } from "./status_machine.js";
 import { writeFailure, writeLines } from "./context.js";
 import { stoppedSyncReason } from "./sync_reason.js";
-import { agentConfigWarnLines, codexHooksHere, hookStateLines, setupUnfinished, setupUnfinishedJson, setupUnfinishedLines } from "./status_hooks.js";
+import { agentConfigWarnLines, agentOwnWayLines, hookStateLines, setupUnfinished, setupUnfinishedJson, setupUnfinishedLines } from "./status_hooks.js";
 import { setupState } from "../setup_state.js";
 import { syncForVerb } from "../grants_verb.js";
 /** §10.3 indents the gutter rows four columns under the state line. */
@@ -429,9 +429,8 @@ account = []) {
     lines.push(...hookStateLines(ctx, setup, on));
     // T8 (4.2, DX-13): an agent config this installer refuses or cannot write (outside the 4.4a predicate).
     lines.push(...agentConfigWarnLines(ctx));
-    // Codex runs no user-level hook until the user trusts it. T8 (D-CODEX): said only where Codex hooks exist on this machine.
-    if (on && codexHooksHere(ctx))
-        lines.push("", ...wrap(AGENT_HOOKS.codexTrust, 2));
+    if (on)
+        lines.push(...agentOwnWayLines(ctx));
     lines.push(...account);
     lines.push("", ...actionLines(ctx, on));
     writeLines(ctx.stdout, lines);

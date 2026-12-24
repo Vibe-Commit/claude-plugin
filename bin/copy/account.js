@@ -19,7 +19,7 @@ export const ACCOUNT = {
     failedWhat: "The VibeCommit server could not answer.",
     againFix: "Run it again:",
     // --- values ---
-    agent: (id) => ({ "claude-code": "Claude Code", "codex-cli": "Codex", cursor: "Cursor", antigravity: "Antigravity" })[id] ?? id,
+    agent: (id) => ({ "claude-code": "Claude Code", "codex-cli": "Codex", cursor: "Cursor", antigravity: "Antigravity", pi: "Pi" })[id] ?? id,
 };
 export const MACHINES = {
     heading: (account) => (account === null ? "Signed in to your account:" : `Signed in as @${account}:`),

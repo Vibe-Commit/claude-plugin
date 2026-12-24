@@ -111,15 +111,19 @@ function hooksWritable(dir) {
 /**
  * Repair (c). A refused agent is not repaired (its file is the user's to fix), and neither is an unwritable one. An agent
  * with none of ours is not missing anything. The plugin channel reports only the stale arm (ENG-28).
+ *
+ * Pi's add-on is one file, there as a whole or not, so one that is gone or cut off has none of ours. It is missing where another agent has its hooks; where
+ * none has, repair (f) says so for all of them.
  */
 function agentRepairs(verdicts, plugin) {
     const out = [];
+    const setUp = verdicts.some((verdict) => verdict.kind === "readable" && verdict.ours !== "none");
     for (const verdict of verdicts) {
         if (verdict.kind !== "readable" || verdict.unwritable !== null)
             continue;
         if (verdict.stale)
             out.push({ agentId: verdict.agentId, kind: "stale" });
-        else if (verdict.ours === "some" && !plugin)
+        else if ((verdict.ours === "some" || (verdict.agentId === "pi" && verdict.ours === "none" && setUp)) && !plugin)
             out.push({ agentId: verdict.agentId, kind: "missing" });
     }
     return out;

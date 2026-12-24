@@ -68,12 +68,15 @@
  *
  * Antigravity's is a third (`NAMED_HOOK`): measured with `agy` 1.6.3, which ran the flat entries under a hook of any name, in seconds.
  *
+ * Pi's is no document at all: one whole file of ours (`agents/pi_addon.ts`). Its first line says so, and a file without that line is never written over.
+ *
  * ⚠ **Writing the wrong shape does not error.** It produces a file that parses,
  * registers nothing, and reports success — the same matches-nothing failure as
  * an unrecognised event name, relocated to the document level.
  */
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync, } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { piAddon, piAddonProgram } from "./agents/pi_addon.js";
 /**
  * What marks an entry as ours — the FAST PATH, not the whole identity.
  *
@@ -176,6 +179,15 @@ function parseOurCommand(command) {
 function unquote(quoted) {
     return quoted.replace(/\\(["\\$`])/g, "$1");
 }
+/** Pi's add-on is ours or it is not: there is nothing to merge. A file VibeCommit didn't write stays as it is, also an empty one. */
+function wholeFile(raw, registrations) {
+    const there = raw !== null;
+    if (there && piAddonProgram(raw) === null)
+        return { kind: "refused", why: "VibeCommit didn't write it" };
+    const events = registrations.map((registration) => registration.event);
+    const program = parseOurCommand(registrations[0]?.command ?? "")?.binPath ?? "";
+    return { kind: "merged", text: piAddon(program), added: there ? [] : events, updated: there ? events : [], foreign: 0 };
+}
 /**
  * ⛔ **THE WHOLE MERGE, AS A PURE FUNCTION ON TEXT.**
  *
@@ -193,6 +205,8 @@ export function mergeHookDocument(raw, shape, registrations,
  * and costs at most a duplicate. `writeAgentHooks` passes `existsSync`.
  */
 binaryExists = () => true) {
+    if (shape === "pi")
+        return wholeFile(raw, registrations);
     let doc;
     if (raw === null || raw.trim() === "") {
         doc = {};
@@ -349,6 +363,9 @@ function isOurs(entry, shape, registration, binaryExists) {
 export function hasRegistration(raw, shape, registration, binaryExists = existsSync) {
     if (raw === null)
         return false;
+    // whole, and as this version writes it, for whatever program it starts
+    if (shape === "pi")
+        return raw === piAddon(piAddonProgram(raw) ?? "");
     let doc;
     try {
         doc = JSON.parse(raw);
@@ -369,6 +386,11 @@ export function hasRegistration(raw, shape, registration, binaryExists = existsS
 export function registrationStale(raw, shape, registration, binaryExists = existsSync) {
     if (raw === null)
         return false;
+    const mine = parseOurCommand(registration.command);
+    if (shape === "pi") {
+        const theirs = piAddonProgram(raw) ?? "";
+        return theirs !== "" && theirs !== mine?.binPath && !binaryExists(theirs);
+    }
     let doc;
     try {
         doc = JSON.parse(raw);
@@ -377,7 +399,6 @@ export function registrationStale(raw, shape, registration, binaryExists = exist
         return false;
     }
     const entries = entriesIn(doc, shape, registration.event);
-    const mine = parseOurCommand(registration.command);
     if (!Array.isArray(entries) || mine === null)
         return false;
     return entries.some((entry) => {

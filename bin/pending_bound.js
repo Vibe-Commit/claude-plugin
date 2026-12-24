@@ -18,6 +18,8 @@
  *   - `type:"user"` whose `message.content` is a STRING (a tool_result is an array; an `isMeta` record is skipped), or
  *   - `type:"queue-operation"` with `operation:"enqueue"` (the resume-time record `claude -p --resume` writes first), or
  *   - `type:"USER_INPUT"` (Antigravity), whose time is `created_at`, in whole seconds rounded down: never later than the real one.
+ *   - `type:"message"` with the role `user` (Pi). Its `!` commands have a role of their own and are skipped: their line is written when the command ends, so
+ *     its time is later than a commit made in it. A commit that only such a command made after a long pause can lose its link, and never gets a wrong one.
  * Local slash-command / `!` records are skipped (`LOCAL_RECORD`); a skill command's record is not one of them, it begins a turn.
  * A prompt always precedes the turn's tool calls, so it is never later than a commit made in the turn.
  *
@@ -66,6 +68,8 @@ const NONE = { kind: "none" };
 export function isPromptLike(rec) {
     if (rec.type === "USER_INPUT")
         return true;
+    if (rec.type === "message")
+        return rec.message?.role === "user";
     if (rec.type === "queue-operation")
         return rec.operation === "enqueue";
     if (rec.type !== "user" || rec.isMeta === true)
@@ -199,7 +203,7 @@ function recordOf(line) {
 }
 /** Is this line part of the conversation, or no record at all? Anything else is metadata, which the record cap does not count. */
 function countsTowardCap(rec) {
-    return rec === null || rec.type === "user" || rec.type === "assistant" || rec.type === "PLANNER_RESPONSE" || rec.type === "GENERIC";
+    return rec === null || rec.type === "user" || rec.type === "assistant" || rec.type === "message" || rec.type === "PLANNER_RESPONSE" || rec.type === "GENERIC";
 }
 /** One complete line's record: its turn-start answer if it is a prompt-like record with a valid timestamp, else null. */
 function promptStart(r, nowMs) {

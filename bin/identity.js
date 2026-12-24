@@ -10,6 +10,8 @@
  *  - the ingest URL (a different server is a different account),
  *  - the credential SOURCE: the constant `file` for the saved credential, and for `VIBECOMMIT_TOKEN` a hash of the token itself,
  *  - `CLAUDE_CONFIG_DIR` and `CODEX_HOME` (a different agent profile is a different set of transcripts).
+ *  - `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`, for the same reason, and only when one is set: without them the digest is the one every
+ *    version before Pi wrote, so nothing that waits in the queue is stranded.
  *
  *  - the ACCOUNT of the saved credential, once this machine has switched accounts (`upload_account.ts`); absent before that.
  *
@@ -26,6 +28,8 @@ export function credentialSourceOf(env) {
     const token = env.VIBECOMMIT_TOKEN?.trim() ?? "";
     return token === "" ? "file" : `env:${createHash("sha256").update(token).digest("hex")}`;
 }
+/** Each with its name, so neither can stand in for the other or for the account. */
+const piFolders = (env) => ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"].flatMap((name) => ((env[name] ?? "") === "" ? [] : [`${name}=${env[name]}`]));
 /**
  * The digest. Each field is length-prefixed, so ("ab","c") and ("a","bc") cannot collide, and an absent variable differs from an empty one
  * only if nobody can tell them apart (they behave identically), which is why both read as "".
@@ -35,7 +39,7 @@ export function identityDigest(input) {
     const source = credentialSourceOf(input.env);
     // Only the saved credential has an account here: an environment token already names itself.
     const account = source === "file" && input.account != null ? [input.account] : [];
-    for (const part of [input.url, source, input.env.CLAUDE_CONFIG_DIR ?? "", input.env.CODEX_HOME ?? "", ...account]) {
+    for (const part of [input.url, source, input.env.CLAUDE_CONFIG_DIR ?? "", input.env.CODEX_HOME ?? "", ...account, ...piFolders(input.env)]) {
         hash.update(`${Buffer.byteLength(part)}:`);
         hash.update(part);
     }

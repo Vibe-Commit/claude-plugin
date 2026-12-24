@@ -15,6 +15,7 @@
  */
 import { AGENT_HOOKS, COMMANDS, COMMIT_HOOK, STATUS } from "../copy/index.js";
 import { channelCommand, installChannel } from "../install.js";
+import { piSessionsElsewhere } from "../agents/pi.js";
 import { agentHookVerdicts } from "../agent_install.js";
 import { terminalSafe } from "../printable.js";
 import { renderErrorBlock, wrap } from "../term.js";
@@ -24,12 +25,20 @@ const AGENT_LABELS = {
     "codex-cli": "Codex CLI",
     cursor: "Cursor",
     antigravity: "Antigravity",
+    pi: "Pi",
 };
 /**
- * T8 (D-CODEX): does this machine hold any of our Codex hooks? The Codex trust line in `status` prints only then. Read-only.
+ * What an agent does by its own settings and `connect` can't change, for each agent this machine holds our hooks of. Read-only.
+ *   - Codex runs no user-level hook until the user trusts it.
+ *   - Pi's settings can move its sessions to a folder we don't read.
  */
-export function codexHooksHere(ctx) {
-    return agentHookVerdicts(ctx.home, ctx.env, ctx.selfPath).some((v) => v.agentId === "codex-cli" && v.kind === "readable" && v.ours !== "none");
+export function agentOwnWayLines(ctx) {
+    const ours = new Set(agentHookVerdicts(ctx.home, ctx.env, ctx.selfPath).flatMap((v) => (v.kind === "readable" && v.ours !== "none" ? [v.agentId] : [])));
+    const piFolder = ours.has("pi") ? piSessionsElsewhere(ctx.home, ctx.env) : null;
+    return [
+        ...(ours.has("codex-cli") ? ["", ...wrap(AGENT_HOOKS.codexTrust, 2)] : []),
+        ...(piFolder === null ? [] : ["", ...wrap(AGENT_HOOKS.piElsewhere(terminalSafe(piFolder)), 2)]),
+    ];
 }
 /**
  * T8 (4.2, DX-13, ENG-17): one `warn` block per installed agent whose config the installer refuses (its parse check, run on the text), or

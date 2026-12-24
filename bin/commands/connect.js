@@ -173,24 +173,29 @@ async function connectAgents(ctx, options, deps) {
     if (tools !== null)
         await chooseTools(ctx, tools, "no");
     await applyTools(ctx, tools);
-    cursorHooks(ctx, options);
+    askingHooks(ctx, options);
     const got = await obtainCredential(ctx, deps, options, undefined, { renew: await renewalWanted(ctx, options, deps) });
     if (run !== null)
         noteSignIn(run, got);
     return endOn(ctx, got.kind === "exit" ? got.code : EXIT.ok, tools, run, options);
 }
+/** The agents where only our hooks can say which session a search comes from: Cursor's (`cursor_calls.ts`), and Pi's add-on. */
+const NAMED_BY_HOOKS = ["cursor", "pi"];
 /**
- * `--agents cursor` puts Cursor's hooks right too: without ours a search there can't say which chat is asking (`cursor_calls.ts`), so the
- * entry alone would be half of it. ⛔ Only where something is captured, as everywhere, and only from a copy that stays where it is.
+ * `--agents cursor` and `--agents pi` put those hooks right too: without them a search there can't say which session is asking, so the entry alone would
+ * be half of it. ⛔ Only where something is captured, as everywhere, and only from a copy that stays where it is.
  */
-function cursorHooks(ctx, options) {
-    if (options.agents?.includes("cursor") !== true || machineCapture(ctx.home).kind !== "on" || !staysPut(ctx))
+function askingHooks(ctx, options) {
+    const named = NAMED_BY_HOOKS.filter((id) => options.agents?.includes(id) === true);
+    if (named.length === 0 || machineCapture(ctx.home).kind !== "on" || !staysPut(ctx))
         return;
-    const verdict = agentHookVerdicts(ctx.home, ctx.env, ctx.selfPath).find(({ agentId }) => agentId === "cursor");
-    if (verdict === undefined || (verdict.kind === "readable" && verdict.ours === "all" && !verdict.stale))
+    const wrong = agentHookVerdicts(ctx.home, ctx.env, ctx.selfPath)
+        .filter((verdict) => named.includes(verdict.agentId) && (verdict.kind !== "readable" || verdict.ours !== "all" || verdict.stale))
+        .map(({ agentId }) => agentId);
+    if (wrong.length === 0)
         return;
     setupBeatStart(ctx, true);
-    agentHookBeat(ctx, connectRerunOf(ctx, options), null, true, ["cursor"]);
+    agentHookBeat(ctx, connectRerunOf(ctx, options), null, true, wrong);
 }
 /** The last lines of a run that has done its work: what to ask an agent next, after what an agent's own run has to pass on. */
 function endOn(ctx, code, tools, run, options) {
@@ -1296,6 +1301,7 @@ const AGENT_LABELS = {
     "codex-cli": "Codex CLI",
     cursor: "Cursor",
     antigravity: "Antigravity",
+    pi: "Pi",
 };
 /** Pin the test capture's transcript for `projectKey`, judging its age now. Reads only. */
 export function pinTestTranscript(ctx, projectKey) {

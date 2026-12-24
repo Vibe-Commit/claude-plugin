@@ -8,7 +8,7 @@
 import { DIALECTS, runningAgent } from "../agents/registry.js";
 import { COMMANDS, shortDate } from "../copy/index.js";
 import { AGENT_FLAG_NAMES, AGENT_NAMES, HISTORY_TOOLS } from "../copy/history_tools.js";
-import { addTools, entryIsDead, readTools, removeTools, staysPut, undoTools, writtenByConnect } from "../history_tools.js";
+import { addTools, entryIsDead, readTools, removeTools, startsMcp, staysPut, undoTools, writtenByConnect } from "../history_tools.js";
 import { EXIT } from "../exit.js";
 import { channelCommand, installThenConnectAgents } from "../install.js";
 import { machineCapture } from "../machine_state.js";
@@ -41,7 +41,7 @@ export async function chooseTools(ctx, run, asks) {
     }
     if (!canAsk(ctx)) {
         const running = run.setUp ? null : run.running();
-        if (running !== null && running !== "unknown")
+        if (running !== null && running !== "unknown" && readTools(ctx, running).state !== "off")
             run.add = [running];
         return true;
     }
@@ -79,7 +79,8 @@ export async function chooseTools(ctx, run, asks) {
         if (picked === null)
             return true;
         run.add = picked.map((agent) => agent.agentId);
-        run.remove = choices.filter((agent) => agent.state === "added" && !picked.includes(agent)).map((agent) => agent.agentId);
+        const has = (agent) => hasTools(agent) || (agent.entry !== null && startsMcp(agent.entry));
+        run.remove = choices.filter((agent) => has(agent) && !picked.includes(agent)).map((agent) => agent.agentId);
         return true;
     }
     return false;
@@ -129,14 +130,15 @@ export async function applyTools(ctx, run) {
         const removing = run.remove.includes(id) || second;
         if (!removing && !run.add.includes(id) && !putRight.includes(id))
             continue;
-        const change = removing ? await removeTools(ctx, id) : await addTools(ctx, id);
-        if ((change.kind === "added" || change.kind === "folders-left") && before.state !== "added")
+        const change = removing ? await removeTools(ctx, id) : await addTools(ctx, id, run.add.includes(id));
+        const stillOff = change.kind === "added" && readTools(ctx, id).state === "off";
+        if ((change.kind === "added" || change.kind === "folders-left") && before.state !== "added" && !stillOff)
             run.gained.push(id);
         if (change.kind === "needs-package")
             waiting.push(id);
         if (run.named?.includes(id) === true && !["added", "already", "plugin", "removed"].includes(change.kind))
             run.missed = true;
-        row(id, second && change.kind === "removed" ? HISTORY_TOOLS.byPlugin : wordFor(change, removing));
+        row(id, stillOff ? HISTORY_TOOLS.stillOff : second && change.kind === "removed" ? HISTORY_TOOLS.byPlugin : wordFor(change, removing));
         if (change.kind === "failed")
             blocks.push("", ...failedBlock(ctx, id, change, removing));
         if (change.kind === "folders-left") {

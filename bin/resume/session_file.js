@@ -1,5 +1,5 @@
 /**
- * A recorded conversation as the messages of a session another agent can open, and as Claude Code's session file, which Codex's importer reads too.
+ * A recorded conversation as the messages of a session another agent can open, as Claude Code's session file, which Codex's importer reads too, and as Pi's.
  *
  *   - The person's and the agent's messages, whole and in order. A message another session or a plugin sent says so on its first line.
  *   - A shell command is a `Bash` call directly followed by its result. Every other call is a labelled line in the agent's own text: no tool names are
@@ -187,6 +187,46 @@ export function claudeSessionFile(text, given) {
             add("assistant", [{ type: "text", text: message.text }]);
     }
     add("user", text.end);
+    return `${lines.join("\n")}\n`;
+}
+/** The version of Pi's session format this writes. */
+const PI_FORMAT = 3;
+const NO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+/**
+ * Pi's session file: its name, then `text` between its two marker messages. Pi picks up the model of the last answer. It can't know the one here, so it says so
+ * in one line and goes on with the person's own.
+ */
+export function piSessionFile(text, given) {
+    const lines = [JSON.stringify({ type: "session", version: PI_FORMAT, id: given.sessionId, timestamp: new Date(given.atMs).toISOString(), cwd: given.cwd })];
+    const ids = new Set();
+    let parentId = null;
+    const add = (entry) => {
+        let id = "";
+        do
+            id = randomBytes(4).toString("hex");
+        while (ids.has(id));
+        ids.add(id);
+        const { type, ...rest } = entry;
+        lines.push(JSON.stringify({ type, id, parentId, timestamp: new Date(given.atMs + lines.length).toISOString(), ...rest }));
+        parentId = id;
+    };
+    const say = (message) => add({ type: "message", message: { ...message, timestamp: given.atMs + lines.length } });
+    const agent = (content, stopReason) => say({ role: "assistant", content, api: "openai-completions", provider: "vibecommit", model: "continued", usage: NO_USAGE, stopReason });
+    const block = (words) => [{ type: "text", text: words }];
+    add({ type: "session_info", name: given.title });
+    say({ role: "user", content: block(text.start) });
+    for (const message of text.messages) {
+        if (message.role === "shell") {
+            const id = `call_${randomBytes(12).toString("hex")}`;
+            agent([{ type: "toolCall", id, name: "bash", arguments: { command: message.command } }], "toolUse");
+            say({ role: "toolResult", toolCallId: id, toolName: "bash", content: block(message.output), isError: message.failed });
+        }
+        else if (message.role === "user")
+            say({ role: "user", content: block(message.text) });
+        else
+            agent(block(message.text), "stop");
+    }
+    say({ role: "user", content: block(text.end) });
     return `${lines.join("\n")}\n`;
 }
 //# sourceMappingURL=session_file.js.map

@@ -228,6 +228,7 @@ export const ANTIGRAVITY = {
     // The root's id: a sub-agent's work is recorded under its parent.
     sessionIdFromEnv: (env) => envValue(env, "ANTIGRAVITY_ROOT_CONVERSATION_ID") ?? envValue(env, "ANTIGRAVITY_CONVERSATION_ID"),
     markedInEnv: (env) => env.ANTIGRAVITY_AGENT === "1",
+    commitNeedsId: false,
     claimsProcess: (name) => name === "agy",
     sessionSource,
 };

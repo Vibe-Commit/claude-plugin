@@ -43,6 +43,7 @@ import { dirname } from "node:path";
 import { hasRegistration, hookCommand, mergeHookDocument, readAgentConfig, registrationStale, stampCommand, writeAgentHooks, } from "./agent_hooks.js";
 import { DIALECTS } from "./agents/registry.js";
 import { HOOK_EVENTS } from "./agents/types.js";
+import { piAgentDir } from "./paths.js";
 import { CURSOR_STAMP_EVENT, CURSOR_STAMP_MATCHERS, CURSOR_STAMP_REGISTERED_TIMEOUT_MS } from "./hooks/cursor_stamp.js";
 import { STAMP_EVENT, STAMP_REGISTERED_TIMEOUT_MS, STAMPED_TOOL_NAMES } from "./hooks/stamp.js";
 /**
@@ -79,9 +80,9 @@ export function registrationsFor(dialect, binPath) {
     }));
     return [...lifecycle, ...stamp];
 }
-/** Is this agent on the machine at all? The DIRECTORY, never the config file. */
+/** Is this agent on the machine at all? The DIRECTORY, never the config file. Pi's add-on lies one folder deeper, in one that Pi doesn't make itself. */
 export function agentPresent(dialect, home, env) {
-    return existsSync(dirname(dialect.hookConfig.path(home, env)));
+    return existsSync(dialect.id === "pi" ? piAgentDir(home, env) : dirname(dialect.hookConfig.path(home, env)));
 }
 /**
  * Register capture with every agent present on this machine.
@@ -132,8 +133,12 @@ function verdictFor(dialect, home, env, binPath) {
         unwritable: unwritableDir(dirname(read.target)),
     };
 }
-/** The directory itself when a write into it would fail, else `null`. The temp file and the rename live there (`writeAgentHooks`). */
-function unwritableDir(dir) {
+/**
+ * The directory itself when a write into it would fail, else `null`. The temp file and the rename live there (`writeAgentHooks`). Pi's folder for add-ons
+ * may not exist yet: then the one it will be made in counts.
+ */
+function unwritableDir(folder) {
+    const dir = existsSync(folder) ? folder : dirname(folder);
     try {
         accessSync(dir, constants.W_OK | constants.X_OK);
         return null;

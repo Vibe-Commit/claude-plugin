@@ -27,7 +27,10 @@ import { headerSafe, sessionIdSafe } from "./header_safety.js";
 import { recordInferredSkipped } from "./inferred_tally.js";
 import { COMMIT_FILES_HEADER, planTrailer } from "./commit_files.js";
 import { MAX_DELTA_FRAME_BYTES, MAX_DELTA_RAW_BYTES, BACKOFF_MAX_MS, REFUSAL_TRIES, REPOSITORY_EXCLUDED, backoffMs, classify, heldPast, isUnprovenRefusal, markDelivered, markHeld, markSkipped, nextRefusal, nextSpan, planChunk, refusalOf, refusalWaitMs, resolveCaps, splitPoint, } from "./policy.js";
-import { carriedOver } from "./resume/carried_over.js";
+import { carriedOver, heldAfter } from "./resume/carried_over.js";
+import { claimPiFile } from "./agents/pi_held.js";
+import { readPiSession } from "./agents/pi_file.js";
+import { piSessionOf } from "./paths.js";
 import { deltaOf, ELSEWHERE_HEADER, elsewhereLengthOf } from "./elsewhere_line.js";
 import { scaledMs } from "./timer_scale.js";
 import { fileState, isStopped, loadSessionState, saveSessionState, withFileState, } from "./state.js";
@@ -58,6 +61,9 @@ export function ingestUrl(env) {
  * `trimmed.length > 255 ? null : trimmed`, read
  */
 const MAX_HEAD_BRANCH_LENGTH = 255;
+const SESSION_FOLDER_HEADER = "x-session-folder";
+/** The longest value the server reads (`FOLDER_HEADER` there). */
+const MAX_FOLDER_LENGTH = 5464;
 /** Commit-edge T6: the observation time of each commit, in `x-commits` order. See `commitTimeSlots`. */
 export const COMMITS_AT_HEADER = "x-commits-at";
 /**
@@ -144,6 +150,9 @@ export function buildIngestHeaders(credential, delta) {
         headers[ELSEWHERE_HEADER] = String(delta.elsewhereLength);
     if (delta.checkoutKey !== undefined)
         headers["x-checkout-key"] = delta.checkoutKey;
+    const folder = Buffer.from(delta.sessionFolder ?? "", "utf8").toString("base64url");
+    if (folder !== "" && folder.length <= MAX_FOLDER_LENGTH)
+        headers[SESSION_FOLDER_HEADER] = folder;
     // ⚠ OMITTED, never sent empty. A blank header is a value the server has to
     // have an opinion about; an absent one is unambiguously "nothing to say", and
     // an empty repository genuinely has nothing to say here.
@@ -246,6 +255,7 @@ export const LEAN_OMIT_HEADERS = new Set([
     COMMIT_FILES_HEADER,
     "x-rewrites",
     "x-rewrites-inferred",
+    SESSION_FOLDER_HEADER,
 ]);
 /**
  * The lean (deny-list) reduction of a full header set — `TODOS[182]`.
@@ -602,6 +612,7 @@ carry) {
         inferredRewrites: isLast ? ctx.inferredRewrites : undefined,
         commitFilesLength,
         elsewhereLength: elsewhereLengthOf(body),
+        ...(agent === "pi" ? { sessionFolder: readPiSession(ctx.transcriptPath)?.cwd } : {}),
         ...(ctx.checkoutKey === undefined ? {} : { checkoutKey: ctx.checkoutKey }),
     });
     const headers = lean ? leanHeaders(full) : full;
@@ -697,7 +708,7 @@ function holdLean(ctx, key, session, current, span, caps) {
  * is the one that has confined `transcript_path` to the Claude Code root
  * (`/cso` finding 1). This module never opens a file.
  */
-async function deliverChunk(ctx, eof, readBody, cutter, { held, retold }) {
+async function deliverChunk(ctx, eof, readBody, cutter, over) {
     // `CR-017d`. The consent gate already refuses a `cwd` outside a work tree, so
     // the hook cannot reach this — but the ledger's isolation must not rest on a
     // check in another module, the same discipline `consent.ts` states about its
@@ -720,9 +731,12 @@ async function deliverChunk(ctx, eof, readBody, cutter, { held, retold }) {
     // ⛔ THE CONVERSATION `vibecommit resume` LOADED IS NEVER SENT (`resume/carried_over.ts`): an offset inside it moves to its end, with no gap counted, since
     // those bytes are recorded where they came from. Never past `eof`: an offset past the end reads as a replaced file.
     const at = resynced ? 0 : stored.sentOffset;
-    const jumps = held !== null && at >= held.from && at < held.to;
+    const here = heldAfter(over, at);
+    const jumps = here !== null && at >= here.from && at < here.to;
+    // ⛔ Behind the part it moves past, the next one counts: a fork can have a copy at its start and an end it is not sent past.
+    const held = jumps ? heldAfter(over, here.to) : here;
     const { resumeDamaged: _damaged, resumeRetold: _retold, ...clean } = stored;
-    const current = { ...clean, ...(jumps ? { sentOffset: Math.min(held.to, eof), backlog: [] } : {}), ...(held?.damaged === true ? { resumeDamaged: true } : {}), ...(retold ? { resumeRetold: true } : {}) };
+    const current = { ...clean, ...(jumps ? { sentOffset: Math.min(here.to, eof), backlog: [] } : {}), ...(held?.damaged === true ? { resumeDamaged: true } : {}), ...(over.retold ? { resumeRetold: true } : {}) };
     let span = nextSpan(current, eof);
     const beforeHeld = held !== null && span !== null && span.from < held.from && span.to > held.from;
     if (beforeHeld)
@@ -1271,6 +1285,8 @@ export async function deliver(ctx, eof, readBody, cutter) {
     // asked once for the whole call: the loaded part is written before the agent opens the session, so it does not move under it
     let over;
     try {
+        if (piSessionOf(ctx.transcriptPath) !== null && !claimPiFile(ctx.home, ctx.transcriptPath))
+            return { kind: "nothing-to-send", why: "read-failed" };
         const { sentOffset, resumeRetold } = fileState(loadSessionState(ctx.home, key), ctx.fileKey);
         // past the file's end it is another file now, and what was known of the old one says nothing
         over = carriedOver(ctx.home, ctx.transcriptPath, sentOffset, resumeRetold === true && sentOffset <= eof);

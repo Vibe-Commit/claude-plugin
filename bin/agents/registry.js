@@ -31,6 +31,7 @@ import { ANTIGRAVITY } from "./antigravity.js";
 import { CLAUDE_CODE } from "./claude_code.js";
 import { CODEX_CLI } from "./codex_cli.js";
 import { CURSOR } from "./cursor.js";
+import { PI } from "./pi.js";
 import { executableName } from "./evidence.js";
 import { HOOK_EVENTS, UNKNOWN_AGENT_ID, } from "./types.js";
 /**
@@ -42,7 +43,7 @@ import { HOOK_EVENTS, UNKNOWN_AGENT_ID, } from "./types.js";
  * does not recognise it, the default extractor runs, and the row lands `unknown`
  * permanently with no error anywhere.
  */
-export const DIALECTS = [CLAUDE_CODE, CODEX_CLI, CURSOR, ANTIGRAVITY];
+export const DIALECTS = [CLAUDE_CODE, CODEX_CLI, CURSOR, ANTIGRAVITY, PI];
 /**
  * What an invocation with no `--agent=` is.
  *
@@ -286,6 +287,16 @@ export function agentForTranscript(home, env, transcriptPath) {
  * `ancestry` is a thunk so the one-agent and no-agent paths spawn nothing. It returns executable names nearest-first, or `null` (could not tell).
  * Pure given its inputs; never throws.
  */
+/**
+ * Whether what this agent does to a repository's commits now is filed under none of its sessions: it needs an id and there is none (`commitNeedsId`), or it
+ * says so itself (`refusesCommits`). Asked for a commit and for a rewrite: a line of either in a session's spool brings the repository into that session.
+ */
+export function creditsNobody(home, env, by) {
+    if (by.agent === null)
+        return false;
+    const dialect = dialectFor(by.agent);
+    return by.sessionId === null ? dialect.commitNeedsId : dialect.refusesCommits?.(home, env, by.sessionId) === true;
+}
 export function committingSession(env, ancestry) {
     try {
         const evidenced = DIALECTS.filter((dialect) => dialect.sessionIdFromEnv(env) !== null || dialect.markedInEnv(env));

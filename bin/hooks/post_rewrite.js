@@ -44,7 +44,7 @@
  * knows it ran, and it makes no network call. The rules it runs under are `post_commit.ts`'s header.
  */
 import { EXIT } from "../exit.js";
-import { committingSession } from "../agents/registry.js";
+import { committingSession, creditsNobody } from "../agents/registry.js";
 import { isCaptureAllowed } from "../consent.js";
 import { onceRepoSlug, rebaseInProgress } from "../git.js";
 import { observeRewrite } from "../commit_observation.js";
@@ -138,8 +138,11 @@ export function observeRewrites(ctx) {
     //
     // WHO IS REWRITING is `committingSession`'s, the same single owner `post-commit` asks (multi-session attribution): a nested agent's rewrite names the NEAREST agent's session, not the
     // outer one (T0 X2). Only the SESSION is used. The agent is not: this path never vetoes, because a pair claims nothing about authorship. A walk that cannot say leaves no id, and
-    // the ladder files the pair by liveness as it always did for a commit with no id.
+    // the ladder files the pair by liveness as it always did for a commit with no id. What `post-commit` files under nobody (`creditsNobody`), this doesn't file either:
+    // the pair itself went to the outbox above.
     const committing = committingSession(ctx.env, ctx.ancestry ?? readAncestry);
+    if (committing.kind === "agent" && creditsNobody(ctx.home, ctx.env, committing))
+        return 0;
     const active = activeSessionFor(ctx.home, toplevel, committing.kind === "agent" ? committing.sessionId : null);
     if (active === null)
         return 0;

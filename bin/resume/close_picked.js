@@ -5,8 +5,8 @@
  * Only for the one session that was picked, only where its file is on this computer, and only once that file has been quiet for some seconds: closing a
  * session in the middle of a turn records the rest of that turn as another one. When it can't be done the caller says that the last turn is missing.
  *
- * It is closed from whatever folder the command runs in. The records of Claude Code and Codex say where they ran, and `finalize` places them by that. Those
- * of Cursor and Antigravity don't, so such a session is closed only when it is known to have worked in one work tree, and from there.
+ * It is closed from whatever folder the command runs in. The records of Claude Code, Codex and Pi say where they ran, and `finalize` places them by that.
+ * Those of Cursor and Antigravity don't, so such a session is closed only when it is known to have worked in one work tree, and from there.
  *
  * ⛔ Loaded with `import()` by the MCP server, when a session is continued: `finalize` brings half the CLI with it.
  */

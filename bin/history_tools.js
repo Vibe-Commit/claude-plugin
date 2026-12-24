@@ -1,6 +1,7 @@
 /**
  * VibeCommit's history tools in the agents on this machine: an entry named `vibecommit` in each agent's own MCP setup, which starts
- * `vibecommit mcp`. Claude Code, Codex and Antigravity are changed through their own commands, and Cursor, which has none for this, through its file.
+ * `vibecommit mcp`. Claude Code, Codex and Antigravity are changed through their own commands, and Cursor and Pi through their file. Cursor has no command for it.
+ * Pi has `pi mcp add` since 0.99, and an older Pi would take those words as a prompt and send them to its model.
  *
  * The entry names Node and this package by their full paths: an agent opened from the desktop does not have the PATH of the person's shell.
  * So it is only written from a copy that stays where it is. npx's copy is deleted when npm likes, and the plugin's folder changes with
@@ -13,7 +14,7 @@ import { readAgentConfig } from "./agent_hooks.js";
 import { dialectFor } from "./agents/registry.js";
 import { writeFileAtomic } from "./atomic_write.js";
 import { installChannel, resolveOnPath } from "./install.js";
-import { claudeConfigPath } from "./paths.js";
+import { claudeConfigPath, piAgentDir } from "./paths.js";
 import { runProgram } from "./run_program.js";
 /** The entry's name in every agent's setup, and the plugin's own name. */
 const NAME = "vibecommit";
@@ -26,10 +27,14 @@ export function readTools(m, agentId) {
     const present = agentPresent(dialectFor(agentId), m.home, m.env);
     if (agentId === "claude-code" && pluginBringsTools(m))
         return { agentId, present, state: "plugin", entry: claudeEntry(m) };
-    const found = agentId === "claude-code" ? claudeEntry(m) : agentId === "codex-cli" ? codexEntry(m) : jsonEntry(readJson(agentId === "cursor" ? cursorFile(m.home) : antigravityFile(m)));
-    return { agentId, present, state: found === null ? "none" : startsMcp(found) ? "added" : "old", entry: found };
+    const found = agentId === "claude-code" ? claudeEntry(m) : agentId === "codex-cli" ? codexEntry(m) : jsonEntry(readJson(agentId === "antigravity" ? antigravityFile(m) : serversFile(m, agentId)));
+    if (agentId === "pi" && found !== null && shownInPi(m).enabled === false)
+        return { agentId, present, state: "off", entry: found };
+    const works = found !== null && startsMcp(found) && (agentId !== "pi" || shownInPi(m).exposure !== undefined);
+    return { agentId, present, state: found === null ? "none" : works ? "added" : "old", entry: found };
 }
-const startsMcp = (entry) => entry.args.includes("mcp");
+/** It starts `vibecommit mcp`, so the agent has the tools, also where the entry is out of date in some other way. */
+export const startsMcp = (entry) => entry.args.includes("mcp");
 /** `connect` wrote it: the flag is the last argument, and no setup page prints it. */
 export const writtenByConnect = (entry) => entry !== null && entry.args.at(-2) === "mcp" && entry.args.at(-1)?.startsWith("--agent=") === true;
 /** It names a Node or a package that is gone, so the agent can't start it. */
@@ -42,6 +47,30 @@ function jsonEntry(document) {
         return null;
     const { command, args } = isRecord(entry) ? entry : {};
     return { command: typeof command === "string" ? command : "", args: Array.isArray(args) ? args.filter((arg) => typeof arg === "string") : [] };
+}
+const isByFile = (agentId) => agentId === "cursor" || agentId === "pi";
+const serversFile = (m, agentId) => join(agentId === "cursor" ? join(m.home, ".cursor") : piAgentDir(m.home, m.env), "mcp.json");
+/**
+ * How Pi shows our tools. By itself it keeps every MCP tool behind a script the model has to write, and a model rarely looks there. `commit_conversation`
+ * can't read Pi's sessions, and they are recorded anyway.
+ */
+const SHOWN_IN_PI = { exposure: "direct", toolExposure: { commit_conversation: "hidden" } };
+/** What the entry in Pi says about that now, and whether it is off. The person can change both in Pi (`/mcp`), and they stay as they left them. */
+function shownInPi(m) {
+    const document = readJson(serversFile(m, "pi"));
+    const servers = isRecord(document) ? document.mcpServers : undefined;
+    const entry = isRecord(servers) ? servers[NAME] : undefined;
+    if (!isRecord(entry))
+        return {};
+    const kept = (key) => (entry[key] === undefined ? {} : { [key]: entry[key] });
+    return { ...kept("enabled"), ...kept("exposure"), ...kept("toolExposure") };
+}
+/** The whole entry for an agent's file. `asked`: the person asked for the tools now, so one that is off goes on. */
+function fileEntry(m, agentId, entry, asked) {
+    if (agentId === "cursor")
+        return { ...entry };
+    const { enabled, ...shown } = shownInPi(m);
+    return { ...entry, ...(asked || enabled === undefined ? {} : { enabled }), ...(shown.exposure === undefined ? SHOWN_IN_PI : {}), ...shown };
 }
 const claudeEntry = (m) => jsonEntry(readJson(claudeConfigPath(m.home, m.env)));
 /** The folders where Claude Code has an entry of our name for that folder alone. There it wins over the one for every folder. */
@@ -60,7 +89,6 @@ function pluginBringsTools(m) {
     return Object.entries(plugins).some(([id, installs]) => id.startsWith(`${NAME}@`) && enabled[id] !== false && Array.isArray(installs) && installs.some((one) => isRecord(one) && one.scope === "user"));
 }
 const claudeFolder = (m) => dirname(dialectFor("claude-code").hookConfig.path(m.home, m.env));
-const cursorFile = (home) => join(home, ".cursor", "mcp.json");
 /** Where `agy mcp add` writes. */
 const antigravityFile = (m) => join(dirname(dialectFor("antigravity").hookConfig.path(m.home, m.env)), "mcp_config.json");
 const codexFile = (m) => join(dirname(dialectFor("codex-cli").hookConfig.path(m.home, m.env)), "config.toml");
@@ -146,19 +174,22 @@ export const sameEntry = (a, b) => a !== null && a.command === b.command && a.ar
 // ---------------------------------------------------------------------------
 // Changing it
 // ---------------------------------------------------------------------------
-export async function addTools(m, agentId) {
+/** `asked` false: the entry is only put right, and one that the person turned off stays off. */
+export async function addTools(m, agentId, asked = true) {
     const now = readTools(m, agentId);
     if (now.state === "plugin")
         return { kind: "plugin" };
     if (!staysPut(m))
         return { kind: "needs-package" };
     const entry = wantedEntry(m, agentId);
-    if (agentId === "cursor") {
+    if (isByFile(agentId)) {
         if (!now.present)
             return { kind: "absent" };
-        if (sameEntry(now.entry, entry))
+        if (now.state === "added" && sameEntry(now.entry, entry))
             return { kind: "already" };
-        return changeCursor(m.home, entry) ? { kind: "added" } : { kind: "failed", byHand: JSON.stringify({ mcpServers: { [NAME]: entry } }), file: cursorFile(m.home) };
+        const file = serversFile(m, agentId);
+        const ours = fileEntry(m, agentId, entry, asked);
+        return changeServers(file, ours) ? { kind: "added" } : { kind: "failed", byHand: JSON.stringify({ mcpServers: { [NAME]: ours } }), file };
     }
     const add = addCommand(agentId, entry);
     const failed = { kind: "failed", byHand: add.map(quoted).join(" "), file: null };
@@ -181,14 +212,16 @@ export async function addTools(m, agentId) {
     return left.length > 0 ? { kind: "folders-left", left } : { kind: same ? "already" : "added" };
 }
 export async function removeTools(m, agentId) {
-    if (agentId === "cursor")
-        return changeCursor(m.home, null) ? { kind: "removed" } : { kind: "failed", byHand: JSON.stringify(NAME), file: cursorFile(m.home) };
+    if (isByFile(agentId)) {
+        const file = serversFile(m, agentId);
+        return changeServers(file, null) ? { kind: "removed" } : { kind: "failed", byHand: JSON.stringify(NAME), file };
+    }
     const remove = removeCommand(agentId);
     return (await run(m, remove)) ? { kind: "removed" } : { kind: "failed", byHand: remove.map(quoted).join(" "), file: null };
 }
-/** What takes the tools out again: a command, or for Cursor the file to take the entry out of. */
+/** What takes the tools out again: a command, or for Cursor and Pi the file to take the entry out of. */
 export function undoTools(m, agentId) {
-    return agentId === "cursor" ? { file: cursorFile(m.home) } : { command: removeCommand(agentId).join(" ") };
+    return isByFile(agentId) ? { file: serversFile(m, agentId) } : { command: removeCommand(agentId).join(" ") };
 }
 /** The command each of these agents is started with. */
 const PROGRAM = { "claude-code": "claude", "codex-cli": "codex", antigravity: "agy" };
@@ -210,9 +243,9 @@ async function run(m, [name, ...args], cwd) {
     const result = await runProgram(program, args, { env: { ...m.env, PATH, HOME: m.home }, timeoutMs: PROGRAM_TIMEOUT_MS, noTerminal: true, ...(cwd === undefined ? {} : { cwd }) });
     return result?.code === 0;
 }
-/** Put our entry in Cursor's file, or take it out (`null`), and leave everything else in it as it is. False when that can't be done. */
-function changeCursor(home, entry) {
-    const read = readAgentConfig(cursorFile(home));
+/** Put our entry in an agent's file, or take it out (`null`), and leave everything else in it as it is. False when that can't be done. */
+function changeServers(file, entry) {
+    const read = readAgentConfig(file);
     if (read.kind === "refused")
         return false;
     if (read.kind === "absent" && entry === null)
