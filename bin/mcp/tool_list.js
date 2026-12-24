@@ -2,7 +2,7 @@
  * The server's tool list and instructions, as it serves them to a caller it knows nothing about. An agent sees these before sign-in.
  *
  * ⛔ GENERATED below this comment: `node scripts/check-tool-list.mjs --write`. The release check fails when it differs from the server's.
- * `get_pull_request_record` is left out on purpose: it exists only for selected organizations, and the server's own list adds it.
+ * `get_pull_request_record` is left out on purpose: it exists only once you are signed in, and the server's own list adds it.
  *
  * @provenance vibecommit-mcp GET /client/tools — the public tool list, copied as served
  */

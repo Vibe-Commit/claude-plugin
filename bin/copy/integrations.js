@@ -2,7 +2,7 @@
  * What `vibecommit integrations` says. The bots' setup text (the review skill, the Copilot block, CodeRabbit's guidance, the steps left for a
  * person) is NOT here: the server holds the only copy and the command prints what it is sent, because the command ships separately and would drift.
  *
- * Nothing here says either bot is known to work: nothing has been tried against a live one. It says what was set up.
+ * Nothing here promises that a bot reads the record: CodeRabbit has in real reviews, and Copilot has not been tried. It says what was set up.
  */
 export const INTEGRATIONS = {
     // --- the notice (D232): what the bot can read and who receives it ---
@@ -13,7 +13,8 @@ export const INTEGRATIONS = {
     // --- the list ---
     none: "No repository is connected yet.",
     botName: (bot) => (bot === "copilot" ? "GitHub Copilot" : "CodeRabbit"),
-    repositoriesLine: (list) => `Repositories: ${list}`,
+    repositoriesLine: (list, hidden) => (list === "" ? `Repositories: ${hidden} you can't read in VibeCommit` : `Repositories: ${list}${hidden === 0 ? "" : `, and ${hidden} more you can't read in VibeCommit`}`),
+    hiddenRepositories: (n) => (n === 1 ? "a repository you can't read in VibeCommit" : `${n} repositories you can't read in VibeCommit`),
     waiting: (date) => `Waiting · Connected ${date}. No review has read it yet`,
     working: (what, ago) => `Working · Read ${what} ${ago}`,
     readPullRequest: (n) => `#${n}`,
@@ -28,6 +29,9 @@ export const INTEGRATIONS = {
     // `why` already ends with a full stop.
     paused: (repo, why) => `Paused · ${repo} ${why} CodeRabbit can't read any repository on this connection until that changes, or until you remove ${repo} here and confirm it has left CodeRabbit's Review scope.`,
     pausedWaiting: (list, many) => `Paused · Removed here, and waiting for you to confirm that ${many ? "they" : "it"} also left CodeRabbit's Review scope: ${list}.`,
+    /** What holds it up is a repository this person can't read: it isn't named, and nothing points at one that is fine. */
+    pausedHidden: "Paused · A repository you can't read in VibeCommit is holding it up. CodeRabbit can't read any repository on this connection until that changes. You can also disconnect, and connect again.",
+    stoppedHidden: "Stopped · Its repository is one you can't read in VibeCommit.",
     confirmWith: "To confirm, run:",
     accessEnds: (date) => `Access ends ${date}`,
     waitingOnScope: (list) => `Removed here, Review scope not confirmed: ${list}`,
@@ -75,8 +79,8 @@ export const INTEGRATIONS = {
     removedStep: (repo) => `In CodeRabbit, make sure ${repo} no longer uses VibeCommit and its other connections stay as they are. Then confirm it here.`,
     leftLead: "Left for a person:",
     // --- failures ---
-    unavailableWhat: "Review integrations aren't available for this organization yet.",
-    notAdminWhat: (repo) => `Only an admin of ${repo} on GitHub can connect it.`,
+    /** The server leaves the name out when this person can't read the repository. */
+    notAdminWhat: (repo) => (repo === "" ? "Only a GitHub admin of every repository on this connection can do that, and one of them is a repository you can't read." : `Only an admin of ${repo} on GitHub can connect it.`),
     notAdminWhy: "Nothing was connected.",
     publicWhat: (repo) => `Public repositories can't be connected yet: ${repo}.`,
     notReadyWhat: (repo) => `${repo} can't be connected right now.`,
@@ -125,10 +129,10 @@ export const INTEGRATIONS = {
     cleanUpPastedBlock: "The pasted block is still in the repository's Copilot MCP configuration. Remove it there.",
     /** It couldn't be read, or gh couldn't be used: nothing says the block is there. */
     cleanUpPastedBlockMaybe: "If you pasted the block into the repository's Copilot MCP configuration, remove it there.",
-    cleanUpMergeRemoval: (url) => `Merge the pull request that removes the review skill section: ${url}`,
+    cleanUpMergeRemoval: (url) => `Merge the pull request that removes the review skill section, unless another VibeCommit organization has connected this repository to Copilot by then: ${url}`,
     cleanUpSecretByHand: (name) => `Delete the Agents secret ${name} in the repository's settings.`,
     cleanUpSkillByHand: "Remove the VibeCommit section from the review skill.",
-    cleanUpOpenSkillPr: (url) => `A pull request from the vibecommit/review-skill branch is still open: ${url}. Close it if it adds the review skill, or merge it if it removes it.`,
+    cleanUpOpenSkillPr: (url) => `A pull request from the vibecommit/review-skill branch is still open: ${url}. Close it if it adds the review skill. If it removes it, merge it unless another VibeCommit organization connects this repository to Copilot.`,
     keyAccountWhat: (owner) => `The CodeRabbit API key isn't confirmed to be for the GitHub account ${owner}.`,
     keyAccountHow: "Use a key of type User, made by someone whose role may manage connections (workspace_integration_management:write and :delete), in that account's CodeRabbit organization. An agentic or workspace key can't be used here. Accounts in CodeRabbit's EU region have their own address and can't use this command: use the By hand steps on the website, under Settings, Integrations, CodeRabbit, which don't use a key.",
     keyAccountWhyOther: (name, owner) => `It is for ${name}: a token made for ${owner}'s repositories would go into ${name}'s CodeRabbit. Nothing was connected.`,

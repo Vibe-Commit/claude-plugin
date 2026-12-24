@@ -18,7 +18,7 @@
  *   put in place says so and prints the rerun with `--renew`, because a plain `connect` would find the old secret and hand out nothing.
  *
  * The setup text (the skill, the Copilot block, CodeRabbit's guidance, the steps left for a person) comes from the server and is printed as it
- * arrives. Nothing here says either bot works: nothing has been tried against a live one.
+ * arrives. Nothing here promises that a bot reads the record: CodeRabbit has in real reviews, and Copilot has not been tried.
  */
 import { relativeAge, shortDate } from "../copy/index.js";
 import { INTEGRATIONS as T } from "../copy/integrations.js";
@@ -161,8 +161,6 @@ class Run {
         const repo = typeof doc.repository === "string" ? terminalSafe(doc.repository) : "";
         const reason = typeof doc.reason === "string" ? doc.reason : "";
         switch (error) {
-            case "organization_not_available":
-                return this.failing("INTEGRATIONS_UNAVAILABLE", T.unavailableWhat, null);
             case "not_github_admin":
                 return this.failing("INTEGRATION_NOT_ADMIN", T.notAdminWhat(repo), T.notAdminWhy);
             case "repository_public":
@@ -207,7 +205,7 @@ class Run {
     }
     describe(c, now) {
         const name = T.botName(c.bot);
-        const out = [`  ${paint(this.ctx.colour, "strong", name)}  ${terminalSafe(c.githubAccount)}`, ...wrap(T.repositoriesLine(c.repositories.map((r) => terminalSafe(r.repository)).join(", ")), 4)];
+        const out = [`  ${paint(this.ctx.colour, "strong", name)}  ${terminalSafe(c.githubAccount)}`, ...wrap(T.repositoriesLine(c.repositories.map((r) => terminalSafe(r.repository)).join(", "), c.hidden), 4)];
         out.push(...this.stateText(c, now).flatMap((sentence) => wrap(sentence, 4)));
         // Paused only by repositories already removed: one runnable command for each, since each `--repo` confirms only the one it names.
         if (c.state === "paused" && !c.repositories.some((r) => r.access !== "ok") && c.waitingOnScope.length > 0) {
@@ -224,6 +222,8 @@ class Run {
         const blocked = c.repositories.filter((r) => r.access !== "ok");
         const bad = blocked[0] ?? c.waitingOnScope.find((r) => r.access !== "ok");
         const why = (access) => T.why[access] ?? T.whyFallback;
+        if (bad === undefined && c.hidden + c.hiddenWaiting > 0 && (c.state === "paused" || c.state === "stopped"))
+            return [c.state === "paused" ? T.pausedHidden : T.stoppedHidden];
         // Paused by repositories still on the connection: each is named. Paused by ones already removed: only the confirmation is left, so every one
         // that waits is named and nobody is told to remove it again.
         if (c.state === "paused" && blocked.length > 0)
@@ -671,13 +671,19 @@ class Run {
         const name = T.botName(bot);
         say(this.ctx, [
             "",
-            ...line(confirmOnly ? T.scopeConfirmed : status === "repository_removed" ? T.repositoryRemoved(repo ?? "") : status === "already_ended" ? T.alreadyEnded : T.disconnected(name, conn.repositories.map((r) => r.repository).join(", "))),
+            ...line(confirmOnly ? T.scopeConfirmed : status === "repository_removed" ? T.repositoryRemoved(repo ?? "") : status === "already_ended" ? T.alreadyEnded : T.disconnected(name, [...conn.repositories.map((r) => r.repository), ...(conn.hidden === 0 ? [] : [T.hiddenRepositories(conn.hidden)])].join(", "))),
             ...(scopeRemoved && !confirmOnly && repo !== null ? line(T.scopeConfirmed) : []),
             ...(bot === "coderabbit" ? line(T.changedAccount(terminalSafe(conn.githubAccount))) : []),
         ]);
         const left = [];
-        if (bot === "copilot" && ended)
-            left.push(...(await this.cleanUpCopilot(conn.repositories[0]?.repository ?? repo ?? "", setup)));
+        // GitHub keeps one secret, one block and one skill for a repository, whichever VibeCommit organization connected it. They are this connection's only
+        // when this run ended it and the repository is still here: after a move, or an earlier end, they can be another organization's, so nothing is
+        // deleted and the server's by-hand list says what to check first.
+        if (bot === "copilot" && ended) {
+            const on = conn.repositories[0];
+            const ours = status === "disconnected" && on !== undefined && on.access !== "left_organization" && on.access !== "not_covered";
+            left.push(...(ours ? await this.cleanUpCopilot(on.repository, setup) : setup.copilot.leftByHand));
+        }
         // Also when it had ended already: what it left in CodeRabbit is still there, and only an entry marked with its id is deleted.
         if (bot === "coderabbit" && ended)
             left.push(...(await this.cleanUpCodeRabbit(setup, conn.githubAccount, conn.id)));

@@ -195,7 +195,7 @@ export const HELP = {
         },
         integrations: {
             usage: "vibecommit integrations [connect <bot> | check copilot | disconnect <bot>] [--repo owner/name]",
-            note: "A bot is copilot or coderabbit. connect makes a token and sets the bot up, and never prints the token. CodeRabbit needs CODERABBIT_API_KEY. Copilot needs gh 2.93.0 or later. Nothing here has been tried against a live bot.",
+            note: "A bot is copilot or coderabbit. connect makes a token and sets the bot up, and never prints the token. CodeRabbit needs CODERABBIT_API_KEY. Copilot needs gh 2.93.0 or later. CodeRabbit has read the record in real reviews. Copilot has not been tried yet.",
             options: [
                 ["--repo", "The repository, as owner/name. Copilot takes one. CodeRabbit takes up to 10 at a time, one --repo each, all in one GitHub account. Run it again to add more."],
                 ["--renew", "With connect: put in a new token, ending the old one at once."],
