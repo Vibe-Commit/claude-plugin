@@ -403,8 +403,8 @@ export const CODEX_CLI = {
         { path: ["payload", "item", "cwd"], types: ["event_msg"] },
     ],
     // ⛔ TRUE (part (b)): every Codex record has an effective folder, told from the checkpoint the resolver writes (the turn-folder timeline and the call
-    // table) and, past the scan cursor, from the delivery's own bytes. A record that ran in another work tree is withheld from this repo's copy; one whose
-    // folder cannot be told is withheld in a multi-repo copy and kept in a single-repo one (a single-repo Codex session stays as 0.8.0 sends it).
+    // table) and, past the scan cursor, from the delivery's own bytes. A record that ran in another work tree is labelled in this repo's copy; one whose
+    // folder cannot be told is labelled in a multi-repo copy only (a single-repo Codex session stays as 0.8.0 sends it).
     isolatesContentRecords: true,
     // Last-turn seal (R2 · D9-A): UNMEASURED live. Any byte after the hook blocks the seal (a "leave the task running" exit can keep writing); only zero growth seals.
     growthAllowsSeal: (growth) => growth.length === 0,

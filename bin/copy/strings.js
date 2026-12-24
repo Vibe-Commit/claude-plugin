@@ -787,7 +787,7 @@ export const CONNECT = {
      * is uploaded"*, the list of families reads as PROTECTION — which is the
      * reassurance D65 §DR7 bans.
      */
-    consentScrubber: "A scrubber removes known secret formats (AWS keys, GitHub tokens, OpenAI and Anthropic keys, and similar). It is a pattern list, not a general secret detector: a secret it has no pattern for is uploaded. Command output is not path-filtered.",
+    consentScrubber: "A scrubber removes known secret formats (AWS keys, GitHub tokens, OpenAI and Anthropic keys, and similar). It is a pattern list, not a general secret detector: a secret it has no pattern for is uploaded. Nothing else is left out for where it came from: files the session opened outside the repository, and work it did in another repository, are uploaded with it, and everyone who can read this repository's sessions can read them.",
     /**
      * ⛔ **THE SECOND DATA CLASS, AND THE DISCLOSURE DID NOT MENTION IT AT ALL —
      * `T15`, `D190`.**

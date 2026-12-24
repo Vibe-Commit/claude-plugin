@@ -35,11 +35,16 @@ const FINALIZE_DRAIN_BACKOFF_MS = [1_000, 3_000];
 export function closeSpecOf(target, scan, facts) {
     return specOf(target, scan, facts);
 }
+/**
+ * `base` as a delivery needs it. C43: a copy delivered from the start of a stream whose call checkpoint has been pruned (a repo granted after the others
+ * were sent) cannot judge a result by the log, so it observes its own delivered bytes in order (the same observer the hook uses past the cursor). Every
+ * route that closes a session asks here: one that skipped it would credit an outside file's text to this repository.
+ */
+export function observedIsolation(base, scan, facts) {
+    return facts?.isolates === true ? { ...base, past: pastCursorOf(base, scan) } : base;
+}
 function specOf(target, scan, facts) {
-    // C43: a copy delivered from the start of a stream whose call checkpoint has been pruned (a repo granted after the others were sent) cannot judge a
-    // result by the log, so a repo copy of an isolating dialect observes its own delivered bytes in order (the same observer the hook uses past the cursor).
-    const base = isolationOf(target, facts?.record);
-    const isolation = facts?.capRepos === true && facts.record !== undefined ? { ...base, past: pastCursorOf(base, scan) } : base;
+    const isolation = observedIsolation(isolationOf(target, facts?.record), scan, facts);
     return {
         projectKey: target.ledgerKey,
         redactionRoots: target.redactionRoots,

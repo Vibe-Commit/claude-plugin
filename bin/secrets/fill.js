@@ -5,9 +5,10 @@
  * only there. Two things make that work, and `test/overwrite-secrets.test.ts` holds both:
  *  - the PUBLIC start of a secret stays (`ghp_`, `AKIA`, `API_KEY=`, `-----BEGIN … PRIVATE KEY-----`), because the rules find a secret by it;
  *  - every other letter and digit becomes a fixed `0Zz0Zz…`, whatever it was, and every character outside ASCII becomes a fixed one of the same
- *    UTF-8 length. ASCII punctuation, spaces and the length stay, so JSON stays JSON.
+ *    UTF-8 length. In a value (a password, not a token whose form is public) so does its punctuation (a cookie's `=` and `;` stay), and in decoded text its backslashes: a password
+ *    can be nothing else. Quotes, blanks, the backslashes before them and the length stay, so JSON stays JSON and a value ends where it did.
  */
-import { ANTHROPIC_PATTERN, AWS_ACCESS_KEY_PATTERN, AWS_STS_KEY_PATTERN, AZURE_CONN_PATTERN, BEARER_PATTERN, CREDIT_CARD_PATTERN, ENV_INLINE_PATTERN, ENV_LINE_PATTERN, FLY_PATTERN, GCP_KEY_PATTERN, GITHUB_FINE_GRAINED_PATTERN, GITHUB_PAT_PATTERN, GITLAB_PATTERN, GOOGLE_API_PATTERN, HUGGINGFACE_PATTERN, JWT_PATTERN, NPM_PATTERN, OPENAI_PATTERN, PRIVATE_KEY_PATTERN, SENDGRID_PATTERN, SLACK_PATTERN, SSN_PATTERN, STRIPE_PATTERN, STRIPE_WEBHOOK_PATTERN, VCIK_PATTERN, VCRB_PATTERN, } from "./patterns.js";
+import { ANTHROPIC_PATTERN, AWS_ACCESS_KEY_PATTERN, AWS_STS_KEY_PATTERN, AZURE_CONN_PATTERN, BEARER_PATTERN, CREDIT_CARD_PATTERN, ENV_INLINE_PATTERN, ENV_LINE_PATTERN, FLY_PATTERN, GCP_KEY_PATTERN, GITHUB_FINE_GRAINED_PATTERN, GITHUB_PAT_PATTERN, GITLAB_PATTERN, GOOGLE_API_PATTERN, HUGGINGFACE_PATTERN, JWT_PATTERN, NPM_PATTERN, OPENAI_PATTERN, PRIVATE_KEY_PATTERN, PYPI_PATTERN, SENDGRID_PATTERN, SLACK_PATTERN, SSN_PATTERN, STRIPE_PATTERN, STRIPE_WEBHOOK_PATTERN, TERRAFORM_PATTERN, VAULT_PATTERN, VCIK_PATTERN, VCRB_PATTERN, } from "./patterns.js";
 /**
  * The public start of what each rule matches. ⛔ BY RULE, NOT BY KIND, AND A RULE THAT IS NOT HERE KEEPS NOTHING. Most rules of the kind `env`
  * match a VALUE alone, and a value such as `abcdef==` or `hunter=2` reads like `NAME=`: keeping its start would send it.
@@ -28,6 +29,8 @@ const PUBLIC_START = new Map([
     [HUGGINGFACE_PATTERN, /^(?:hf|api_org)_/],
     [SENDGRID_PATTERN, /^SG\./],
     [FLY_PATTERN, /^(?:FlyV1[ \t]+|(?:fm1[ar]|fm2|fo1)_)/],
+    [PYPI_PATTERN, /^pypi-AgE/],
+    [VAULT_PATTERN, /^hv[sbr]\./],
     [AWS_ACCESS_KEY_PATTERN, /^AKIA/],
     [AWS_STS_KEY_PATTERN, /^ASIA/],
     [JWT_PATTERN, /^eyJ/],
@@ -42,8 +45,12 @@ const PUBLIC_START = new Map([
 /** A PEM's closing marker, at the end of what the private-key rule matched. A key cut off before it is matched to the end of its text, and that text is no marker. */
 const PEM_END = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----$/;
 const LETTER_OR_DIGIT = /[A-Za-z0-9]/;
+/** ASCII punctuation, but no quote and no backslash: those are written with a backslash in JSON, or close the value. */
+const SYMBOL = /[!#-&(-/:-@[\]^_{-~]/;
 /** Backslashes and what they escape. A run of them is an escape inside JSON inside a string. */
 const ESCAPE = /\\+(?:u[0-9a-fA-F]{4}|[^])?/y;
+/** A run of backslashes, and what follows it when that is a quote or a blank: those stand escaped, and without the run the value would end there. */
+const BACKSLASHES = /\\+(["'`\s])?/y;
 /** What the rule for a Google key file finds it by. Everything else in the file goes, a password someone added to it included. */
 const GCP_MARKS = /(?<=")(?:type|service_account|private_key)(?=\\*")|-----(?:BEGIN|END) PRIVATE KEY-----/g;
 /**
@@ -99,6 +106,20 @@ function kept(span, pattern, rule) {
     // A JWT is found by the `eyJ` of its second part too.
     if (pattern === JWT_PATTERN)
         out.push([span.indexOf(".eyJ") + 1, span.indexOf(".eyJ") + 4]);
+    // A Terraform token has its mark in the middle.
+    if (pattern === TERRAFORM_PATTERN)
+        out.push([span.indexOf(".atlasv1."), span.indexOf(".atlasv1.") + 9]);
+    // A URL's `user:password` is one by its colon.
+    if (rule === "url_userinfo")
+        out.push([span.indexOf(":"), span.indexOf(":") + 1]);
+    // A cookie is one by the `=` and the `;` of its pairs.
+    if (rule === "cookie")
+        for (const m of span.matchAll(/[=;]/g))
+            out.push([m.index, m.index + 1]);
+    // A password can begin like a provider's token, which an earlier rule replaced. The character behind that is what ends the token.
+    if (rule !== undefined && span.includes("[REDACTED:"))
+        for (const m of span.matchAll(/(?<=\[REDACTED:[a-z_]{1,20}\])[^A-Za-z0-9]/g))
+            out.push([m.index, m.index + 1]);
     const end = pattern === PRIVATE_KEY_PATTERN ? PEM_END.exec(span) : null;
     if (end !== null && end.index >= start)
         out.push([end.index, span.length]);
@@ -108,10 +129,10 @@ function kept(span, pattern, rule) {
     return out.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
 }
 /**
- * `span`, which `pattern` matched, with its secret overwritten: the same number of UTF-16 units and of UTF-8 bytes. ⛔ A character behind
- * backslashes stays (the `n` of a newline): in JSON text it is part of an escape, and the JSON has to parse.
+ * `span`, which `pattern` matched, with its secret overwritten: the same number of UTF-16 units and of UTF-8 bytes. ⛔ In JSON text a character behind
+ * backslashes stays (the `n` of a newline): it is part of an escape, and the JSON has to parse. In `decoded` text a value's backslashes are its own.
  */
-export function fill(span, pattern, rule) {
+export function fill(span, pattern, rule, decoded) {
     if (pattern === CREDIT_CARD_PATTERN)
         return cardNumber(span);
     if (pattern === SSN_PATTERN)
@@ -119,7 +140,10 @@ export function fill(span, pattern, rule) {
     const keep = kept(span, pattern, rule);
     const numbers = pattern === GCP_KEY_PATTERN ? bareValues(span, true) : [];
     // ⛔ The digit comes first, and no letter is an X: a short `Zz` or `X.x` would read as a word, a reference, a URL's scheme or a version to the rules.
-    const alphabet = pattern === AWS_ACCESS_KEY_PATTERN || pattern === AWS_STS_KEY_PATTERN ? "0Z" : "0Zz";
+    // On a command line the letter comes first: in `-p0<dump.sql` the 0 would read as part of the redirect.
+    const alphabet = pattern === AWS_ACCESS_KEY_PATTERN || pattern === AWS_STS_KEY_PATTERN ? "0Z" : rule === "cli_password" ? "Zz0" : "0Zz";
+    // The rest of a longer password keeps the character it is told from the provider's token by.
+    const value = (rule !== undefined && rule !== "tail") || pattern === ENV_LINE_PATTERN || pattern === ENV_INLINE_PATTERN;
     const out = [];
     let filled = 0;
     for (let i = 0, k = 0, n = 0; i < span.length; i += 1) {
@@ -130,6 +154,14 @@ export function fill(span, pattern, rule) {
         const c = span[i];
         if (k < keep.length && i >= keep[k][0])
             out.push(c);
+        else if (c === "\\" && value && decoded) {
+            BACKSLASHES.lastIndex = i;
+            const [run, stays] = BACKSLASHES.exec(span);
+            const length = stays === undefined ? run.length : run.length - 1;
+            for (let b = 0; b < length; b += 1)
+                out.push(stays === undefined ? alphabet[filled++ % alphabet.length] : c);
+            i += length - 1;
+        }
         else if (c === "\\") {
             ESCAPE.lastIndex = i;
             const escape = ESCAPE.exec(span)[0];
@@ -140,7 +172,7 @@ export function fill(span, pattern, rule) {
             out.push(/[0-9]/.test(c) ? "1" : c);
         else if (c >= "\u0080" && !/\s/.test(c))
             out.push(wideFiller(c));
-        else if (LETTER_OR_DIGIT.test(c)) {
+        else if (LETTER_OR_DIGIT.test(c) || (value && SYMBOL.test(c))) {
             out.push(alphabet[filled % alphabet.length]);
             filled += 1;
         }

@@ -865,7 +865,8 @@ async function testCaptureCut(ctx, keys, found, deadline) {
         if (target === undefined || target.slug !== slug)
             return skip(release);
         const scan = Object.fromEntries(Object.entries(resolution.record.scan).map(([fileKey, cursor]) => [fileKey, cursor.offset]));
-        const spec = closeSpecOf(target, scan, { record: resolution.record, capRepos: dialectIsolates(ctx.home, ctx.env, found.path) });
+        const isolates = dialectIsolates(ctx.home, ctx.env, found.path);
+        const spec = closeSpecOf(target, scan, { record: resolution.record, isolates, capRepos: isolates });
         // The pin against the ledger, as a hook asks it (`replayDecision`): already delivered is a no-op, a file that shrank is delivered to its real size.
         const real = statSync(found.path).size;
         const sent = fileState(loadSessionState(ctx.home, { repoKey: spec.projectKey, sessionId: found.sessionId }), "main").sentOffset;
