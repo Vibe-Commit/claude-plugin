@@ -2,6 +2,18 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.13]
+
+### Changed
+
+- **The bundled client is capture 0.26.0. It can go on with a recorded session in another agent.** In a terminal it is `vibecommit resume`;
+  inside an agent, the history tool `resume_session`. The loaded conversation isn't uploaded again. An older copy of the client on the same
+  computer doesn't know that rule, so update every copy before you use it.
+- What you type while Claude Code is working, and the words after a slash command, are recorded from now on.
+- `vibecommit integrations`: GitHub Copilot and CodeRabbit connect to public repositories too, and removing a repository is one step. The option
+  `--scope-removed` is gone.
+- A search by an agent that can't say which session it is leaves out only the last 24 hours of your own sessions.
+
 ## [1.1.12]
 
 ### Changed
