@@ -2,7 +2,7 @@
   "name": "vibecommit",
   "displayName": "VibeCommit",
   "description": "Capture your Claude Code sessions into VibeCommit: installs deterministic hooks (Stop, PreCompact, SessionEnd) and the MCP read tools to explain code and to find, read and diff your history. The rules files (AGENTS.md, CLAUDE.md, SKILL.md) are delivered by the server's setup tool, not by this plugin install.",
-  "version": "1.1.11",
+  "version": "1.1.12",
   "author": {
     "name": "VibeCommit",
     "url": "https://www.vibecommit.ai"
