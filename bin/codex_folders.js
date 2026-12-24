@@ -26,7 +26,7 @@
 import { isAbsolute } from "node:path";
 import { CALL_LOG_BUDGET_BYTES, DIR_OVERHEAD_BYTES, boundedId, boundedName, bytesOf, storedBytes } from "./bounded_id.js";
 import { MAX_PATH_BYTES, joinRaw, pathTooLong } from "./physical_path.js";
-import { callReachesConversationFolder, inputNamesConversationFolder, programNamesConversationFolder, programReachesConversationFolder } from "./conversation_files.js";
+import { callReachesConversationFolder, inputNamesConversationFolder, programNamesConversationFolder, programReachesConversationFolder, programResumesSession, programStrings } from "./conversation_files.js";
 import { fileURLToPath } from "node:url";
 /** The longest `file://` URL that can decode to a path of `MAX_PATH_BYTES`: every byte percent-encoded (3 characters), plus the scheme and a little slack. */
 const FILE_URL_MAX_CHARS = 3 * MAX_PATH_BYTES + 16;
@@ -1127,7 +1127,7 @@ function unknownWith(files, inputFiles = [], evidence = [], overflow = false) {
 function guardFiles(record, env) {
     const call = callIdOf(record);
     if (call !== null)
-        return callGuard(record, ownFolderOf(record) ?? env.turnFolder());
+        return callGuard(record, ownFolderOf(record) ?? env.turnFolder(), env.cell);
     const output = outputIdOf(record);
     if (output !== null)
         return outputGuard(output, env);
@@ -1246,10 +1246,54 @@ function unreadableArguments(p) {
     return false;
 }
 /**
+ * A Codex `exec` program can keep a value for a later one: `store("page", value)`, then `load("page")`. What a program that reads a recorded conversation
+ * keeps goes on being withheld, so the names of what it kept are remembered in the CELL map, which lasts from delivery to delivery as they must. No cell
+ * has such a name.
+ */
+const KEPT = "\u0000kept:";
+/** Something was kept; and something under a key that isn't written out, which may be any. */
+const KEPT_ANY = "\u0000kept";
+const KEPT_UNREAD = "\u0000kept?";
+/** The names a program keeps something under. */
+function keptBy(source) {
+    const names = [];
+    for (const match of source.matchAll(/\bstore\s*\(\s*/g)) {
+        const key = wholeLiteral(source, match.index + match[0].length);
+        names.push(key === null ? KEPT_UNREAD : KEPT + boundedId(key.value));
+    }
+    return names.length === 0 ? [] : [KEPT_ANY, ...new Set(names)];
+}
+/** Can a program print something kept under one of the names `held` knows? It names the key, or a key on one of the two sides can't be read. */
+function loadsKept(source, held) {
+    if (!source.includes("load") || !held(KEPT_ANY))
+        return false;
+    if (held(KEPT_UNREAD))
+        return true;
+    // each call's own key, wherever it stands: inside `${…}` of a template string too, which `programStrings` reads as one text
+    for (const match of source.matchAll(/\bload\s*\(\s*/g)) {
+        const key = wholeLiteral(source, match.index + match[0].length);
+        if (key === null || held(KEPT + boundedId(key.value)))
+            return true;
+    }
+    return programStrings(source, (value) => held(KEPT + boundedId(value)));
+}
+/**
+ * RU2: does this call read a recorded conversation: by what it names (`codexCallNamesConversationFolder`), or from what an earlier such program kept?
+ * `keeps`: the names it keeps something under in turn, for whoever remembers them.
+ */
+export function codexCallReadsConversation(record, turn, held) {
+    const p = isObject(record.payload) ? record.payload : {};
+    const program = record.type === "response_item" && p.type === "custom_tool_call" && p.name === "exec" && typeof p.input === "string" ? p.input : null;
+    const reads = codexCallNamesConversationFolder(record, turn) || (program !== null && loadsKept(program, held));
+    return { reads, keeps: reads && program !== null ? keptBy(program) : [] };
+}
+/** The names a cell map holds. */
+const keptIn = (cell) => (name) => cell(name)?.files.includes(UNJUDGED_FILE) === true;
+/**
  * C57 G1 + G2, for ANY call, placed or not: unreadable arguments, or a patch marker anywhere in the raw payload (arguments of any type serialized, input,
  * action) that the call's own patch rule did not read, name files nobody judged: the call, and with it its output, is unjudged.
  */
-function callGuard(record, turn = null) {
+function callGuard(record, turn, cell) {
     if (record.type !== "response_item" || !isObject(record.payload))
         return [];
     const p = record.payload;
@@ -1257,7 +1301,7 @@ function callGuard(record, turn = null) {
         return [UNJUDGED_FILE];
     // RU2 (`conversation_files.ts`): a call whose input names the conversation folder reads a recorded conversation: the call, and with it its output, is
     // withheld from every copy (the unjudged mark travels to the output through the call table, as the patch guard's does).
-    if (codexCallNamesConversationFolder(record, turn))
+    if (codexCallReadsConversation(record, turn, keptIn(cell)).reads)
         return [UNJUDGED_FILE];
     // C58 (2): an `exec` program that names `apply_patch` ANYWHERE (a call, a comment) may build a patch the marker count cannot see (a JS-escaped or concatenated
     // marker): it is source text, so it is unjudged. (A fully computed name, `tools["apply" + "_patch"]`, is the stated residual.)
@@ -1313,7 +1357,7 @@ function callTextNamesConversationFolder(p, turn) {
         if (typeof p.input !== "string")
             return false;
         if (p.name === "exec")
-            return programNamesConversationFolder(p.input) || programReachesConversationFolder(p.input, turn);
+            return programResumesSession(p.input) || programNamesConversationFolder(p.input) || programReachesConversationFolder(p.input, turn);
         return inputNamesConversationFolder(p.input, NO_KEYS, NO_KEYS, isPatch, tool);
     }
     if (p.type === "local_shell_call") {
@@ -1356,7 +1400,7 @@ function eventTextNamesConversationFolder(p, turn) {
     const item = isObject(p.item) ? p.item : null;
     const invocation = isObject(p.invocation) ? p.invocation : null;
     const itemInvocation = isObject(item?.invocation) ? item.invocation : null;
-    const call = { command: [p.command, item?.command], arguments: [item?.arguments, invocation?.arguments, itemInvocation?.arguments], rest: [p.invocation, item?.invocation] };
+    const call = { command: [p.command, item?.command], arguments: [item?.arguments, invocation?.arguments, itemInvocation?.arguments], rest: [p.invocation, item?.invocation], tool: item?.tool };
     if (inputNamesConversationFolder(call, NO_KEYS, ARGUMENT_KEYS))
         return true;
     // Links: the command's words from the folder the event ran in, and an MCP call's search root.
@@ -1547,13 +1591,15 @@ export class CodexTracker {
             const tool = toolOf(record) ?? "";
             const paths = placed_ === null ? [] : own === undefined || own === null ? placed_.paths : [...new Set([...placed_.paths, own])];
             // C57: the guard stage (`callGuard`) runs for every call, placed or not; placement only adds to it.
-            const knownFiles = [...new Set([...(placed_ !== null ? placed_.files : (partial?.files ?? [])), ...callGuard(record, callCtx.turn)])];
+            const knownFiles = [...new Set([...(placed_ !== null ? placed_.files : (partial?.files ?? [])), ...callGuard(record, callCtx.turn, callCtx.cell)])];
             const files = knownFiles.length > 0 ? knownFiles : undefined;
             const evidence = partial !== null && partial.evidence.length > 0 ? partial.evidence : undefined;
             const base = { tool, paths, ...(files === undefined ? {} : { files }), ...(evidence === undefined ? {} : { evidence }) };
             // C62 (3): a repeated id is poisoned, before it is registered (the same function the checkpoint fold uses).
             const info = this.repeated(id) ? poisonRepeated(base) : base;
             this.register(id, info);
+            for (const name of codexCallReadsConversation(record, callCtx.turn, keptIn(callCtx.cell)).keeps)
+                learnInto(this.cells, name, DROPPED_CALL, at);
             return {
                 open: { id, tool, paths, ...(info.files === undefined ? {} : { files: [...info.files] }), ...(evidence === undefined ? {} : { evidence }), ...(partial?.overflow === true ? { overflow: true } : {}) },
                 unknown: placed_ === null,

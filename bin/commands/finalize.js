@@ -53,7 +53,7 @@ import { firingSessions, readFirings } from "../firing.js";
 import { recordedAccount, uploadIdentity } from "../upload_account.js";
 import { REQUEST_TIMEOUT_MS, replayAllUnderLock, waitsForAccount } from "../replay.js";
 import { FOLDER_REPOSITORY_FORBIDDEN } from "../policy.js";
-import { LockLostError, dialectIsolates, resolveTargets, stopKeyOf, stopTarget } from "../session_targets.js";
+import { LockLostError, dialectIsolates, onlyWorkTree, resolveTargets, stopKeyOf, stopTarget } from "../session_targets.js";
 import { ANTIGRAVITY_APPS, antigravityRoot, antigravityTranscript, credentialsPath, repoSessionsDir, sessionStatePath } from "../paths.js";
 import { ingestUrl } from "../post.js";
 import { resolveProjectKeys } from "../project.js";
@@ -63,7 +63,7 @@ import { notAGitRepoBlock, writeFailure, writeLines } from "./context.js";
 import { credentialProblem } from "./credential_problem.js";
 import { SEND_BUDGET_MS, closeSession, closeSpecOf } from "../close_session.js";
 /** A transcript modified this recently is a session still being written. */
-const STILL_WRITING_MS = 5_000;
+export const STILL_WRITING_MS = 5_000;
 // U6b (found by U8's C26): the check reads a FRESH `ctx.now()`. It used the `nowMs` taken when the verb started, BEFORE the wait for the session's writer
 // lock, so after a 150 s wait behind a killed worker's lock a transcript minutes old was refused as 'changed a moment ago'.
 /** `--latest` considers sessions that delivered inside this window. */
@@ -628,10 +628,12 @@ async function finalizeBody(ctx, argv, releases) {
                     return ambiguousSession(sessionId, err.count);
                 throw err;
             }
-            if (found === null) {
-                writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "FINALIZE_TRANSCRIPT_MISSING", what: FINALIZE.transcriptMissing(sessionId), why: [] }, ctx.colour));
+            const missing = (what) => {
+                writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "FINALIZE_TRANSCRIPT_MISSING", what, why: [] }, ctx.colour));
                 return EXIT.failure;
-            }
+            };
+            if (found === null)
+                return missing(FINALIZE.transcriptMissing(sessionId));
             transcriptPath = found;
             try {
                 if (!args.force && ctx.now().getTime() - statSync(transcriptPath).mtimeMs < STILL_WRITING_MS)
@@ -653,6 +655,10 @@ async function finalizeBody(ctx, argv, releases) {
             if (resolved.kind === "replay-stopped")
                 return replayStoppedBlock(resolved.step);
             heartbeat = resolved.heartbeat;
+            // ⛔ An agent whose records don't say where they ran (Cursor, Antigravity): what is still unsent may be from any repository its turns ended in, and
+            // only the hook of the turn that follows knows. So it is sent to this one only when the session is known to have worked here and nowhere else.
+            if (!resolved.capRepos && onlyWorkTree(resolved.record) !== projectKey)
+                return missing(FINALIZE.lastTurnUnplaced(sessionId));
             const own = resolved.targets.find((target) => target.worktrees.includes(projectKey) || target.ledgerKey === projectKey);
             const manual = {
                 projectKey,
@@ -914,7 +920,8 @@ function recentSessions(home, repoKey, nowMs) {
     return [...seen].map(([id, at]) => ({ id, at })).sort((x, y) => y.at - x.at);
 }
 /**
- * `<root>/<project dir>/<session>.jsonl` under any of the agents' transcript roots, confined as a hook's is.
+ * `<root>/<project dir>/<session>.jsonl` under any of the agents' transcript roots, confined as a hook's is, or Cursor's
+ * `<root>/<project dir>/agent-transcripts/<session>/<session>.jsonl` (or without the folder of its own, as its session source accepts too).
  *
  * Then an Antigravity conversation, which is a folder of that name.
  *
@@ -933,9 +940,11 @@ export function findTranscript(home, env, sessionId) {
             continue;
         }
         for (const d of dirs) {
-            const candidate = join(root, d, `${sessionId}.jsonl`);
-            if (existsSync(candidate) && admitsTranscript(home, env, candidate))
-                return candidate;
+            const file = `${sessionId}.jsonl`;
+            for (const candidate of [join(root, d, file), join(root, d, "agent-transcripts", sessionId, file), join(root, d, "agent-transcripts", file)]) {
+                if (existsSync(candidate) && admitsTranscript(home, env, candidate))
+                    return candidate;
+            }
         }
     }
     for (const app of ANTIGRAVITY_APPS) {

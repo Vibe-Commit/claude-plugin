@@ -38,6 +38,7 @@ export const HELP = {
         why: "Show the conversations behind the commits that changed a line.",
         // DRAFT copy (PR-a, the file lane): the plan names the verb, not its help line.
         read: "Write a recorded conversation to a file you can search.",
+        resume: "Go on with a recorded session, in this agent or another.",
         report: "Show this repository's capture coverage.",
         off: "Stop capturing a repository: this one, or one you name.",
         erase: "Erase a recorded session, or cancel an erase that is waiting.",
@@ -73,6 +74,7 @@ export const HELP = {
         why: "Show the recorded conversations behind the commits that changed a line or a range of lines.",
         // DRAFT copy (PR-a, the file lane; plan section 2.6).
         read: "Write a recorded conversation to a file in this workspace, so an agent can search it and read one turn at a time. The folder is never committed.",
+        resume: "Go on with a recorded session in Claude Code, Codex, Cursor or Antigravity, on any computer you are signed in on. With no conversation it lists the recent ones of this repository to pick from. Run by an agent, or with no terminal, it takes the newest one that isn't running and prints the command that opens it.",
         // FB4 (review finding 7, plan 4.3): the approved text. The coverage is the whole repository, so no window is named (4.16).
         report: "Show this repository's capture coverage.",
         erase: "Erase a recorded session: its text and its title. In a terminal it asks first and deletes at once. Run by an agent, or with no terminal, it hides the session at once and deletes it 24 hours later, and until then it can be cancelled. The copy of the session on this computer is not touched.",
@@ -199,7 +201,6 @@ export const HELP = {
             options: [
                 ["--repo", "The repository, as owner/name. Copilot takes one. CodeRabbit takes up to 10 at a time, one --repo each, all in one GitHub account. Run it again to add more."],
                 ["--renew", "With connect: put in a new token, ending the old one at once."],
-                ["--scope-removed", "With disconnect coderabbit --repo: also record that the repository is out of CodeRabbit's Review scope."],
             ],
             exits: [
                 ["0", "Done, listed, or declined at the question."],
@@ -218,6 +219,16 @@ export const HELP = {
             exits: [
                 ["0", "The file was written."],
                 ["1", "Failed, or stopped at the read limit. An earlier file is kept."],
+                ["2", "Bad arguments."],
+                ["3", "Not signed in."],
+            ],
+        },
+        resume: {
+            usage: "vibecommit resume [<conversation>] [--in <agent>]",
+            options: [["--in", "The agent to go on in: claude-code, codex, cursor or antigravity. Default: it asks, or takes the agent that runs it."]],
+            exits: [
+                ["0", "The session was opened, or the command that opens it was printed."],
+                ["1", "Failed, or stopped at the read limit. The same command goes on."],
                 ["2", "Bad arguments."],
                 ["3", "Not signed in."],
             ],
@@ -563,6 +574,9 @@ export const STATUS = {
     heldAtEnd: (bytes, sessions) => `${BYTE_COUNT.format(bytes)} ${bytes === 1 ? "byte" : "bytes"} of transcript from ` +
         `${sessions === 1 ? "1 session that has" : `${sessions} sessions that have`} ended ` +
         "could not be sent and have not been sent since.",
+    /** The marker lines `resume` writes around a loaded conversation do not check out, so where it ends is unknown and nothing of the session is sent. */
+    resumeDamaged: (sessions) => `${sessions === 1 ? "1 session" : `${sessions} sessions`} opened with \`vibecommit resume\` ${sessions === 1 ? "is" : "are"} not recorded: the lines that mark the conversation ` +
+        "loaded into it are damaged, and sending it could record that conversation a second time. A new session is recorded as usual.",
     /**
      * `TODOS[145]`/`[146]` — a session that ENDED while its last turn was still open, and that the background process's seal did not close (it was killed
      * outright, the guard refused, the server did not confirm, or the idle pass has not reached it; a session that ended less than ten minutes ago is not
@@ -1896,13 +1910,13 @@ export const READ = {
     notFoundWhy: "It may be mistyped, erased, or in an organization you are not a member of.",
     notFoundFix: "Find it again, then use the conversation value the result names:",
     findCommand: "find_conversations (an MCP tool your agent can call)",
-    rateLimitedWhat: "The read service is limiting reads, so `read` saved its place and stopped.",
+    rateLimitedWhat: "The read service is limiting reads, so this command saved its place and stopped.",
     rateLimitedWhy: (seconds) => `It asked for a ${seconds} s wait, past what one run waits (90 s in all). The pages read so far are kept.`,
     resumeFix: (seconds) => `In about ${seconds} s, run the same command; it continues where it stopped:`,
     inRowWhy: (times) => `It asked for a wait ${times} times in a row. The pages read so far are kept.`,
     noNumberWhy: "It asked for a wait without saying how long. The pages read so far are kept.",
     resumeLaterFix: "In a minute or so, run the same command; it continues where it stopped:",
-    timeLimitWhat: "`read` reached its time limit, so it saved its place and stopped.",
+    timeLimitWhat: "This command reached its time limit, so it saved its place and stopped.",
     timeLimitWhy: "One run stops after 100 s, inside an agent's 120 s command timeout. The pages read so far are kept.",
     resumeNowFix: "Run the same command; it continues where it stopped:",
     rerunFix: "Run this again later:",
@@ -2283,6 +2297,7 @@ export const FINALIZE = {
     cancelled: "Cancelled. Nothing was closed.",
     unknownSession: (id) => `This repository has no captured session ${id}.`,
     transcriptMissing: (id) => `Could not find the transcript for session ${id}.`,
+    lastTurnUnplaced: (id) => `Session ${id} was not closed. Its agent doesn't record where a turn ran, and this may not be the only repository it worked in.`,
     /** The session waits for another account this machine was signed in to. `account` is `""` when nobody can name it. */
     otherAccount: (id, account) => account === "" ? `Session ${id} was recorded under another account.` : `Session ${id} was recorded under @${account}.`,
     otherAccountWhy: (now) => `This machine is signed in as ${now === null ? "somebody else" : `@${now}`} now, so it was not sent. Nothing was closed.`,

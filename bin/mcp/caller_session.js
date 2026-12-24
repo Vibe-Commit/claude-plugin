@@ -14,7 +14,7 @@
  * is the source (`hooks/stamp.ts`), and a call it did not reach goes without an id.
  *
  * ⛔ A SAVE (`commit_conversation`) NEVER GETS AN ID HERE, not even where a search does. The server keeps it with the session, so a wrong one
- * would show that session to itself from then on. A session saved without one is left out of every search by its owner's agents. For the same
+ * would show that session to itself from then on. For 24 hours a session saved without one is left out of every search by its owner's agents. For the same
  * reason a save keeps the id it came with only where our stamp hook can have put it there: in Claude Code, once somebody chose on this
  * machine what is captured, or from the plugin, which brings the hook. Anywhere else the model made it up.
  */

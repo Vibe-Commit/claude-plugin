@@ -28,6 +28,7 @@ import { headerSafe, sessionIdSafe } from "./header_safety.js";
 import { recordInferredSkipped } from "./inferred_tally.js";
 import { COMMIT_FILES_HEADER, planTrailer } from "./commit_files.js";
 import { MAX_DELTA_FRAME_BYTES, MAX_DELTA_RAW_BYTES, REPOSITORY_EXCLUDED, classify, markDelivered, markHeld, markSkipped, nextSpan, planChunk, resolveCaps, splitPoint, } from "./policy.js";
+import { carriedOver } from "./resume/carried_over.js";
 import { sessionNameHeader } from "./session_name.js";
 import { fileState, isStopped, loadSessionState, saveSessionState, withFileState, } from "./state.js";
 import { INFERRED_SET_ASIDE_AFTER, dropInferredGroups, dropRewrites, settleSpooledLines, dropSpooled, isFullSha, recordInferredAttempt, setAsideInferredGroup, settleSpooled, } from "./spool.js";
@@ -710,7 +711,7 @@ function plainBody(bytes) {
  * is the one that has confined `transcript_path` to the Claude Code root
  * (`/cso` finding 1). This module never opens a file.
  */
-async function deliverChunk(ctx, eof, readBody, cutter) {
+async function deliverChunk(ctx, eof, readBody, cutter, { held, retold }) {
     // `CR-017d`. The consent gate already refuses a `cwd` outside a work tree, so
     // the hook cannot reach this — but the ledger's isolation must not rest on a
     // check in another module, the same discipline `consent.ts` states about its
@@ -727,13 +728,29 @@ async function deliverChunk(ctx, eof, readBody, cutter) {
     const session = loadSessionState(ctx.home, key);
     if (isStopped(session, credentialFingerprint(ctx.credential)))
         return { kind: "stopped" };
-    const current = fileState(session, ctx.fileKey);
+    const stored = fileState(session, ctx.fileKey);
+    // T7: `nextSpan` restarts from byte 0 when the offset is past the file's end (a replaced or truncated transcript).
+    const resynced = stored.sentOffset > eof;
+    // ⛔ THE CONVERSATION `vibecommit resume` LOADED IS NEVER SENT (`resume/carried_over.ts`): an offset inside it moves to its end, with no gap counted, since
+    // those bytes are recorded where they came from. Never past `eof`: an offset past the end reads as a replaced file.
+    const at = resynced ? 0 : stored.sentOffset;
+    const jumps = held !== null && at >= held.from && at < held.to;
+    const { resumeDamaged: _damaged, resumeRetold: _retold, ...clean } = stored;
+    const current = { ...clean, ...(jumps ? { sentOffset: Math.min(held.to, eof), backlog: [] } : {}), ...(held?.damaged === true ? { resumeDamaged: true } : {}), ...(retold ? { resumeRetold: true } : {}) };
     let span = nextSpan(current, eof);
+    const beforeHeld = held !== null && span !== null && span.from < held.from && span.to > held.from;
+    if (beforeHeld)
+        span = { from: span.from, to: held.from };
     // ⭐ `TODOS[146]`: a finalize with nothing new to send still has something to SAY. An empty span at
     // the current offset is a valid delta (the server tolerates a zero-record body) and carries the flag.
     if (span === null && ctx.final === true) {
         const at = Math.min(current.sentOffset, eof);
         span = { from: at, to: at };
+    }
+    if (held?.damaged === true || (span === null && jumps)) {
+        if (ctx.maySend !== undefined && !ctx.maySend())
+            return { kind: "nothing-to-send", why: "declined" };
+        return saveSessionState(ctx.home, key, withFileState(session, ctx.fileKey, current)) ? { kind: "nothing-to-send" } : { kind: "nothing-to-send", why: "unwritable" };
     }
     if (span === null)
         return { kind: "nothing-to-send" };
@@ -771,9 +788,7 @@ async function deliverChunk(ctx, eof, readBody, cutter) {
         }
     }
     // An empty span (a `final` with nothing new) is the last delta by definition.
-    let isLast = cutter === undefined || span.to >= eof || span.to === span.from;
-    // T7: `nextSpan` restarts from byte 0 when the offset is past the file's end (a replaced or truncated transcript).
-    const resynced = current.sentOffset > eof;
+    let isLast = !beforeHeld && (cutter === undefined || span.to >= eof || span.to === span.from);
     // `seq` is claimed BEFORE the attempt and PERSISTED BEFORE THE FIRST REQUEST (U1, below), so a process killed while the
     // request is in flight cannot leave `session.seq` behind what the server holds. Persisting it only after the response (the
     // SWITCH below still writes it again, with the outcome) was the hole: a kill mid-request left the old `seq` on disk, the next
@@ -1227,9 +1242,19 @@ export function stickyBudget(mayContinue) {
  * ⛔ A 2xx never changes a delta's outcome, and a hook reads no body (eng-2 D2): the only body read is `connect`'s opt-in.
  */
 export async function deliver(ctx, eof, readBody, cutter) {
-    if (cutter === undefined)
-        return deliverChunk(ctx, eof, readBody, undefined);
     const key = { repoKey: ctx.repoKey, sessionId: ctx.sessionId };
+    // asked once for the whole call: the loaded part is written before the agent opens the session, so it does not move under it
+    let over;
+    try {
+        const { sentOffset, resumeRetold } = fileState(loadSessionState(ctx.home, key), ctx.fileKey);
+        // past the file's end it is another file now, and what was known of the old one says nothing
+        over = carriedOver(ctx.home, ctx.transcriptPath, sentOffset, resumeRetold === true && sentOffset <= eof);
+    }
+    catch {
+        return { kind: "nothing-to-send", why: "read-failed" };
+    }
+    if (cutter === undefined)
+        return deliverChunk(ctx, eof, readBody, undefined, over);
     let chunkCtx = ctx;
     let conversationId;
     let tooLarge = 0;
@@ -1245,10 +1270,12 @@ export async function deliver(ctx, eof, readBody, cutter) {
             ...(more ? { more: true } : {}),
         };
     for (;;) {
-        const before = fileState(loadSessionState(ctx.home, key), ctx.fileKey).sentOffset;
+        const reached = fileState(loadSessionState(ctx.home, key), ctx.fileKey).sentOffset;
+        // an offset past the end is another, longer file's: this one is sent from its first byte
+        const before = reached > eof ? 0 : reached;
         let delivery;
         try {
-            delivery = await deliverChunk(chunkCtx, eof, readBody, cutter);
+            delivery = await deliverChunk(chunkCtx, eof, readBody, cutter, over);
         }
         catch {
             // The cutter reads the file and a read can fail. That must read as "could not tell where the record ends", never as

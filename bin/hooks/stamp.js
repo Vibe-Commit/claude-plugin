@@ -1,10 +1,10 @@
 /**
- * The caller-session stamp: a Claude Code `PreToolUse` hook that adds `caller_session` to VibeCommit's two search tools, so the
+ * The caller-session stamp: a Claude Code `PreToolUse` hook that adds `caller_session` to VibeCommit's search tools, so the
  * server can leave the calling session out of its own search results (explain_code design D12, the hook rule at its line 207). And to
  * `commit_conversation`, so a session an agent recorded by hand can be left out the same way.
  *
  * What it does, and the rulings it carries (P11, 2026-12-03):
- *   - It acts on EXACTLY six tool names, compared as whole strings, never by pattern or suffix: `explain_code`, `find_conversations` and
+ *   - It acts on EXACTLY eight tool names, compared as whole strings, never by pattern or suffix: `explain_code`, `find_conversations`, `resume_session` and
  *     `commit_conversation` under the npm install's server name (`mcp__vibecommit__…`) and the plugin's
  *     (`mcp__plugin_vibecommit_vibecommit__…`). Another vendor's `find_conversations` never receives the session id, and neither does
  *     any other VibeCommit tool.
@@ -22,21 +22,23 @@
  *
  * ⛔ This module is loaded on the hook's fast path (`index.ts` dispatches `stamp` before anything else), so it imports nothing heavy.
  */
-/** The six tool names this hook acts on, as Claude Code names them. Exact strings. */
+/** The eight tool names this hook acts on, as Claude Code names them. Exact strings. */
 export const STAMPED_TOOL_NAMES = [
     "mcp__vibecommit__explain_code",
     "mcp__vibecommit__find_conversations",
+    "mcp__vibecommit__resume_session",
     "mcp__vibecommit__commit_conversation",
     "mcp__plugin_vibecommit_vibecommit__explain_code",
     "mcp__plugin_vibecommit_vibecommit__find_conversations",
+    "mcp__plugin_vibecommit_vibecommit__resume_session",
     "mcp__plugin_vibecommit_vibecommit__commit_conversation",
 ];
-/** The two searches, as the server names them. */
-export const SEARCH_TOOLS = ["explain_code", "find_conversations"];
+/** The searches, as the server names them: the ones that leave out the session that asks. */
+export const SEARCH_TOOLS = ["explain_code", "find_conversations", "resume_session"];
 /** The tool an agent records its own session with, as the server names it. */
 export const SAVE_TOOL = "commit_conversation";
 const STAMPED = new Set(STAMPED_TOOL_NAMES);
-/** The argument the server reads. Declared in those two tools' input schemas ("set by the VibeCommit capture hook; leave it out"). */
+/** The argument the server reads. Declared in those tools' input schemas ("set by the VibeCommit capture hook; leave it out"). */
 export const CALLER_SESSION_ARG = "caller_session";
 /** The Claude Code event the stamp is registered on. */
 export const STAMP_EVENT = "PreToolUse";

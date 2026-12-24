@@ -13,7 +13,7 @@ const time = (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? D
 const strings = (v) => (Array.isArray(v) && v.every((s) => typeof s === "string") ? v : null);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
-const STATES = new Set(["waiting", "working", "paused", "stopped", "ended"]);
+const STATES = new Set(["waiting", "working", "stopped", "ended"]);
 export function parseSetup(v) {
     const d = obj(v);
     const c = obj(d.copilot);
@@ -66,8 +66,7 @@ export function parseConnection(v) {
     const state = text(d.state);
     const account = text(d.github_account);
     const repositories = repos(d.repositories);
-    const waiting = repos(d.waiting_on_scope);
-    if (id === null || !UUID.test(id) || (d.bot !== "copilot" && d.bot !== "coderabbit") || state === null || !STATES.has(state) || account === null || repositories === null || waiting === null)
+    if (id === null || !UUID.test(id) || (d.bot !== "copilot" && d.bot !== "coderabbit") || state === null || !STATES.has(state) || account === null || repositories === null)
         return null;
     const read = d.last_read === null || d.last_read === undefined ? null : obj(d.last_read);
     const readAt = read === null ? null : time(read.at);
@@ -78,9 +77,7 @@ export function parseConnection(v) {
         githubAccount: account,
         state: state,
         repositories,
-        waitingOnScope: waiting,
         hidden: count(d.hidden_repositories),
-        hiddenWaiting: count(d.hidden_waiting_on_scope),
         createdAtMs: time(d.created_at),
         lastRead: read === null || readAt === null ? null : { atMs: readAt, pullRequest: typeof read.pull_request === "number" && Number.isSafeInteger(read.pull_request) ? read.pull_request : null },
         accessEndsAtMs: time(d.access_ends_at),

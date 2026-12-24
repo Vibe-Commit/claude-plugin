@@ -26,20 +26,14 @@ export const INTEGRATIONS = {
     skillBranchBusyAfterDisconnect: (branch) => `The branch ${branch} holds changes to other files, so it was left alone. Delete or merge it, then remove the VibeCommit section from the review skill by hand.`,
     skillOtherWayWhy: (url) => `A pull request from the skill branch goes the other way: ${url}. Close it first.`,
     stopped: (repo, why) => `Stopped · ${repo} ${why}`,
-    // `why` already ends with a full stop.
-    paused: (repo, why) => `Paused · ${repo} ${why} CodeRabbit can't read any repository on this connection until that changes, or until you remove ${repo} here and confirm it has left CodeRabbit's Review scope.`,
-    pausedWaiting: (list, many) => `Paused · Removed here, and waiting for you to confirm that ${many ? "they" : "it"} also left CodeRabbit's Review scope: ${list}.`,
-    /** What holds it up is a repository this person can't read: it isn't named, and nothing points at one that is fine. */
-    pausedHidden: "Paused · A repository you can't read in VibeCommit is holding it up. CodeRabbit can't read any repository on this connection until that changes. You can also disconnect, and connect again.",
-    stoppedHidden: "Stopped · Its repository is one you can't read in VibeCommit.",
-    confirmWith: "To confirm, run:",
+    /** Under a connection that goes on: one of its repositories that the bot can't read. `why` ends with its own full stop. */
+    unreadable: (repo, why) => `${repo} ${why}`,
+    /** None of its repositories can be read, and this person can't read them either: they aren't named. */
+    stoppedHidden: (n) => (n === 1 ? "Stopped · Its repository is one you can't read in VibeCommit." : "Stopped · Its repositories are ones you can't read in VibeCommit."),
     accessEnds: (date) => `Access ends ${date}`,
-    waitingOnScope: (list) => `Removed here, Review scope not confirmed: ${list}`,
     why: {
-        public: "isn't private any more.",
         not_covered: "isn't covered by the GitHub App any more.",
         left_organization: "is no longer in this organization.",
-        unconfirmed: "hasn't been confirmed private lately.",
         other_account: "moved to another GitHub account.",
     },
     whyFallback: "can't be read right now.",
@@ -48,7 +42,7 @@ export const INTEGRATIONS = {
     renewed: (bot) => `${bot} has a new token. The old one has stopped working.`,
     repositoryAdded: (repos) => `Added ${repos} to the CodeRabbit connection. It keeps its token.`,
     alreadyConnected: (bot) => `${bot} was already connected. Nothing changed.`,
-    addedScopeStep: (repo) => `Put ${repo} in the scope that uses VibeCommit. Keep its other connections as they are.`,
+    addedScopeStep: (repo) => `If you use Review scopes in CodeRabbit, choose VibeCommit in the one that holds ${repo}.`,
     secretSet: (name) => `Saved the secret ${name} in the repository's Agents secrets.`,
     secretPresent: (name) => `The secret ${name} is still there.`,
     skillOpened: (url) => `Opened a pull request that adds the review skill: ${url}`,
@@ -75,18 +69,14 @@ export const INTEGRATIONS = {
     secretDeleted: (name) => `Deleted the secret ${name}.`,
     skillRemovalOpened: (url) => `Opened a pull request that removes the review skill section: ${url}`,
     coderabbitDeleted: "Deleted the connection in CodeRabbit.",
-    scopeConfirmed: "Recorded that it is out of CodeRabbit's Review scope.",
-    removedStep: (repo) => `In CodeRabbit, make sure ${repo} no longer uses VibeCommit and its other connections stay as they are. Then confirm it here.`,
     leftLead: "Left for a person:",
     // --- failures ---
     /** The server leaves the name out when this person can't read the repository. */
     notAdminWhat: (repo) => (repo === "" ? "Only a GitHub admin of every repository on this connection can do that, and one of them is a repository you can't read." : `Only an admin of ${repo} on GitHub can connect it.`),
     notAdminWhy: "Nothing was connected.",
-    publicWhat: (repo) => `Public repositories can't be connected yet: ${repo}.`,
     notReadyWhat: (repo) => `${repo} can't be connected right now.`,
     notReadyWhy: {
         not_covered: "The GitHub App doesn't cover it.",
-        unconfirmed: "The GitHub App hasn't confirmed that it is private lately.",
         other_account: "It is under another GitHub account now. Point git's origin at the new address. VibeCommit takes the new name from the next session captured there. Then run it again with the new name.",
         upgrade_required: "This version of the command is too old to connect CodeRabbit. Update the command, then run it again.",
     },
@@ -175,8 +165,6 @@ export const INTEGRATIONS = {
     severalWhat: (repo) => `More than one CodeRabbit connection lists ${repo}.`,
     severalWhy: (list, page) => `They are for ${list}. Nothing was changed. Remove it from the one you mean on the website: ${page}`,
     changedAccount: (account) => `This is the CodeRabbit connection for the GitHub account ${account}.`,
-    notWaitingWhat: (repo) => `${repo} isn't waiting for a confirmation.`,
-    notWaitingWhy: "More than one CodeRabbit connection is listed, and none has it waiting, so nothing was changed.",
     seeWhatIsLeft: "See what is left:",
     lostUnreachableWhat: "The VibeCommit server could not be reached.",
     lostFailedWhat: "The VibeCommit server could not answer.",
@@ -193,7 +181,6 @@ export const INTEGRATIONS = {
     coderabbitMissingWhy: "VibeCommit says it is connected, but CodeRabbit has no connection named VibeCommit at our address. A new token will make one.",
     coderabbitNotChecked: "It wasn't checked that the connection is still in CodeRabbit: CODERABBIT_API_KEY isn't set. If it isn't there, run:",
     serverChangedWhy: "The server gave the connection another name or address than it did a moment ago, so nothing was sent to CodeRabbit.",
-    noNoticeWhat: "The VibeCommit server sent no notice about public repositories, so CodeRabbit can't be connected.",
     coderabbitNotCheckedList: "It wasn't checked that the connection is still in CodeRabbit: its list couldn't be read. If it isn't there, run:",
     coderabbitNotCheckedKey: (owner) => `It wasn't checked that the connection is still in CodeRabbit: the key isn't confirmed to be for ${owner}, and nothing was sent to CodeRabbit for it. If it isn't there, run:`,
     coderabbitRefusedWhy: (status) => `It answered ${status}.`,
@@ -213,7 +200,7 @@ export const INTEGRATIONS = {
         list: "vibecommit integrations",
         connect: (bot, repos, flags) => `vibecommit integrations connect ${bot} ${repos.map((r) => `--repo ${r}`).join(" ")}${flags}`,
         check: (repo) => `vibecommit integrations check copilot --repo ${repo}`,
-        disconnect: (bot, repo, flags) => `vibecommit integrations disconnect ${bot}${repo === null ? "" : ` --repo ${repo}`}${flags}`,
+        disconnect: (bot, repo) => `vibecommit integrations disconnect ${bot}${repo === null ? "" : ` --repo ${repo}`}`,
     },
 };
 //# sourceMappingURL=integrations.js.map

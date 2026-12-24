@@ -17,6 +17,7 @@ export const MCP = {
     // ⛔ NO COMMAND HERE. The person ended this machine's access on purpose, and an agent given a way back would take it.
     machineRevoked: "This machine's access to VibeCommit was revoked, so this tool can't read the session history here. " +
         "Don't try to reconnect it. Tell the person it was revoked and let them decide what to do.",
+    lastTurnMissing: "The newest turn of this session is still open and could not be recorded yet, so it is not in this answer. Tell the person, because it holds what was said last.",
     unreachable: "VibeCommit's server can't be reached right now, so this tool has no answer. Try again in a minute.",
     // ⛔ Never "nothing was changed": some of the tools write, and the server may have finished after the agent stopped waiting.
     noAnswerInTime: (seconds) => `VibeCommit's server didn't answer within ${seconds} seconds. If this tool saves something, it may have been saved, so check before you call it again.`,

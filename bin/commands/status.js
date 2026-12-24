@@ -45,7 +45,7 @@ import { readInferredSkipped } from "../inferred_tally.js";
 import { readPruneTally } from "../pending_prune.js";
 import { resolveProjectKeys } from "../project.js";
 import { uploaderJson, uploaderRows, uploaderView } from "../uploader_view.js";
-import { commitsWaitingForRepo, heldAtEndForRepo, inferredUnacknowledgedForRepo, lastReceiptForRepo, lastSendForRepo, leanHeldForRepo, leanSessionsForRepo, openTailForRepo, stuckForRepo, stoppedForRepo, stuckSpoolLinesForRepo, writtenOffForRepo, } from "../state.js";
+import { commitsWaitingForRepo, heldAtEndForRepo, inferredUnacknowledgedForRepo, lastReceiptForRepo, lastSendForRepo, leanHeldForRepo, leanSessionsForRepo, openTailForRepo, resumeDamagedForRepo, stuckForRepo, stoppedForRepo, stuckSpoolLinesForRepo, writtenOffForRepo, } from "../state.js";
 import { LABEL_GUTTER, WRAP_COLUMNS, glyph, labelled, paint, renderErrorBlock, tildePath, truncatePath, wrap, } from "../term.js";
 import { credentialProblem, credentialProblemBlock, rejectedCredentialBlock } from "./credential_problem.js";
 import { captureBasis, machineCapture } from "../machine_state.js";
@@ -190,6 +190,7 @@ account = []) {
     const nowMs = ctx.now().getTime();
     const stuck = stuckForRepo(ctx.home, projectKey, nowMs);
     const leanSessions = leanSessionsForRepo(ctx.home, projectKey);
+    const resumeDamaged = resumeDamagedForRepo(ctx.home, projectKey);
     // `TODOS[184]` (VG's S8 fix): the subset of `commitsWaitingForRepo`'s own count that belongs to a
     // stuck session. Named inside `liveStuck`/`heldIdle`'s own sentence instead, below — never double
     // counted, never touching `commitsWaitingForRepo` or its JSON number.
@@ -214,7 +215,8 @@ account = []) {
         openTail.ids.length === 0 &&
         leanHeldTotal === 0 &&
         stuck.liveStuck.bytes === 0 &&
-        stuck.heldIdle.bytes === 0
+        stuck.heldIdle.bytes === 0 &&
+        resumeDamaged === 0
         ? "ok"
         : "warn";
     // Slice 2 (S4): not on here, but the last synced account state grants it. One answer for the text row and the `--json` basis.
@@ -365,6 +367,8 @@ account = []) {
     if (heldAtEnd.bytes > 0) {
         lines.push("", ...wrap(STATUS.heldAtEnd(heldAtEnd.bytes, heldAtEnd.sessions), 2));
     }
+    if (resumeDamaged > 0)
+        lines.push("", ...wrap(STATUS.resumeDamaged(resumeDamaged), 2));
     // `TODOS[184]` (D4): the delivery-health group's own slot, right after `heldAtEnd` — but only here when
     // `neverSent` did NOT already print it above.
     if (!(on && lastSend === null)) {

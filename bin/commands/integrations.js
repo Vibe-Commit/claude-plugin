@@ -6,7 +6,7 @@
  *   integrations connect coderabbit --repo owner/name [--repo owner/other] [--renew]
  *   integrations check copilot --repo owner/name
  *   integrations disconnect copilot --repo owner/name
- *   integrations disconnect coderabbit [--repo owner/name] [--scope-removed]
+ *   integrations disconnect coderabbit [--repo owner/name]
  *
  * ⛔ AN AGENT CAN RUN IT END TO END. No terminal is needed and nothing stops to ask. At a terminal it shows what the bot can read and who
  *   receives it and asks, with no as the default (D232). Without one it prints the same notice and goes on.
@@ -58,13 +58,10 @@ function parse(argv) {
     const repos = [];
     const bare = [];
     let renew = false;
-    let scopeRemoved = false;
     for (let i = 0; i < argv.length; i += 1) {
         const a = argv[i];
         if (a === "--renew")
             renew = true;
-        else if (a === "--scope-removed")
-            scopeRemoved = true;
         else if (a === "--repo")
             repos.push(argv[(i += 1)] ?? "");
         else if (a.startsWith("--repo="))
@@ -79,17 +76,14 @@ function parse(argv) {
     if (extra.length > 0)
         return { what: T.usageWhat(shownArgument(extra[0])), why: T.usageWhy };
     if (verb === undefined)
-        return repos.length > 0 || renew || scopeRemoved ? { what: T.usageWhat(repos[0] !== undefined ? shownRepo(repos[0]) : renew ? "--renew" : "--scope-removed"), why: T.usageWhy } : { verb: "list" };
+        return repos.length > 0 || renew ? { what: T.usageWhat(repos[0] !== undefined ? shownRepo(repos[0]) : "--renew"), why: T.usageWhy } : { verb: "list" };
     if (verb !== "connect" && verb !== "check" && verb !== "disconnect")
         return { what: T.usageWhat(shownArgument(verb)), why: T.usageWhy };
     if (bot !== "copilot" && bot !== "coderabbit")
         return { what: T.needsBotWhat, why: null };
-    // A flag that does nothing for this command is a mistake, found before any request: `--renew` is for `connect`, `--scope-removed` for
-    // `disconnect coderabbit --repo`.
+    // A flag that does nothing for this command is a mistake, found before any request: `--renew` is for `connect`.
     if (renew && verb !== "connect")
         return { what: T.flagNotHereWhat("--renew"), why: T.flagNotHereWhy("--renew", "connect") };
-    if (scopeRemoved && !(verb === "disconnect" && bot === "coderabbit" && repos.length === 1))
-        return { what: T.flagNotHereWhat("--scope-removed"), why: T.flagNotHereWhy("--scope-removed", "disconnect coderabbit --repo owner/name") };
     if (verb === "check")
         return bot !== "copilot" ? { what: T.checkCopilotOnlyWhat, why: null } : repos.length !== 1 ? { what: T.needsRepoWhat, why: null } : { verb, repo: repos[0] };
     if (verb === "connect") {
@@ -105,7 +99,7 @@ function parse(argv) {
         return { what: T.needsRepoWhat, why: null };
     if (repos.length > 1)
         return { what: T.usageWhat(shownRepo(repos[1])), why: T.usageWhy };
-    return { verb, bot, repo: repos[0] ?? null, scopeRemoved };
+    return { verb, bot, repo: repos[0] ?? null };
 }
 export async function integrations(ctx, argv, deps) {
     if (argv.includes("--help") || argv.includes("-h")) {
@@ -125,7 +119,7 @@ export async function integrations(ctx, argv, deps) {
         case "check":
             return await run.check(parsed.repo);
         case "disconnect":
-            return await run.disconnect(parsed.bot, parsed.repo, parsed.scopeRemoved);
+            return await run.disconnect(parsed.bot, parsed.repo);
     }
 }
 /** No usable answer. The sign-in command printed is `read`'s (`connect --sign-in`), not plain `connect`: this command reads with the read sign-in too. */
@@ -163,8 +157,6 @@ class Run {
         switch (error) {
             case "not_github_admin":
                 return this.failing("INTEGRATION_NOT_ADMIN", T.notAdminWhat(repo), T.notAdminWhy);
-            case "repository_public":
-                return this.failing("INTEGRATION_REPO_PUBLIC", T.publicWhat(repo), T.notAdminWhy);
             case "repository_not_ready":
                 return this.failing("INTEGRATION_REPO_NOT_READY", T.notReadyWhat(repo), T.notReadyWhy[reason] ?? null);
             case "repositories_in_different_accounts":
@@ -207,38 +199,25 @@ class Run {
         const name = T.botName(c.bot);
         const out = [`  ${paint(this.ctx.colour, "strong", name)}  ${terminalSafe(c.githubAccount)}`, ...wrap(T.repositoriesLine(c.repositories.map((r) => terminalSafe(r.repository)).join(", "), c.hidden), 4)];
         out.push(...this.stateText(c, now).flatMap((sentence) => wrap(sentence, 4)));
-        // Paused only by repositories already removed: one runnable command for each, since each `--repo` confirms only the one it names.
-        if (c.state === "paused" && !c.repositories.some((r) => r.access !== "ok") && c.waitingOnScope.length > 0) {
-            out.push(...wrap(T.confirmWith, 4), ...c.waitingOnScope.map((r) => `      ${terminalSafe(this.cmd(T.accountCommands.disconnect("coderabbit", r.repository, " --scope-removed")))}`));
-        }
         if (c.state !== "ended" && c.accessEndsAtMs !== null)
             out.push(...wrap(T.accessEnds(shortDate(c.accessEndsAtMs, now)), 4));
-        if (c.waitingOnScope.length > 0)
-            out.push(...wrap(T.waitingOnScope(c.waitingOnScope.map((r) => terminalSafe(r.repository)).join(", ")), 4));
         return out;
     }
-    /** Where a connection stands: one sentence, or one for each repository still listed that pauses it. */
+    /** Where a connection stands: one sentence, and one more for each repository on it that the bot can't read. A stopped one has none it can read. */
     stateText(c, now) {
-        const blocked = c.repositories.filter((r) => r.access !== "ok");
-        const bad = blocked[0] ?? c.waitingOnScope.find((r) => r.access !== "ok");
         const why = (access) => T.why[access] ?? T.whyFallback;
-        if (bad === undefined && c.hidden + c.hiddenWaiting > 0 && (c.state === "paused" || c.state === "stopped"))
-            return [c.state === "paused" ? T.pausedHidden : T.stoppedHidden];
-        // Paused by repositories still on the connection: each is named. Paused by ones already removed: only the confirmation is left, so every one
-        // that waits is named and nobody is told to remove it again.
-        if (c.state === "paused" && blocked.length > 0)
-            return blocked.map((r) => T.paused(terminalSafe(r.repository), why(r.access)));
-        return [
-            c.state === "waiting"
-                ? T.waiting(c.createdAtMs === null ? "" : shortDate(c.createdAtMs, now))
-                : c.state === "working"
-                    ? T.working(c.lastRead?.pullRequest != null ? T.readPullRequest(c.lastRead.pullRequest) : T.readConversation, c.lastRead === null ? "" : relativeAge(c.lastRead.atMs, now))
-                    : c.state === "ended"
-                        ? T.ended(c.endedAtMs === null ? "" : shortDate(c.endedAtMs, now))
-                        : c.state === "paused"
-                            ? T.pausedWaiting(c.waitingOnScope.map((r) => terminalSafe(r.repository)).join(", "), c.waitingOnScope.length > 1)
-                            : T.stopped(terminalSafe(bad?.repository ?? c.repositories[0]?.repository ?? ""), why(bad?.access ?? "")),
-        ];
+        const blocked = c.repositories.filter((r) => r.access !== "ok");
+        if (c.state === "stopped") {
+            if (blocked.length > 0)
+                return blocked.map((r) => T.stopped(terminalSafe(r.repository), why(r.access)));
+            return [c.hidden > 0 ? T.stoppedHidden(c.hidden) : T.stopped(terminalSafe(c.repositories[0]?.repository ?? ""), T.whyFallback)];
+        }
+        const stands = c.state === "waiting"
+            ? T.waiting(c.createdAtMs === null ? "" : shortDate(c.createdAtMs, now))
+            : c.state === "working"
+                ? T.working(c.lastRead?.pullRequest != null ? T.readPullRequest(c.lastRead.pullRequest) : T.readConversation, c.lastRead === null ? "" : relativeAge(c.lastRead.atMs, now))
+                : T.ended(c.endedAtMs === null ? "" : shortDate(c.endedAtMs, now));
+        return [stands, ...blocked.map((r) => T.unreadable(terminalSafe(r.repository), why(r.access)))];
     }
     // ── the notice (D232) ──────────────────────────────────────────────────────────────────────────────────────────────────────────
     /** False when a person at a terminal said no. Without a terminal it prints the notice and goes on. */
@@ -262,7 +241,7 @@ class Run {
         // A request that was sent and got no usable answer may still have been written: the token it made would be lost, and a plain rerun would only
         // find `already_connected`. `--renew` makes a new one and is always safe, so that is the rerun printed.
         const lostRerun = this.rerun(bot, repos, true);
-        // `shared` says this build shows the notice about one connection for every repository. The server gives no CodeRabbit token without it.
+        // `shared`: a server from before 2026-12-24 gives no CodeRabbit token without it. Newer ones ignore it.
         const answer = await this.request("/review-connections/connect", { bot, repositories: repos, ...(bot === "coderabbit" ? { shared: true } : {}), ...(renew ? { renew: true } : {}) });
         if (answer.kind === "refused")
             return this.refused(answer, rerun, lostRerun);
@@ -288,7 +267,7 @@ class Run {
     /** One command for each repository of the new CodeRabbit connection: ending it takes removing each of them, and each names its repository. */
     undoCommands(conn, repos) {
         const named = conn.repositories.length > 0 ? conn.repositories.map((r) => r.repository) : repos;
-        return named.map((r) => this.cmd(T.accountCommands.disconnect("coderabbit", r, "")));
+        return named.map((r) => this.cmd(T.accountCommands.disconnect("coderabbit", r)));
     }
     /**
      * A connection named VibeCommit is in CodeRabbit that this command can't replace: nothing was connected, and it is left alone. `ends`: the commands
@@ -369,7 +348,7 @@ class Run {
             // The whole header, on standard input.
             secretWritten = await setSecret(gh, auth, repo, secret, `${made.setup.copilot.authorizationScheme} ${hold}`);
             if (!secretWritten)
-                return this.stepFailed(T.stepSecret, made.status, made.status === "created" && (await this.undo(made.conn.id)), rerun, null, false, this.cmd(T.accountCommands.disconnect("copilot", repo, "")));
+                return this.stepFailed(T.stepSecret, made.status, made.status === "created" && (await this.undo(made.conn.id)), rerun, null, false, this.cmd(T.accountCommands.disconnect("copilot", repo)));
             say(this.ctx, line(T.secretSet(secret)));
         }
         const skill = await changeSkill(gh, auth, repo, made.setup.copilot.skill, "add");
@@ -380,7 +359,7 @@ class Run {
             const undone = ended && secretLeft === null;
             // A renewed token is already in the secret: only the pull request is left, so the rerun is a plain `connect`.
             const placed = made.status === "renewed" && secretWritten;
-            return this.stepFailed(T.stepSkill, made.status, undone, placed ? this.rerun("copilot", [repo], false) : rerun, reason, placed, this.cmd(T.accountCommands.disconnect("copilot", repo, "")), secretLeft);
+            return this.stepFailed(T.stepSkill, made.status, undone, placed ? this.rerun("copilot", [repo], false) : rerun, reason, placed, this.cmd(T.accountCommands.disconnect("copilot", repo)), secretLeft);
         }
         say(this.ctx, line(skill.kind === "opened" ? T.skillOpened(skill.url) : skill.kind === "open" ? T.skillWaiting(skill.url) : T.skillPresent));
         const c = made.setup.copilot;
@@ -413,10 +392,6 @@ class Run {
         const mineHere = before.conns.filter((c) => c.bot === "coderabbit" && c.githubAccount.toLowerCase() === owner);
         const found = mineHere.find((c) => c.state !== "ended") ?? mineHere[0];
         this.existing = renew || found !== undefined;
-        // The server holds the notice's paragraphs about public repositories. One that sends none can't be connected to, so nothing is made.
-        const paragraphs = before.setup.coderabbit.sharedNotice;
-        if (paragraphs.length === 0)
-            return this.failing("RECORD_ANSWER_UNREADABLE", T.noNoticeWhat, T.notAdminWhy);
         const dueMs = this.ctx.now().getTime() + 14 * 24 * 60 * 60 * 1000;
         const needsToken = found === undefined || found.state === "ended" || renew || (found.accessEndsAtMs !== null && found.accessEndsAtMs <= dueMs);
         if (needsToken && !haveKey)
@@ -463,7 +438,7 @@ class Run {
         }
         // The notice names every repository the connection will read: the ones on it already and the new ones. A bot reading one reads all of them.
         const everyone = [...new Set([...(found?.repositories.map((r) => r.repository) ?? []), ...repos])];
-        if (!(await this.notice("coderabbit", everyone, paragraphs)))
+        if (!(await this.notice("coderabbit", everyone, before.setup.coderabbit.sharedNotice)))
             return EXIT.ok;
         const made = await this.connectCall("coderabbit", repos, renew);
         if (typeof made === "number")
@@ -531,7 +506,7 @@ class Run {
         say(this.ctx, [
             "",
             ...line(made.status === "created" ? T.connected(bot, names) : made.status === "renewed" ? T.renewed(bot) : made.status === "repository_added" ? T.repositoryAdded(made.added.join(", ")) : T.alreadyConnected(bot)),
-            // The steps are for a connection that is new or was there already. A repository added to it needs only to be put in the scope, also when the
+            // The steps are for a connection that is new or was there already. A repository added to it needs at most a Review scope, also when the
             // same run renewed the token; a renewal alone leaves nothing to do, since the token is already in place.
             ...(made.status === "created" || made.status === "already_connected" ? this.steps(made.setup.coderabbit.stepsForPerson) : []),
             ...(made.status === "repository_added" || made.status === "renewed" ? made.added.flatMap((r) => ["", ...line(T.addedScopeStep(r))]) : []),
@@ -603,7 +578,7 @@ class Run {
     }
     // ── disconnect ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
     /**
-     * No usable answer to a disconnect or a confirmation: it may have been done. The same command is not printed, and nothing says it is safe to run again:
+     * No usable answer to a disconnect: it may have been done. The same command is not printed, and nothing says it is safe to run again:
      * with another connection listing the repository, a second run could change that one. The list says what is left.
      */
     lostChange(answer, rerun) {
@@ -611,23 +586,16 @@ class Run {
             return noAnswer(this.ctx, answer, rerun, true);
         return fail(this.ctx, EXIT.failure, answer.kind === "unreachable" ? "RECORD_SERVICE_UNREACHABLE" : "RECORD_SERVICE_ERROR", answer.kind === "unreachable" ? T.lostUnreachableWhat : T.lostFailedWhat, T.lostWhy, T.seeWhatIsLeft, [this.cmd(T.accountCommands.list)]);
     }
-    async disconnect(bot, repo, scopeRemoved) {
-        const flags = scopeRemoved ? " --scope-removed" : "";
-        const rerun = this.cmd(T.accountCommands.disconnect(bot, repo, flags));
+    async disconnect(bot, repo) {
+        const rerun = this.cmd(T.accountCommands.disconnect(bot, repo));
         const got = await this.connections(rerun);
         if (typeof got === "number")
             return got;
         const every = got.conns.filter((c) => c.bot === bot);
         // A CodeRabbit connection whose token ran out is still there to be ended and cleaned up.
         const mine = bot === "coderabbit" ? every : every.filter((c) => c.state !== "ended");
-        const named = (list) => list.find((r) => repo !== null && r.repository.toLowerCase() === repo.toLowerCase());
-        // The connections `--repo` could mean: with --scope-removed those where it waits for its scope, else those that list it, else those where it
-        // waits. After a repository moves between two GitHub accounts two can, and which is meant can't be told, so neither is changed. A confirmation
-        // that waits nowhere changes nothing when there are several connections.
-        const listing = mine.filter((c) => named(c.repositories) !== undefined);
-        const waiting = mine.filter((c) => named(c.waitingOnScope) !== undefined);
-        const notWaiting = scopeRemoved && repo !== null && waiting.length === 0 && every.length > 1;
-        const meant = notWaiting ? [] : scopeRemoved && waiting.length > 0 ? waiting : listing.length > 0 ? listing : waiting;
+        // The connections that list `--repo`. After a repository moves between two GitHub accounts two can, and which is meant can't be told, so neither is changed.
+        const meant = mine.filter((c) => c.repositories.some((r) => repo !== null && r.repository.toLowerCase() === repo.toLowerCase()));
         if (bot === "coderabbit" && repo !== null && meant.length > 1) {
             return fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.severalWhat(repo), T.severalWhy(meant.map((c) => `${terminalSafe(c.githubAccount)} (connection ${c.id})`).join(", "), URLS.codeRabbitIntegration));
         }
@@ -640,20 +608,14 @@ class Run {
             const byHand = bot === "copilot" ? got.setup.copilot.leftByHand : inUse ? got.setup.coderabbit.leftAfterDisconnect : got.setup.coderabbit.leftByHand;
             // Ambiguous only without `--repo` and with several connections; with `--repo` the answer is that this one isn't connected, and the by-hand list is for it.
             const ambiguous = repo === null && every.length > 1;
-            const code = notWaiting
-                ? fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.notWaitingWhat(terminalSafe(repo ?? "")), T.notWaitingWhy, T.seeWhatIsLeft, [this.cmd(T.accountCommands.list)])
-                : ambiguous
-                    ? fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.moreThanOneWhat(every.map((c) => terminalSafe(c.githubAccount)).join(", ")), T.moreThanOneWhy)
-                    : fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", repo === null ? T.noConnectionWhat : T.notConnectedWhat(repo), null);
-            if (byHand.length > 0 && !ambiguous && !notWaiting)
+            const code = ambiguous
+                ? fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.moreThanOneWhat(every.map((c) => terminalSafe(c.githubAccount)).join(", ")), T.moreThanOneWhy)
+                : fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", repo === null ? T.noConnectionWhat : T.notConnectedWhat(repo), null);
+            if (byHand.length > 0 && !ambiguous)
                 say(this.ctx, ["", ...wrap(T.checkByHandLead, 2), ...byHand.flatMap((text, i) => wrap(T.step(i + 1, terminalSafe(text)), 4))]);
             return code;
         }
-        // A repository already removed whose scope is only now confirmed: that is the confirmation, not a second removal.
-        const confirmOnly = scopeRemoved && repo !== null && conn.waitingOnScope.some((r) => r.repository.toLowerCase() === repo.toLowerCase()) && !conn.repositories.some((r) => r.repository.toLowerCase() === repo.toLowerCase());
-        const answer = confirmOnly
-            ? await this.request("/review-connections/confirm-scope", { connection_id: conn.id, repositories: [repo] })
-            : await this.request("/review-connections/disconnect", { connection_id: conn.id, ...(repo === null ? {} : { repository: repo }), ...(scopeRemoved && repo !== null ? { scope_removed: true } : {}) });
+        const answer = await this.request("/review-connections/disconnect", { connection_id: conn.id, ...(repo === null ? {} : { repository: repo }) });
         if (answer.kind === "refused") {
             return answer.error === "not_allowed" || answer.error === "not_found" || answer.error === "repository_not_on_connection"
                 ? fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", repo === null ? T.noConnectionWhat : T.notConnectedWhat(repo), answer.error === "not_allowed" ? T.notAllowedWhy : null)
@@ -661,18 +623,16 @@ class Run {
         }
         if (answer.kind !== "ok")
             return this.lostChange(answer, rerun);
-        const status = confirmOnly ? "scope_confirmed" : answer.doc.status;
+        const status = answer.doc.status;
         const done = parseConnection(answer.doc.connection);
-        const setup = confirmOnly ? got.setup : parseSetup(answer.doc.setup);
-        const answered = status === "scope_confirmed" ? confirmOnly : status === "disconnected" || status === "already_ended" || status === "repository_removed";
-        if (done === null || setup === null || !answered)
+        const setup = parseSetup(answer.doc.setup);
+        if (done === null || setup === null || (status !== "disconnected" && status !== "already_ended" && status !== "repository_removed"))
             return this.lostChange({ kind: "failed" }, rerun);
         const ended = status === "disconnected" || status === "already_ended";
         const name = T.botName(bot);
         say(this.ctx, [
             "",
-            ...line(confirmOnly ? T.scopeConfirmed : status === "repository_removed" ? T.repositoryRemoved(repo ?? "") : status === "already_ended" ? T.alreadyEnded : T.disconnected(name, [...conn.repositories.map((r) => r.repository), ...(conn.hidden === 0 ? [] : [T.hiddenRepositories(conn.hidden)])].join(", "))),
-            ...(scopeRemoved && !confirmOnly && repo !== null ? line(T.scopeConfirmed) : []),
+            ...line(status === "repository_removed" ? T.repositoryRemoved(repo ?? "") : status === "already_ended" ? T.alreadyEnded : T.disconnected(name, [...conn.repositories.map((r) => r.repository), ...(conn.hidden === 0 ? [] : [T.hiddenRepositories(conn.hidden)])].join(", "))),
             ...(bot === "coderabbit" ? line(T.changedAccount(terminalSafe(conn.githubAccount))) : []),
         ]);
         const left = [];
@@ -687,10 +647,6 @@ class Run {
         // Also when it had ended already: what it left in CodeRabbit is still there, and only an entry marked with its id is deleted.
         if (bot === "coderabbit" && ended)
             left.push(...(await this.cleanUpCodeRabbit(setup, conn.githubAccount, conn.id)));
-        // Once the connection has ended there is nothing left to confirm here: a confirmation command would be one that can't run.
-        if (bot === "coderabbit" && status === "repository_removed" && repo !== null && !scopeRemoved) {
-            say(this.ctx, ["", ...line(T.removedStep(repo)), `    ${terminalSafe(this.cmd(T.accountCommands.disconnect("coderabbit", repo, " --scope-removed")))}`]);
-        }
         if (left.length > 0)
             say(this.ctx, ["", ...wrap(T.leftLead, 2), ...left.flatMap((text, i) => wrap(T.step(i + 1, terminalSafe(text)), 4))]);
         return EXIT.ok;

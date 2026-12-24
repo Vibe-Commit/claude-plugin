@@ -57,8 +57,8 @@ import { Buffer } from "node:buffer";
 import { DIALECTS } from "./agents/registry.js";
 import { REDACTION } from "./copy/index.js";
 import { isInside, isInsideAny, isPlanFile } from "./paths.js";
-import { codexCallNamesConversationFolder, codexEventNamesConversationFolder, codexPollsOf, codexStartedBy, outputIdOf } from "./codex_folders.js";
-import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, namesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
+import { codexCallNamesConversationFolder, codexCallReadsConversation, codexEventNamesConversationFolder, codexPollsOf, codexStartedBy, outputIdOf } from "./codex_folders.js";
+import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, isToolNamed, namesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
 import { physicalPath } from "./physical_path.js";
 /**
  * Keys whose STRING value is a filesystem path naming the record's subject.
@@ -618,6 +618,7 @@ span) {
         }
         else {
             scrubRecord(parsed, counts);
+            withheldWhole = counts.failClosed === true;
         }
     }
     if (counts.redacted === 0)
@@ -693,6 +694,62 @@ function withheldLine(line) {
         return `{}${" ".repeat(length - 2)}`;
     return "*".repeat(length);
 }
+/** Claude Code's automatic title, summary and recap, and Codex's compaction record, which repeats the messages before it. A title the person typed (`custom-title`) is not here. */
+function retellsSession(record) {
+    return record.type === "ai-title" || record.type === "summary" || record.type === "compacted" || (record.type === "system" && record.subtype === "away_summary");
+}
+/** The argument in which an agent hands its own transcript to `commit_conversation`. The transcript is this very session's, with whatever was loaded into it, and the server has it from the call itself. */
+const TRANSCRIPT_KEY = "transcript_records";
+const isRecord = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+/** Whether a call, in any agent's form, is one of `commit_conversation`: by its own name, or by the tool an agent's wrapper names. */
+function savesConversation(call) {
+    const inner = [call.input, call.args].filter(isRecord).flatMap((input) => [input.toolName, input.ToolName, input.tool_name]);
+    return [call.name, call.tool, ...inner].some((name) => typeof name === "string" && isToolNamed(name, "commit_conversation"));
+}
+/** Codex: a record that holds such a call, or repeats one. It is withheld whole: a program is one text, and beside the call the record holds nothing else. */
+function codexHandsOver(record) {
+    const payload = isRecord(record.payload) ? record.payload : null;
+    const item = isRecord(payload?.item) ? payload.item : null;
+    return [payload, payload?.invocation, item, item?.invocation].some((call) => {
+        if (!isRecord(call))
+            return false;
+        if (savesConversation(call))
+            return JSON.stringify([call.input, call.arguments]).includes(TRANSCRIPT_KEY);
+        return typeof call.input === "string" && call.input.includes("commit_conversation") && call.input.includes(TRANSCRIPT_KEY);
+    });
+}
+/** Every other agent: the transcript is withheld from the call and from each copy of its arguments, and what stands beside it stays. */
+function withholdHandedOver(record, ctx) {
+    const blocks = isRecord(record.message) ? record.message.content : null;
+    const saving = new Set();
+    for (const call of [blocks, record.tool_calls].flatMap((list) => (Array.isArray(list) ? list : []))) {
+        if (!isRecord(call) || !savesConversation(call))
+            continue;
+        saving.add(call.id);
+        for (const key of ["input", "args", "arguments"])
+            withholdTranscriptIn(call, key, ctx);
+    }
+    const wire = record[WIRE_KEY];
+    // the second copy of a call's arguments. Of a call that isn't known to be one of these, the argument itself is withheld and no text that only has its name
+    if (isRecord(wire))
+        for (const [id, input] of Object.entries(wire))
+            withholdTranscriptIn(wire, id, ctx, typeof input === "string" || saving.has(id) || savesConversation({ input }));
+}
+/** What `holder[key]` has of a transcript: the argument's value, whatever its shape and however deep; and with `texts` a string that has the argument inside, whole. */
+function withholdTranscriptIn(holder, key, ctx, texts = true) {
+    const value = holder[key];
+    if (key === TRANSCRIPT_KEY || (texts && typeof value === "string" && value.includes(TRANSCRIPT_KEY))) {
+        const size = Buffer.byteLength(JSON.stringify(value)) - 2;
+        if (size < 1)
+            return;
+        holder[key] = withholdString("x".repeat(size));
+        ctx.redacted += 1;
+        ctx.failClosed = true;
+    }
+    else if (value !== null && typeof value === "object")
+        for (const inner of Object.keys(value))
+            withholdTranscriptIn(value, inner, ctx, texts);
+}
 /**
  * Redact every complete line in a raw transcript span.
  *
@@ -712,10 +769,13 @@ spanStart = 0,
  * transcript no single dialect owns (the strictest profile) gets no plan folders. Neither does Codex: it reads a plan with a shell command, and what
  * that prints is sent already, and its patches are placed by the files they name, so a patch to a plan could not be told apart by repository.
  */
-plans = []) {
+plans = [], 
+/** The agent's own words about this session can be about one that was loaded into it (`resume/carried_over.ts`): its title, recap and compaction record are withheld. */
+retold = false) {
     const resolver = containment(rules === STRICTEST_RULES || rules === CODEX_CLI_RULES ? [] : plans);
+    const byKind = { ...rules, alwaysWithheld: (record) => rules.alwaysWithheld?.(record) ?? (codexHandsOver(record) || (retold && retellsSession(record)) ? "strict" : null) };
     const counts = { redacted: 0, skipped: 0 };
-    const conversationCalls = { ids: new Set(), held: new Set(), turn: null, sessions: new Set(), cells: new Set(), waiting: null };
+    const conversationCalls = { ids: new Set(), held: new Set(), turn: null, sessions: new Set(), cells: new Set(), kept: new Set(), waiting: null };
     const NEWLINE = 0x0a;
     const out = [];
     let start = 0;
@@ -724,7 +784,7 @@ plans = []) {
             continue;
         const segment = span.subarray(start, i);
         scope?.at?.(spanStart + start);
-        out.push(redactSegment(segment, projectRoots, rules, resolver, counts, scope, conversationCalls));
+        out.push(redactSegment(segment, projectRoots, byKind, resolver, counts, scope, conversationCalls));
         if (i !== span.length)
             out.push(span.subarray(i, i + 1));
         start = i + 1;
@@ -800,6 +860,7 @@ function scrubRecord(node, ctx) {
     if (node === null || typeof node !== "object" || Array.isArray(node))
         return;
     const record = node;
+    withholdHandedOver(record, ctx);
     if (ctx.rules.callsByPosition === true && ctx.span !== undefined)
         scrubByPosition(record, ctx, ctx.span);
     const message = record.message;
@@ -844,6 +905,8 @@ function scrubRecord(node, ctx) {
     // The record's structured copy of the same result (an image Read's `toolUseResult.file.base64`) goes with it; the selector paths and `type` stay.
     if (condemned && record.toolUseResult !== null && typeof record.toolUseResult === "object")
         withholdResultLeavesExcept(record.toolUseResult, ctx, ctx.rules.pathKeys);
+    else if (condemned && typeof record.toolUseResult === "string")
+        withholdLeaf(record, "toolUseResult", ctx);
 }
 /**
  * `callsByPosition`: note the calls a step makes, and withhold a result whose call names a file outside the tree. A step number that comes again (a rewind)
@@ -1589,7 +1652,10 @@ function noteConversationCalls(record, rules, span) {
     const polls = codexPollsOf(record);
     const pollsHeld = polls !== null &&
         (polls.sessions.some((session) => span.sessions.has(session)) || polls.cells.some((cell) => span.cells.has(cell)) || (polls.anySession && span.sessions.size + span.cells.size > 0));
-    if (pollsHeld || codexCallNamesConversationFolder(record, span.turn)) {
+    const call = codexCallReadsConversation(record, span.turn, (name) => span.kept.has(name));
+    for (const name of call.keeps)
+        span.kept.add(name);
+    if (pollsHeld || call.reads) {
         const id = record.payload.call_id;
         if (typeof id === "string")
             span.ids.add(id);

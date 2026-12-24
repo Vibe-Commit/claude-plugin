@@ -43,12 +43,12 @@ import { dirname } from "node:path";
 import { hasRegistration, hookCommand, mergeHookDocument, readAgentConfig, registrationStale, stampCommand, writeAgentHooks, } from "./agent_hooks.js";
 import { DIALECTS } from "./agents/registry.js";
 import { HOOK_EVENTS } from "./agents/types.js";
-import { CURSOR_STAMP_EVENT, CURSOR_STAMP_MATCHER, CURSOR_STAMP_REGISTERED_TIMEOUT_MS } from "./hooks/cursor_stamp.js";
+import { CURSOR_STAMP_EVENT, CURSOR_STAMP_MATCHERS, CURSOR_STAMP_REGISTERED_TIMEOUT_MS } from "./hooks/cursor_stamp.js";
 import { STAMP_EVENT, STAMP_REGISTERED_TIMEOUT_MS, STAMPED_TOOL_NAMES } from "./hooks/stamp.js";
 /**
  * Every event this client registers, in one agent's own vocabulary: the lifecycle events for every agent, and what tells a history search
  * which session it comes from. In Claude Code that is the caller-session stamp (`hooks/stamp.ts`), one `PreToolUse` entry per stamped tool
- * name with that exact name as its matcher. In Cursor it is one `beforeMCPExecution` entry that leaves a note for `vibecommit mcp`
+ * name with that exact name as its matcher. In Cursor two `beforeMCPExecution` entries leave a note for `vibecommit mcp`
  * (`hooks/cursor_stamp.ts`). Codex and Antigravity need none: each names its session in the call's `_meta` (`mcp/bridge.ts`).
  */
 export function registrationsFor(dialect, binPath) {
@@ -66,8 +66,8 @@ export function registrationsFor(dialect, binPath) {
         timeoutSec: Math.max(1, Math.round(dialect.events[event].registeredTimeoutMs / 1000)),
     }));
     if (dialect.id === "cursor") {
-        const stamp = { event: CURSOR_STAMP_EVENT, matcher: CURSOR_STAMP_MATCHER, command: stampCommand(binPath, "cursor"), timeoutSec: CURSOR_STAMP_REGISTERED_TIMEOUT_MS / 1000 };
-        return [...lifecycle, stamp];
+        const stamp = { event: CURSOR_STAMP_EVENT, command: stampCommand(binPath, "cursor"), timeoutSec: CURSOR_STAMP_REGISTERED_TIMEOUT_MS / 1000 };
+        return [...lifecycle, ...CURSOR_STAMP_MATCHERS.map((matcher) => ({ ...stamp, matcher }))];
     }
     if (dialect.id !== "claude-code")
         return lifecycle;

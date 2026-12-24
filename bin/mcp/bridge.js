@@ -18,6 +18,7 @@ import { setUpCommandFor } from "../install.js";
 import { authorizedAccessToken, rotateUnderLock } from "../oauth/authorized.js";
 import { CLIENT_VERSION } from "../version.js";
 import { agentKind } from "./agent_kind.js";
+import { CALLER_SESSION_ARG } from "../hooks/stamp.js";
 import { callerSession } from "./caller_session.js";
 import { askServer } from "./server_request.js";
 import { PACKAGED_INSTRUCTIONS, PACKAGED_TOOLS } from "./tool_list.js";
@@ -35,6 +36,19 @@ const text = (value, fallback) => (typeof value === "string" && value !== "" ? v
 function sessionIn(meta) {
     const id = isObject(meta) ? (meta.sessionId ?? meta["antigravity.google/root_conversation_id"]) : null;
     return typeof id === "string" ? id : null;
+}
+/** The tool that hands over a whole session to be continued. */
+const RESUME_TOOL = "resume_session";
+/** What a page of `resume_session` says about the session it is of, or null for any other answer. */
+function sessionShown(result) {
+    const [part] = Array.isArray(result.content) ? result.content : [];
+    try {
+        const page = isObject(part) && typeof part.text === "string" ? JSON.parse(part.text) : null;
+        return isObject(page) && isObject(page.conversation) ? page.conversation : null;
+    }
+    catch {
+        return null;
+    }
 }
 const toolError = (message) => ({ content: [{ type: "text", text: message }], isError: true });
 /** The server's result without the two fields only its own protocol version has. */
@@ -136,13 +150,28 @@ export function createBridge(deps) {
         const late = AbortSignal.timeout(limitMs);
         inFlight.set(id, cancel);
         try {
-            const answer = await ask(deps.endpoint, { method: "tools/call", name, arguments: withCallerSession(agent, name, given.arguments ?? {}), sessionId }, AbortSignal.any([cancel.signal, late]));
+            const endpoint = deps.endpoint;
+            const sent = withCallerSession(agent, name, given.arguments ?? {});
+            const call = () => ask(endpoint, { method: "tools/call", name, arguments: sent, sessionId }, AbortSignal.any([cancel.signal, late]));
+            let answer = await call();
+            let note = null;
+            if (name === RESUME_TOOL && answer.kind === "result" && isObject(sent) && sent.cursor === undefined && sessionShown(answer.result)?.closed === false) {
+                // The session's newest turn is still open, so it is on no page. It is closed first, once, where the session ran, and never the session that asks.
+                const session = sessionShown(answer.result)?.session_id;
+                if (typeof session === "string" && session !== sessionId && session !== sent[CALLER_SESSION_ARG] && (await deps.closeLastTurn(session))) {
+                    const again = await call();
+                    if (again.kind === "result" && again.result.isError !== true)
+                        answer = again;
+                }
+                if (sessionShown(answer.result)?.closed === false)
+                    note = MCP.lastTurnMissing;
+            }
             // The protocol's rule for a cancelled request: no answer at all.
             if (cancel.signal.aborted)
                 return;
             switch (answer.kind) {
                 case "result":
-                    reply(agentResult(answer.result));
+                    reply(note === null ? agentResult(answer.result) : { ...agentResult(answer.result), content: [...answer.result.content, { type: "text", text: note }] });
                     await offerServerList();
                     return;
                 case "rpc-error":

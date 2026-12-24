@@ -292,6 +292,7 @@ export function markSkipped(state, from, to) {
         // nothing about whether the NEXT span on this file should go back to
         // building full headers.
         lean: state.lean,
+        ...(state.resumeRetold === true ? { resumeRetold: true } : {}),
     };
 }
 /**
@@ -369,7 +370,7 @@ export function enforceCaps(state, nowMs, caps) {
         gapCount += 1;
         backlog = backlog.slice(1);
     }
-    return { sentOffset, backlog, gapBytes, gapCount, lastSentAt: state.lastSentAt, lean: state.lean };
+    return { sentOffset, backlog, gapBytes, gapCount, lastSentAt: state.lastSentAt, lean: state.lean, ...(state.resumeRetold === true ? { resumeRetold: true } : {}) };
 }
 /**
  * A session with no firing of its own for this long is IDLE: another session's firing may finish its owed bytes (R19 · D22), the drain may seal an ended one
