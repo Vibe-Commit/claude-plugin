@@ -40,7 +40,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { findPiSession } from "../agents/pi.js";
 import { AmbiguousCodexSession, findCodexRollout } from "../agents/codex_cli.js";
-import { DEFAULT_AGENT_ID, admitsTranscript, transcriptRoots } from "../agents/registry.js";
+import { DEFAULT_AGENT_ID, admitsTranscript, agentForTranscript, dialectFor, transcriptRoots } from "../agents/registry.js";
 import { BACKFILL, COMMANDS, CREDENTIAL, ERRORS, FINALIZE, REJECTED, relativeAge } from "../copy/index.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { grantsUnreadable, hasAnyConsent, isCaptureAllowed, normalizeSlug, unreadableGrantsDeny } from "../consent.js";
@@ -233,6 +233,7 @@ export async function resolveSessionTargets(env, sessionId, transcriptPath, know
     return {
         kind: "ok",
         targets,
+        unscannedSubagents: dialectFor(agentForTranscript(env.home, env.env, transcriptPath)).delegatedTranscripts === "parent-link",
         scan: Object.fromEntries(Object.entries(record.scan).map(([fileKey, cursor]) => [fileKey, cursor.offset])),
         record,
         isolates,

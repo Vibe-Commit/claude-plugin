@@ -111,6 +111,10 @@ export const PI = {
     cwdKeys: [{ path: ["cwd"], types: ["session"] }],
     isolatesContentRecords: true,
     growthAllowsSeal,
+    replyRunning: ({ type, message }) => {
+        const { role, stopReason } = (type === "message" && typeof message === "object" && message !== null ? message : {});
+        return role === "assistant" ? stopReason === "toolUse" : role === "user" || role === "toolResult" ? true : null;
+    },
     recordTimeMs: topLevelTimestampMs,
     // Pi gives the id to its model's shell. A command typed with `!` has it from our add-on, and without that only the marker.
     sessionIdFromEnv: (env) => envValue(env, "PI_SESSION_ID"),

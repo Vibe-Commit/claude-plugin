@@ -12,7 +12,7 @@
  *   a clone with no reflog, over the 50 MiB cap, or from Cursor is left OUT of the count and named in a muted line, so the
  *   offer never promises an upload the run would skip.
  * - **How one is sent** is `closeSession` (the code `finalize` runs): sub-agent streams first, then the main stream, then
- *   — only for a session quiet for 30 minutes — the seal. Through `deliver()` with `byHook: false`, each clone's own
+ *   — for a session quiet for 30 minutes, or finished and never followed by a hook (`closesWith`) — the seal. Through `deliver()` with `byHook: false`, each clone's own
  *   confinement roots, and the hooks' own offset ledger, so a re-run sends only what is new.
  * - **Each session goes through its OWN agent's dialect** (transport, redaction profile, confinement root); the file is
  *   admitted only if it lies under that agent's transcript root (`admitsTranscript`), which for Codex is
@@ -39,7 +39,7 @@ import { codexThreadIdOf } from "../agents/codex_cli.js";
 import { isAnotherPiFile } from "../agents/pi_held.js";
 import { loadCodexThreadNotes, saveCodexThreadNotes } from "../codex_children_state.js";
 import { admitsTranscript, agentIsolatesRecords, DIALECTS, runningAgent } from "../agents/registry.js";
-import { BACKFILL, COMMANDS, REJECTED, SCAN, URLS, shortDate } from "../copy/index.js";
+import { BACKFILL, COMMANDS, FINALIZE, REJECTED, SCAN, URLS, shortDate } from "../copy/index.js";
 import { captureStanding, grantsUnreadable, hasAnyConsent, isCaptureAllowed } from "../consent.js";
 import { folderStandingOf } from "../folder_grants.js";
 import { envCredentialToken, loadCredential } from "../credential.js";
@@ -50,10 +50,12 @@ import { CAPTURE_NOT_APPROVED, ingestUrl } from "../post.js";
 import { antigravityConversationOf, isCodexFoldId, piSessionOf } from "../paths.js";
 import { readAncestry } from "../process_ancestry.js";
 import { resolveProjectKeys } from "../project.js";
-import { TOP_LEVEL_CWD_ONLY, codexFoldSkipOf, findSubagentTranscriptsChecked, forgetCodexFoldSkips, groupKey, loadTargetRecord, scanTranscriptKeys, stopKeyOf, stopTarget, workTreeRootOf } from "../session_targets.js";
+import { TOP_LEVEL_CWD_ONLY, capOf, codexFoldSkipOf, findSubagentTranscriptsChecked, forgetCodexFoldSkips, groupKey, loadTargetRecord, scanTranscriptKeys, stopKeyOf, stopTarget, workTreeRootOf } from "../session_targets.js";
 import { SESSION_LIVE_WINDOW_MS } from "../spool.js";
+import { hookFired, repliesEnded, runsThisCommand } from "../unhooked.js";
 import { forgetOffer } from "../machine_state.js";
 import { fileState, loadSessionState, sealIsCurrent } from "../state.js";
+import { terminalSafe } from "../printable.js";
 import { glyph, paint, renderErrorBlock, tildePath, truncateMiddle, truncatePath, wrap, WRAP_COLUMNS } from "../term.js";
 import { canAsk } from "../terminal.js";
 import { recallStep } from "./agent_tools.js";
@@ -61,7 +63,7 @@ import { writeLines } from "./context.js";
 import { credentialProblem } from "./credential_problem.js";
 import { authCommandFor, channelCommand, connectCommandFor } from "../install.js";
 import { uploadIdentity } from "../upload_account.js";
-import { closeSession, closeSpecOf } from "../close_session.js";
+import { closeSession, closeSpecOf, unreadableSubagents } from "../close_session.js";
 import { ingestUrlUnavailableBlock, resolveSessionTargets } from "./finalize.js";
 import { olderThanClone, scanMachine } from "./scan.js";
 import { renderVerbHelp } from "../verb_help.js";
@@ -69,6 +71,8 @@ import { renderVerbHelp } from "../verb_help.js";
 const MAX_SESSION_BYTES = 50 * 1024 * 1024;
 /** How long a repo's upload runs before the static `…` line appears (§10.14: "over 4 s"). */
 const SLOW_REPO_MS = 4_000;
+/** So many unreadable files are named under the summary, one for a session. */
+const UNREADABLE_NAMED = 5;
 /** The folder check gives up on a transcript that records no `cwd` in its first few MiB. Fails closed. */
 const FOLDER_CHECK_MAX_BYTES = 4 * 1024 * 1024;
 /** The widest a repo name is drawn before it is cut in the middle (D27). */
@@ -267,13 +271,13 @@ function codexChildSettled(home, notes, threadId, size) {
 }
 /**
  * Has this target's ledger sent EVERY stream of the session to its end (C29 ii)? The main stream to `mainEof` and each delegated file to
- * its own size, each capped at `sizeCap[fileKey]` when the target is a folder's (a folder never sends past what was scanned).
+ * its own size, or to its ceiling (`capOf`) where there is one (a folder never sends past what was scanned).
  */
 function streamsSentTo(state, mainEof, subs, sizeCap) {
     if (fileState(state, "main").sentOffset < mainEof)
         return false;
     for (const sub of subs) {
-        const to = sizeCap === undefined ? sub.size : Math.min(sub.size, sizeCap[sub.fileKey] ?? 0);
+        const to = sizeCap === undefined ? sub.size : Math.min(sub.size, capOf(sizeCap, sub.fileKey));
         if (fileState(state, sub.fileKey).sentOffset < to)
             return false;
     }
@@ -318,7 +322,7 @@ function parentDone(home, env, sessionId, transcriptPath, size, quiet) {
         const state = loadSessionState(home, { repoKey: target.ledgerKey, sessionId });
         // ⛔ C35 (v): A QUIET SESSION IS NOT DONE UNTIL IT IS SEALED. An upload made while the transcript was recent or running leaves the target
         // unfinalized; once the file has been quiet for the live window `uploadParent` would seal it, so the session must be offered again
-        // for that. (A session still running is not asked to seal: `quiet` is false.)
+        // for that. (One left open in the middle of an answer is not offered for that: `quiet` is false.)
         return state.endHold === null && streamsSentTo(state, size, subs, undefined) && (sealIsCurrent(state) || !quiet);
     };
     const owed = new Set();
@@ -507,29 +511,37 @@ function folderMatches(recorded, commonDir) {
 // ---------------------------------------------------------------------------
 // One session
 // ---------------------------------------------------------------------------
-/** The sessions running right now, by the agents' own environment variables — never sealed (§6). */
-function runningSessionIds(env) {
-    const ids = new Set();
-    for (const dialect of DIALECTS) {
-        const id = dialect.sessionIdFromEnv(env);
-        if (id !== null)
-            ids.add(id);
-    }
-    return ids;
+/**
+ * Is the session closed with this upload? Never the one that runs this command (§6). Else when its file has been quiet for 30 minutes, or when no hook ever fired
+ * for it, and so none will close it, and nothing in it is still being answered. Asked under the session's lock, after what its hooks left was sent.
+ * `open`: nobody else closes it either. ⛔ Not said of the session that runs this command: its agent would read how to close its own turn in the middle.
+ */
+function closesWith(ctx, found, path, sessionId, ledgerKeys) {
+    const nowMs = ctx.now().getTime();
+    const hooked = hookFired(ctx.home, sessionId, ledgerKeys);
+    const over = nowMs - found.mtimeMs >= SESSION_LIVE_WINDOW_MS || (!hooked && repliesEnded(ctx.home, ctx.env, path, found.size, nowMs));
+    const running = runsThisCommand(ctx.env, sessionId);
+    return { seal: over && !running, open: !over && !hooked && !running };
 }
-/** The disposition classes of §10.14, from what the close returned. */
-function classify(outcome) {
+const unreadable = (path) => ({ kind: "failed", reason: BACKFILL.subagentUnreadable, ...(path === null ? {} : { unread: path }) });
+/** The disposition classes of §10.14, from what the close returned. `open`: the session's id, when the close left its last turn open and nobody else closes it. */
+function classify(outcome, open) {
     // Nothing went, and not because everything had: true under every outcome, also a `delivered` that owed no seal.
-    if ("delivery" in outcome && outcome.delivery.kind === "nothing-to-send") {
-        if (outcome.delivery.why === "read-failed")
-            return { kind: "failed", reason: BACKFILL.couldntBeRead };
-        if (outcome.delivery.why === "unwritable")
+    // The same where a part went and the rest is stuck.
+    if ("delivery" in outcome) {
+        const { delivery } = outcome;
+        const why = delivery.kind === "nothing-to-send" ? delivery.why : delivery.kind === "attempted" ? delivery.stuck : undefined;
+        if (why === "read-failed") {
+            return outcome.kind === "subagents-held" ? unreadable(outcome.path ?? null) : { kind: "failed", reason: BACKFILL.couldntBeRead };
+        }
+        if (why === "unwritable")
             return { kind: "failed", reason: BACKFILL.stateNotSaved };
     }
     switch (outcome.kind) {
         case "stopped":
             return { kind: "rejected" };
         case "delivered":
+            return { kind: "uploaded", ...(open === undefined ? {} : { open }) };
         case "sealed":
         case "already":
         case "refused":
@@ -626,6 +638,9 @@ function codexAdmission(run, path, closeParent) {
  */
 function codexChildResult(run, child, parentClose) {
     const home = run.ctx.home;
+    // Before what was sent: a part may have gone, and the rest not.
+    if (parentClose?.kind === "failed" || parentClose?.kind === "held")
+        return parentClose;
     const sent = sentAcrossTargets(home, child.parentId, child.fileKey);
     if (sent > child.sentBefore)
         return { kind: "uploaded" };
@@ -639,10 +654,7 @@ function codexChildResult(run, child, parentClose) {
     }
     const verdict = codexFoldSkipOf(child.parentId, child.fileKey);
     if (verdict === undefined) {
-        // The discovery did not skip it and it did not go: its parent's close failed, or the discovery never listed it. Not noted: the
-        // next run tries again.
-        if (parentClose?.kind === "failed" || parentClose?.kind === "held")
-            return parentClose;
+        // The discovery did not skip it and it did not go: the discovery never listed it. Not noted: the next run tries again.
         return { kind: "skipped", reason: BACKFILL.codexParentUnmatched };
     }
     run.learned.set(child.childId, { parent: child.parentId, skip: verdict });
@@ -699,6 +711,14 @@ function replayConfigOf(run) {
 function replayStopped(step) {
     return step.kind === "fatal" && step.why === "rejected" ? { kind: "rejected" } : { kind: "failed", reason: BACKFILL.replayStopped };
 }
+/**
+ * The server refuses a close on a request that it already had, whose answer got lost: it writes nothing twice. By then the ledger is at the file's end, so asked
+ * once more it is an empty request of its own. In the same run, because no later one is offered the session.
+ */
+async function closeOnce(run, input) {
+    const outcome = await run.close(input);
+    return outcome.kind === "refused" ? run.close(input) : outcome;
+}
 async function uploadOne(run, candidate) {
     const { ctx } = run;
     const found = statFile(candidate.path);
@@ -743,7 +763,6 @@ async function uploadOne(run, candidate) {
         if (!matches)
             return { kind: "skipped", reason: BACKFILL.folderDiffers };
     }
-    const quiet = ctx.now().getTime() - found.mtimeMs >= SESSION_LIVE_WINDOW_MS;
     // ⛔ EVERY BACKFILL UPLOAD GOES THROUGH THE ONE RESOLVER, UNDER THE SESSION'S ONE WRITER LOCK (C18 #3). This path used to call
     // `closeSession` with `keys.worktree` directly: no lock (it could interleave with a live hook on the same session) and no sticky
     // ledger (a session the hook already adopted another work tree's ledger for would start a second ledger and re-send from 0). The
@@ -772,7 +791,8 @@ async function uploadOne(run, candidate) {
         if (own === undefined)
             return { kind: "failed", reason: BACKFILL.noRepoIdentity };
         const spec = closeSpecOf(own, resolved.scan, resolved);
-        const outcome = await run.close({
+        const { seal, open } = closesWith(ctx, found, candidate.path, candidate.sessionId, [spec.projectKey]);
+        const outcome = await closeOnce(run, {
             home: ctx.home,
             env: ctx.env,
             nodeVersion: ctx.nodeVersion,
@@ -786,15 +806,14 @@ async function uploadOne(run, candidate) {
             sessionId: candidate.sessionId,
             transcriptPath: candidate.path,
             eof: found.size,
-            // Sealed only when the transcript has been quiet for 30 minutes and it is not the session running this command.
-            seal: quiet && !run.running.has(candidate.sessionId),
+            seal,
             allowNeverCaptured: true,
             completeSubagents: true,
             worktrees: spec.worktrees,
             ...(spec.isolation === undefined ? {} : { isolation: spec.isolation }),
             heartbeat,
         });
-        return classify(outcome);
+        return classify(outcome, open ? candidate.sessionId : undefined);
     }
     finally {
         for (const release of releases) {
@@ -844,16 +863,18 @@ async function uploadParent(run, candidate) {
         if (resolved.kind === "replay-stopped")
             return replayStopped(resolved.step);
         const heartbeat = resolved.heartbeat;
-        if (resolved.targets.length === 0)
-            return { kind: "skipped", reason: BACKFILL.parentTouchedNothing };
-        const quiet = ctx.now().getTime() - found.mtimeMs >= SESSION_LIVE_WINDOW_MS;
+        if (resolved.targets.length === 0) {
+            // What can't be read may name a repository that was chosen, and nobody may answer for the folder without it.
+            const unread = unreadableSubagents(ctx.home, ctx.env, candidate.path, null);
+            return unread === null ? { kind: "skipped", reason: BACKFILL.parentTouchedNothing } : unreadable(unread.path);
+        }
+        const { seal, open } = closesWith(ctx, found, candidate.path, candidate.sessionId, resolved.targets.map((target) => target.ledgerKey));
         const results = [];
         for (const target of resolved.targets) {
             const spec = closeSpecOf(target, resolved.scan, resolved);
             // ⛔ A target that is already delivered to the end of what this run would send, and already sealed when this run would seal
             // (or would not seal), owes nothing (C18 #9): a repo chosen LATER brings the session back into the offer, and only the repos
             // that still owe bytes are uploaded. Re-closing the others would send each an empty final request for nothing.
-            const sealing = quiet && !run.running.has(candidate.sessionId);
             const toEof = spec.sizeCap === undefined ? found.size : Math.min(found.size, spec.sizeCap.main ?? 0);
             const ledger = loadSessionState(ctx.home, { repoKey: spec.projectKey, sessionId: candidate.sessionId });
             // ⛔ C29 (ii): ONLY WHEN EVERY STREAM IS AT ITS END. Main alone said "delivered" for a session whose delegated files (new since, or
@@ -863,11 +884,11 @@ async function uploadParent(run, candidate) {
             if (!subListing.listFailed &&
                 ledger.endHold === null &&
                 streamsSentTo(ledger, toEof, subListing.found, spec.sizeCap) &&
-                (sealIsCurrent(ledger) || !sealing)) {
+                (sealIsCurrent(ledger) || !seal)) {
                 results.push({ kind: "uploaded" });
                 continue;
             }
-            const outcome = await run.close({
+            const outcome = await closeOnce(run, {
                 home: ctx.home,
                 env: ctx.env,
                 nodeVersion: ctx.nodeVersion,
@@ -881,7 +902,7 @@ async function uploadParent(run, candidate) {
                 sessionId: candidate.sessionId,
                 transcriptPath: candidate.path,
                 eof: spec.sizeCap === undefined ? found.size : Math.min(found.size, spec.sizeCap.main ?? 0),
-                seal: quiet && !run.running.has(candidate.sessionId),
+                seal,
                 allowNeverCaptured: true,
                 completeSubagents: true,
                 worktrees: spec.worktrees,
@@ -904,7 +925,7 @@ async function uploadParent(run, candidate) {
                 results.push({ kind: "skipped", reason: BACKFILL.parentFolderRefused });
                 continue;
             }
-            const result = classify(outcome);
+            const result = classify(outcome, open ? candidate.sessionId : undefined);
             results.push(result);
         }
         // One answer for the session: a stop of the run wins, then a failure; else it uploaded if anything did.
@@ -915,6 +936,7 @@ async function uploadParent(run, candidate) {
             // C25: a lock lost part-way leaves a target unsent, so the session is not "uploaded" however many targets went first. It is
             // busy: a later run finds what is still owed (`parentDone` reads the ledgers) and sends it.
             results.find((r) => r.kind === "skipped" && r.reason === BACKFILL.parentBusy) ??
+            results.find((r) => r.kind === "uploaded" && r.open !== undefined) ??
             results.find((r) => r.kind === "uploaded") ??
             results[0]);
     }
@@ -1075,7 +1097,6 @@ async function upload(ctx, plan, connection, deps, signal) {
         credential: connection.credential,
         close: deps.closeSession ?? closeSession,
         readCwd: deps.readCwd ?? firstRecordedCwd,
-        running: runningSessionIds(ctx.env),
         codexIndex: (() => {
             let index;
             return () => (index === undefined ? (index = codexThreadRows(ctx.home, ctx.env)) : index);
@@ -1111,6 +1132,20 @@ async function uploadGroups(ctx, plan, run, deps, signal) {
     let skipped = 0;
     let held = 0;
     let failed = 0;
+    const open = [];
+    const unread = new Set();
+    /** What a person can do about the sessions that didn't go, or not to their end. However the run ends: no later one says it of an open session. */
+    const leftBehind = () => {
+        const again = channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill);
+        for (const path of [...unread].slice(0, UNREADABLE_NAMED))
+            writeLines(ctx.stdout, wrap(BACKFILL.subagentUnreadableNote(terminalSafe(tildePath(path, ctx.home)), again), 4));
+        if (unread.size > UNREADABLE_NAMED)
+            writeLines(ctx.stdout, wrap(BACKFILL.subagentUnreadableMore(unread.size - UNREADABLE_NAMED), 4));
+        if (open.length > 0)
+            writeLines(ctx.stdout, wrap(BACKFILL.lastTurnOpenNote(open.length, again), 4));
+        for (const id of open)
+            writeLines(ctx.stdout, [`      ${channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSession(terminalSafe(id)))}`]);
+    };
     for (const group of groups) {
         const tally = newTally();
         let slowShown = false;
@@ -1134,12 +1169,17 @@ async function uploadGroups(ctx, plan, run, deps, signal) {
                     continue;
                 if (result.kind === "uploaded") {
                     tally.uploaded += 1;
+                    if (result.open !== undefined)
+                        open.push(result.open);
                     deps.onUploaded?.({ agent: candidate.agent, where: "clone" in candidate ? candidate.slug : tildePath(candidate.dir, ctx.home), atMs: candidate.mtimeMs });
                 }
                 else if (result.kind === "skipped")
                     bump(tally.skipped, result.reason);
-                else if (result.kind === "failed")
+                else if (result.kind === "failed") {
                     bump(tally.failed, result.reason);
+                    if (result.unread !== undefined)
+                        unread.add(result.unread);
+                }
                 else if (result.kind === "held") {
                     tally.held += 1;
                     if (group.slug !== null)
@@ -1161,6 +1201,7 @@ async function uploadGroups(ctx, plan, run, deps, signal) {
         if (signal.aborted && !tally.stopped) {
             if (slowShown)
                 ctx.stdout.write("\n");
+            leftBehind();
             writeLines(ctx.stdout, ["", ...wrap(BACKFILL.interrupted(channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill)), 2)]);
             return { exit: EXIT.ok, end: "interrupted", uploaded: uploaded + tally.uploaded };
         }
@@ -1172,8 +1213,10 @@ async function uploadGroups(ctx, plan, run, deps, signal) {
         const line = paint(ctx.colour, role, nameLine(group.name, tallyLine(tally)));
         // Overwrite the `…` line in place on a terminal; elsewhere it stays and the result prints beneath it.
         ctx.stdout.write(slowShown && ctx.colour ? `\r${line}\n` : `${slowShown ? "\n" : ""}${line}\n`);
-        if (tally.stopped)
+        if (tally.stopped) {
+            leftBehind();
             return stopRun(ctx, plan, uploaded, tally, deps.fromConnect === true);
+        }
     }
     // The Codex sub-agents, judged now that every parent session has had its turn: one line, under its own label.
     if (run.children.length > 0) {
@@ -1185,8 +1228,11 @@ async function uploadGroups(ctx, plan, run, deps, signal) {
                 tally.uploaded += 1;
             else if (result.kind === "skipped")
                 bump(tally.skipped, result.reason);
-            else if (result.kind === "failed")
+            else if (result.kind === "failed") {
                 bump(tally.failed, result.reason);
+                if (result.unread !== undefined)
+                    unread.add(result.unread);
+            }
             else if (result.kind === "held")
                 tally.held += 1;
         }
@@ -1200,6 +1246,7 @@ async function uploadGroups(ctx, plan, run, deps, signal) {
     const summary = BACKFILL.summary(uploaded, plan.total, skipped, held, failed);
     const kind = clean ? "ok" : "warn";
     writeLines(ctx.stdout, ["", `  ${paint(ctx.colour, kind, glyph(ctx.colour, kind))} ${summary}`]);
+    leftBehind();
     if (held > 0) {
         writeLines(ctx.stdout, [
             ...wrap(BACKFILL.holdNote, 4).map((l) => paint(ctx.colour, "muted", l)),

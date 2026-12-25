@@ -257,6 +257,7 @@ export const CURSOR = {
     isolatesContentRecords: false,
     // Last-turn seal (A5 · A11): measured, no growth after the hook in `cursor-agent -p`. Any byte blocks the seal; only zero growth seals.
     growthAllowsSeal: (growth) => growth.length === 0,
+    replyRunning: null,
     recordTimeMs: () => null,
     // ⛔ **MEASURED FOR `cursor-agent`, UNMEASURED FOR THE DESKTOP APP.** T0 X3 (2026-11-08, `cursor-agent -p --force --trust` 2026.08.11-e8db854, `CLAUDE_*` unset,
     // scratch repo, probe `post-commit`): the commit's environment carried `CURSOR_CONVERSATION_ID`, equal to the `-p` JSON `session_id`, to the transcript directory's

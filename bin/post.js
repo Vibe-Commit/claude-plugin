@@ -1213,6 +1213,7 @@ now) {
                 ? { retryAfterMs: outcome.retryAfterMs }
                 : {}),
         ...(rangeGivenUp || shedByCap ? { refusalGivenUp: true } : {}),
+        ...(disposition === "ok" && !saved ? { stuck: "unwritable" } : {}),
         // PR 4a: a 413 that no split could shrink was skipped by the `never` arm above; say so, so the caller can count it.
         ...(splitTooLarge && disposition === "never" ? { recordsTooLarge: 1 } : {}),
     };
@@ -1333,8 +1334,13 @@ export async function deliver(ctx, eof, readBody, cutter) {
             // "it does not end" (which would skip a record). Nothing was persisted for this delta, so the next event retries it.
             delivery = { kind: "nothing-to-send", why: "read-failed" };
         }
-        if (delivery.kind !== "attempted")
-            return last === null ? delivery : carry(last);
+        if (delivery.kind !== "attempted") {
+            if (last === null)
+                return delivery;
+            const why = delivery.kind === "nothing-to-send" ? delivery.why : undefined;
+            const sent = carry(last);
+            return sent.kind === "attempted" && (why === "read-failed" || why === "unwritable") ? { ...sent, stuck: why } : sent;
+        }
         deltas += 1;
         tooLarge += delivery.recordsTooLarge ?? 0;
         conversationId ??= delivery.conversationId;

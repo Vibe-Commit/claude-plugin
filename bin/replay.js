@@ -13,9 +13,12 @@
  * `nothing-to-send` also means a lost lock, a failed read, an unterminated record or a cutter that threw, and `ok` can be one delta of
  * several. `deliverFiring` returns a `TargetReason` per target (U4) and this module is the one place those are folded into a decision:
  *
- *   lock-lost > fatal > later > not-progressed > more-owed > done
+ *   lock-lost > fatal > later > more-owed > not-progressed > done
  *
+ * One `not-progressed` ranks higher: a part the server took while our ledger couldn't be written (`Delivery.stuck`) goes before `more-owed`.
  * One `later` ranks lower: a range a 400 refused without saying it was final (`Delivery.refusalHeld`) waits by itself, so `more-owed` goes before it.
+ *
+ * A target whose `main` only `waits` for its sub-agents' files (`mainWaits`) is judged by those files' own deliveries: `later` or `more-owed`.
  *
  * A target that is `held` (not approved, stopped, an unterminated record that may still grow, a forbidden folder) or `never` counts as done
  * FOR THIS FIRING, and never holds back another target: its bytes stay owed in its ledger and ride its next delivery.
@@ -31,7 +34,7 @@ import { noteCredentialExpiry } from "./credential_meta.js";
 import { advanced, readCursor, readFirings, shouldSkip, stampLive, threw, writeCursor, } from "./firing.js";
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor } from "./agents/registry.js";
 import { SEAL_GROWTH_MAX_BYTES, UNKNOWN_AGENT_ID } from "./agents/types.js";
-import { DEFAULT_HOOK_BUDGET_MS, deliverFiring, fileSize, scannedOffsets, turnEndCwd, wait, } from "./hooks/entry.js";
+import { DEFAULT_HOOK_BUDGET_MS, deliverFiring, fileSize, scannedOffsets, subagentWaitOver, turnEndCwd, wait, } from "./hooks/entry.js";
 import { claimSessionWriter } from "./hooks/fire_lock.js";
 import { closeSync, openSync, readSync } from "node:fs";
 import { antigravityFinished } from "./agents/antigravity.js";
@@ -313,7 +316,9 @@ async function deliverOne(cfg, read, heartbeat, rememberHoles, isLastLine, sealS
     noteExpiry(cfg, fingerprint, results);
     // Before the fold: a step that has more to send, or fails, never gets to the seal phase.
     closes.reopen(results.filter((r) => r.delivery.kind === "attempted").map((r) => r.target.ledgerKey));
-    const folded = foldResults(results);
+    // A sub-agent's file that fails holds the firings behind this one no longer than it holds the main file (`mainWaits`): it stays owed and goes first with
+    // the next one. With none behind it, this firing keeps asking.
+    const folded = foldResults(results, !isLastLine && subagentWaitOver(f.at, Date.now()));
     const refused = results.flatMap((r) => [r.delivery, ...r.subagents.deliveries]).some((d) => d.kind === "attempted" && d.disposition === "never");
     const withNote = (o) => (o.kind === "done" ? { ...o, ...(rootsNote === undefined ? {} : { roots: rootsNote }), ...(refused ? { refused } : {}) } : o);
     // ⛔ THE SEAL PHASE (last-turn seal plan, D2): a settled last-line SessionEnd says THIS process wrote its last record, so the worker asks the server to
@@ -563,11 +568,12 @@ function knownOf(f) {
     return { known: { keys: { worktree: f.keys.worktree, consent: f.keys.consent }, slugOf: () => slug } };
 }
 /** Fold the per-target reasons (and the sub-agent deliveries) of one `deliverFiring` call into the step's decision. Pure. */
-export function foldResults(results) {
+export function foldResults(results, leaveFailingSubagents = false) {
     const reasons = results.map((r) => r.reason.kind);
     if (reasons.includes("lock-lost"))
         return { kind: "lost" };
-    const subagents = results.flatMap((r) => r.subagents.deliveries);
+    const leave = leaveFailingSubagents && !reasons.includes("waits");
+    const subagents = results.flatMap((r) => r.subagents.deliveries).filter((d) => !(leave && d.kind === "attempted" && d.disposition === "later"));
     // A sub-agent delivery that did not PROGRESS (the lock was lost, or its span could not be read or its ledger written) is not "done": the next firing's
     // main would seal a turn whose sub-agent bytes are still owed (plan §3.3). Folded like main's `not-progressed`, so it is counted toward the 3-throw skip.
     if (subagents.some((d) => d.kind === "nothing-to-send" && d.why === "lock-lost"))
@@ -591,14 +597,19 @@ export function foldResults(results) {
         const waits = every.flatMap((d) => (d.kind === "attempted" && d.disposition === "later" && d.refusalHeld !== true && d.retryAfterMs !== undefined ? [d.retryAfterMs] : []));
         return waits.length === 0 ? { kind: "later" } : { kind: "later", retryAfterMs: Math.max(...waits) };
     }
+    // The server took it and our ledger couldn't be written: nothing moves on here, the next step would send the same bytes again.
+    const unsaved = every.find((d) => d.kind === "attempted" && d.stuck !== undefined);
+    if (unsaved?.kind === "attempted")
+        return { kind: "threw", class: `not-progressed:${unsaved.stuck}` };
+    // Before what can't be read: three throws skip the firing, and with it what still moves on.
+    if (more)
+        return goOn;
     const notProgressed = results.find((r) => r.reason.kind === "not-progressed");
     if (notProgressed !== undefined)
         return { kind: "threw", class: `not-progressed:${notProgressed.reason.why}` };
     const subStuck = subagents.find((d) => d.kind === "nothing-to-send" && (d.why === "read-failed" || d.why === "unwritable"));
     if (subStuck !== undefined && subStuck.kind === "nothing-to-send")
         return { kind: "threw", class: `not-progressed:sub-${subStuck.why}` };
-    if (more)
-        return goOn;
     // Nothing was attempted anywhere (main or sub-agent) => this firing delivered nothing new.
     const attempted = every.some((d) => d.kind === "attempted");
     if (reasons.length > 0 && reasons.every((kind) => kind === "held"))

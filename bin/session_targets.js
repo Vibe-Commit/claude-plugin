@@ -825,6 +825,9 @@ export function codexChildFoldVerdict(views, createdSec, nowMs, idleMs) {
     for (const view of views) {
         if (view.ownStarted || view.mainSent === 0)
             return "fold";
+        // Begun after the last delivery: the prompt that closes its turn can't have gone yet, however long the pause before it was, and whatever ended before.
+        if (createdSec !== null && view.mainLastSentAt > 0 && (createdSec + 1) * 1000 > view.mainLastSentAt)
+            return "fold";
         if (view.finalizedAt === null) {
             if (nowMs - view.mainLastSentAt <= idleMs)
                 return "fold";
@@ -2914,6 +2917,10 @@ export function resolveTargets(ctx) {
         : targets.filter((t) => (t.kind === "repo" ? !newKeys.has(t.groupKey ?? normalizeSlug(t.slug)) : stickyFolder !== null))).filter((t) => record0.stopped[stopKeyOf(t)] === undefined);
     return { targets: deliverable, undecided, complete, settled: exhausted, persisted, turnEndSlug, record };
 }
+/** In a delivery's ceilings: the one for every sub-agent's file that no scan reads. */
+export const UNSCANNED = "unscanned";
+/** How far a sub-agent's file may be sent under these ceilings. One the scan hasn't reached sends nothing. */
+export const capOf = (sizeCap, fileKey) => sizeCap[fileKey] ?? sizeCap[UNSCANNED] ?? 0;
 /** The key a target is stopped under (`TargetRecord.stopped`): its repo group, or its folder slug. */
 export function stopKeyOf(target) {
     return target.kind === "repo" ? (target.groupKey ?? normalizeSlug(target.slug)) : target.slug;

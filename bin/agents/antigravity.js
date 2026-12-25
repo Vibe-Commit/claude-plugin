@@ -224,6 +224,7 @@ export const ANTIGRAVITY = {
     isolatesContentRecords: false,
     // Nothing was written after `Stop` in any run. Only zero growth seals.
     growthAllowsSeal: (growth) => growth.length === 0,
+    replyRunning: (record) => !endsWithAnswer([record]),
     recordTimeMs,
     // The root's id: a sub-agent's work is recorded under its parent.
     sessionIdFromEnv: (env) => envValue(env, "ANTIGRAVITY_ROOT_CONVERSATION_ID") ?? envValue(env, "ANTIGRAVITY_CONVERSATION_ID"),

@@ -45,8 +45,8 @@ import { overwriteSecretsInSpan } from "../secrets/overwrite.js";
 import { authCommandFor, connectCommandFor, signInCommandFor } from "../install.js";
 import { installForWorkerTarget, installOnce, sessionStartPayload } from "./session_start.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, stickyBudget } from "../post.js";
-import { FOLDER_REPOSITORY_FORBIDDEN, markSkipped, replayDecision } from "../policy.js";
-import { dialectIsolates, evidenceSpecFor, findSubagentTranscripts, findSubagentTranscriptsChecked, isolationOf, loadTargetRecord, pastCursorOf, redactionScopeFor, stopTarget, } from "../session_targets.js";
+import { BACKOFF_MAX_MS, FOLDER_REPOSITORY_FORBIDDEN, REPOSITORY_EXCLUDED, backoffMs, markSkipped, replayDecision } from "../policy.js";
+import { capOf, dialectIsolates, evidenceSpecFor, findSubagentTranscripts, findSubagentTranscriptsChecked, isolationOf, loadTargetRecord, pastCursorOf, redactionScopeFor, stopTarget, } from "../session_targets.js";
 import { readSpoolUnion } from "../spool_union.js";
 import { fileState, loadSessionState, saveSessionState, withFileState } from "../state.js";
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor, } from "../agents/registry.js";
@@ -660,6 +660,8 @@ export function targetReason(delivery, sentOffset, eof, stopped) {
         case "nothing-to-send":
             if (delivery.why === "lock-lost")
                 return { kind: "lock-lost" };
+            if (delivery.why === "subagents-first")
+                return { kind: "waits" };
             if (delivery.why === "read-failed" || delivery.why === "unwritable")
                 return { kind: "not-progressed", why: delivery.why };
             if (delivery.why === "unterminated")
@@ -783,9 +785,9 @@ export function modeFromPrior(home, key, asOf) {
 /**
  * Deliver ONE target of ONE session: what `hookBody` used to do inline for its single repo, now per target.
  *
- *   promote and prune the target's pending commits, read its spool UNION, deliver `main`, then its sub-agents, then (on
- *   `SessionEnd`) stamp the honest hole. The order is the old one and every comment on it still holds: promote first (`CR-195`/
- *   D208), main before sub-agents (D95), the stamp AFTER every send because `markSkipped` sets `sentOffset = to`.
+ *   promote and prune the target's pending commits, deliver its sub-agents, read its spool UNION, deliver `main`, then (on
+ *   `SessionEnd`) stamp the honest hole. Promote first (`CR-195`/D208), sub-agents before `main` (`mainWaits`), the stamp AFTER
+ *   every send because `markSkipped` sets `sentOffset = to`.
  *
  * ⛔ **Per target, never shared:** the ledger (`target.ledgerKey`, one per (slug, session), R5), the slug, the redaction roots
  * and the spool sources. A session that worked in two granted repos sends each its own copy through its own ledger, so neither
@@ -794,16 +796,17 @@ export function modeFromPrior(home, key, asOf) {
 async function deliverTarget(opts) {
     const { ctx, input, url, credential, target, event, isSessionEnd, pace, asOf, heartbeat } = opts;
     // U5: a holder that lost its lock writes nothing, not even a promotion.
-    if (heartbeat !== undefined && !heartbeat()) {
-        return { target, delivery: { kind: "nothing-to-send", why: "lock-lost" }, subagents: { files: [], held: false, deliveries: [] }, stopped: false, reason: { kind: "lock-lost" } };
-    }
+    const lockLost = (sent = { files: [], held: false, deliveries: [] }) => heartbeat === undefined || heartbeat() ? null : { target, delivery: { kind: "nothing-to-send", why: "lock-lost" }, subagents: sent, stopped: false, reason: { kind: "lock-lost" } };
+    const lost = lockLost();
+    if (lost !== null)
+        return lost;
     // U10: the worker (the only caller that passes `selfPath`) gives this repo its git hooks before the first send, the same once-per-clone plain write
     // the hook's own `installOnce` makes. A commit made before it is missed either way; the next one is seen.
     installForWorkerTarget({ env: ctx.env, home: ctx.home, selfPath: ctx.selfPath ?? "" }, target, heartbeat);
     // The install's probes are synchronous spawns no timer can beat through: if the lock went stale meanwhile, a successor may hold it. Write nothing more.
-    if (heartbeat !== undefined && !heartbeat()) {
-        return { target, delivery: { kind: "nothing-to-send", why: "lock-lost" }, subagents: { files: [], held: false, deliveries: [] }, stopped: false, reason: { kind: "lock-lost" } };
-    }
+    const lostSince = lockLost();
+    if (lostSince !== null)
+        return lostSince;
     // The hook's clock, when it has one. The worker has none: `undefined` all the way down, and a fixed timeout in its place.
     const hookClock = pace.kind === "hook" ? pace : null;
     const deadlineAtMs = hookClock === null ? undefined : hookClock.settleStart + hookClock.sendBudget;
@@ -873,6 +876,37 @@ async function deliverTarget(opts) {
     let subagents = { files: [], held: false, deliveries: [] };
     let stopped = false;
     if (!opts.skipSend) {
+        // --- DELEGATED WORK. `CR-124`, D76. ---
+        // Claude Code writes sub-agent transcripts to `<session>/subagents/`, which `transcript_path` never names: ~16% of
+        // transcript volume. ⛔ BEFORE `main`: see `mainWaits`.
+        subagents = await deliverSubagents({
+            ctx,
+            input,
+            url,
+            credential,
+            projectKey: ledgerKey,
+            redactionRoots: target.redactionRoots,
+            repoSlug: target.slug,
+            startedAt: hookClock?.settleStart ?? Date.now(),
+            sendBudget: hookClock?.sendBudget ?? 0,
+            byHook: asOf === undefined && hookClock !== null,
+            ...(asOf === undefined ? {} : { liveAtMs: asOf.at }),
+            ...(heartbeat === undefined ? {} : { heartbeat }),
+            ...(hookClock === null ? { unboundedTimeoutMs: requestTimeoutMs } : {}),
+            ...(folderCap === undefined ? {} : { sizeCap: folderCap }),
+            ...(asOf?.subCap !== undefined ? { firingCap: asOf.subCap } : opts.subCap === undefined ? {} : { firingCap: subCapWithEndHold(opts.subCap, ledgerAtStart) }),
+            ...(opts.mayContinue === undefined ? {} : { mayContinue: opts.mayContinue }),
+            isolation,
+        });
+        const lostThen = lockLost(subagents);
+        if (lostThen !== null)
+            return lostThen;
+        // C3: a refusal of the whole target is the same answer on whichever file it came.
+        const refusal = subagents.deliveries.find(refusesTarget);
+        const waits = !replayNoop && hookClock === null && (mainWaits(subagents.deliveries, asOf?.at, Date.now()) || opts.mayContinue?.() === false);
+        // F2d: one request at a time per machine, main's own included.
+        if (!replayNoop && !waits && refusal === undefined && subagents.pauseMs !== undefined)
+            await wait(subagents.pauseMs);
         // ⛔ THE UNION, acknowledged per source (O7): commits, rewrites and inferred squashes of every work tree of this repo for this
         // session. A single-worktree target reads exactly the three calls the hook always made.
         // U4: a replay carries only the commits that existed when its hook fired (the pin). A no-op firing carries none.
@@ -880,7 +914,7 @@ async function deliverTarget(opts) {
         // ⛔ THE ONE NEW SPAWN `CR-170` ADDED, for REF MOVES, not commits: a direct look at `HEAD` is the only record of a `pull`,
         // `checkout` or `reset --hard`. Null on an empty repository. A FOLDER has no HEAD: no spawn.
         const head = target.kind === "repo" ? headRef(ledgerKey) : null;
-        delivery = replayNoop ? { kind: "nothing-to-send" } : await deliver({
+        delivery = refusal !== undefined ? refusal : replayNoop ? { kind: "nothing-to-send" } : waits ? { kind: "nothing-to-send", why: "subagents-first" } : await deliver({
             home: ctx.home,
             env: ctx.env,
             url,
@@ -928,36 +962,14 @@ async function deliverTarget(opts) {
         // ⛔ THE ROOT SET, AND IT IS NOT THE VALUE THE CONSENT GATE APPROVED (`D184 §3`): redaction is measured against this
         // target's own roots, never against the git common dir, or `isInside` would fail-close every file of an external worktree.
         (from, to) => readSpan(input.transcriptPath, from, to, target.redactionRoots, ctx.home, ctx.env, isolation), recordCutter(input.transcriptPath));
-        // C3: the server refused THIS target for good. It is `never` (the span is advanced past, never held), and it is recorded as
-        // a per-target stop so the next firing does not ask again. Never credential-wide, never `fatal`.
-        if (delivery.kind === "attempted" && delivery.detail?.code === FOLDER_REPOSITORY_FORBIDDEN) {
-            stopTarget(ctx.home, sessionId, target, FOLDER_REPOSITORY_FORBIDDEN, Date.now());
-            return { target, delivery, subagents, stopped: true, reason: targetReason(delivery, 0, eof, true) };
+        // C3: the server refused THIS target for good. It is `never` (the span is advanced past, never held), and it is recorded so
+        // the next firing does not ask again: a folder's as a per-target stop, a repository's by `deliver`. Never credential-wide, never `fatal`.
+        if (refusesTarget(delivery)) {
+            const folder = delivery.detail?.code === FOLDER_REPOSITORY_FORBIDDEN;
+            if (folder)
+                stopTarget(ctx.home, sessionId, target, FOLDER_REPOSITORY_FORBIDDEN, Date.now());
+            return { target, delivery, subagents, stopped: folder, reason: targetReason(delivery, 0, eof, folder) };
         }
-        // --- DELEGATED WORK. `CR-124`, D76. ---
-        // Claude Code writes sub-agent transcripts to `<session>/subagents/`, which `transcript_path` never names: ~16% of
-        // transcript volume. MAIN WENT FIRST, deliberately (D95).
-        subagents = await deliverSubagents({
-            ctx,
-            input,
-            url,
-            credential,
-            projectKey: ledgerKey,
-            redactionRoots: target.redactionRoots,
-            repoSlug: target.slug,
-            startedAt: hookClock?.settleStart ?? Date.now(),
-            sendBudget: hookClock?.sendBudget ?? 0,
-            byHook: asOf === undefined && hookClock !== null,
-            ...(asOf === undefined ? {} : { liveAtMs: asOf.at }),
-            ...(heartbeat === undefined ? {} : { heartbeat }),
-            ...(hookClock === null ? { unboundedTimeoutMs: requestTimeoutMs } : {}),
-            // F2d: one request at a time per machine. The main delta just went; the first sub-agent request waits the floor.
-            ...(hookClock === null && delivery.kind === "attempted" ? { pauseFirstMs: scaledMs(UNBOUNDED_PACE_FLOOR_MS) } : {}),
-            ...(folderCap === undefined ? {} : { sizeCap: folderCap }),
-            ...(asOf?.subCap !== undefined ? { firingCap: asOf.subCap } : opts.subCap === undefined ? {} : { firingCap: subCapWithEndHold(opts.subCap, ledgerAtStart) }),
-            ...(opts.mayContinue === undefined ? {} : { mayContinue: opts.mayContinue }),
-            isolation,
-        });
     }
     else {
         subagents = { files: findSubagentFiles(ctx, input.transcriptPath), held: false, deliveries: [] };
@@ -974,6 +986,9 @@ async function deliverTarget(opts) {
     //  - the final step records what is still behind as a HOLD (`endHold`), never as a gap: behind with an answering server just keeps sending, and
     //    what the server refused (`never`), an oversize record, a deleted transcript and the backlog caps stamp their gaps where they happen.
     if (isSessionEnd) {
+        const lostNow = lockLost(subagents);
+        if (lostNow !== null)
+            return lostNow;
         const moreOwed = hookClock === null && [delivery, ...subagents.deliveries].some((d) => d.kind === "attempted" && d.more === true);
         if (!moreOwed) {
             stampGaps(ctx, input, ledgerKey, [{ fileKey: "main", size: eof }, ...subagents.files], endedHeld(delivery) || subagents.held || opts.owedAtSessionEnd || hookClock === null, Date.now(), asOf?.at);
@@ -987,13 +1002,47 @@ async function deliverTarget(opts) {
         reason: targetReason(delivery, fileState(loadSessionState(ctx.home, { repoKey: ledgerKey, sessionId }), "main").sentOffset, eof, stopped),
     };
 }
+/** The server refuses the whole target for good, whichever file was asked for. Only a `never`: the same code on a 503 says nothing (`classify`). */
+export function refusesTarget(delivery) {
+    return delivery.kind === "attempted" && delivery.disposition === "never" && (delivery.detail?.code === FOLDER_REPOSITORY_FORBIDDEN || delivery.detail?.code === REPOSITORY_EXCLUDED);
+}
+/** How long after a firing's own time its main file, and the firings behind it, wait for a sub-agent's file the server doesn't take yet. */
+const SUBAGENTS_FIRST_MS = 10 * 60_000;
+/** Is that time over? A clock that was set back must not make it longer. */
+export function subagentWaitOver(firedAt, nowMs) {
+    return nowMs < firedAt || nowMs - firedAt >= SUBAGENTS_FIRST_MS;
+}
+/**
+ * ⛔ A SUB-AGENT'S WORK GOES BEFORE THE MAIN FILE (D246). The server files it with the turn that started it only while that turn is open, and the next prompt in the
+ * main file closes the turn. D95 had the main file go first, because one hook's few seconds had to do for both; the worker has no such limit.
+ *
+ * Pure. Must `main` wait for another step, after `sent` (this step's sub-agent deliveries)?
+ *  - a file that has more parts to come: yes, for as long as it moves on;
+ *  - a file the server doesn't take yet (down, busy, or a 400 that may not be final): until `SUBAGENTS_FIRST_MS` after `sinceMs`, the firing's own time.
+ *    A file that fails for ever would otherwise hold the conversation and its commits back for ever. Without a time (the idle drain): no, its sessions have
+ *    had no firing for that long anyway (`DRAIN_IDLE_MS`);
+ *  - refused for good, unreadable, or a capture the server hasn't approved: no.
+ */
+export function mainWaits(sent, sinceMs, nowMs) {
+    if (sent.some((d) => d.kind === "attempted" && d.more === true))
+        return true;
+    if (sinceMs === undefined || subagentWaitOver(sinceMs, nowMs))
+        return false;
+    return sent.some((d) => d.kind === "attempted" && d.disposition === "later" && d.detail?.code !== CAPTURE_NOT_APPROVED);
+}
+/**
+ * The sub-agents' files the server just didn't take, and when each may be asked for again. In this process only: a firing that is let go hands its file to the
+ * one behind it at once, and after an outage a whole line of them would send a server that is still throttling the same megabytes. A file that rests is
+ * reported like a refused range that isn't due (`Delivery.refusalHeld`): it says something about itself only, and nothing else waits for it.
+ */
+const resting = new Map();
 /** The resolver's scanned offset per stream, for the folder cap. */
 export function scannedOffsets(scan) {
     return Object.fromEntries(Object.entries(scan).map(([fileKey, cursor]) => [fileKey, cursor.offset]));
 }
 /**
  * U6b (F2d): THE WORKER'S PACE BETWEEN REQUESTS (D9): sleep `max(250 ms, the request's own elapsed)`, capped at 30 s. It lives here, beside the delivery loops
- * that must honour it, because ONE worker step can put several requests on the wire (the main delta, then one per sub-agent file) and pacing only
+ * that must honour it, because ONE worker step can put several requests on the wire (one per sub-agent file, then the main delta) and pacing only
  * after the whole step let a fast server take thirteen of them back to back.
  */
 export const UNBOUNDED_PACE_FLOOR_MS = 250;
@@ -1084,7 +1133,7 @@ export async function deliverSubagents(opts) {
         ? discovered
         : discovered.map((f) => ({
             ...f,
-            size: Math.min(f.size, cap === undefined ? f.size : (cap[f.fileKey] ?? 0), fireCap === undefined || replaced.has(f.fileKey) ? f.size : (fireCap[f.fileKey] ?? 0)),
+            size: Math.min(f.size, cap === undefined ? f.size : capOf(cap, f.fileKey), fireCap === undefined || replaced.has(f.fileKey) ? f.size : (fireCap[f.fileKey] ?? 0)),
         }));
     if (files.length === 0)
         return { files, held: false, deliveries: [] };
@@ -1104,8 +1153,17 @@ export async function deliverSubagents(opts) {
         return { files, held: false, deliveries: [] };
     let held = false;
     const deliveries = [];
-    let pauseNextMs = opts.unboundedTimeoutMs === undefined ? null : (opts.pauseFirstMs ?? null);
+    // U6b (F2d): in an unbounded step each request waits `unboundedPaceMs` of the one before it.
+    let pauseNextMs = null;
     for (const file of opts.unboundedTimeoutMs === undefined ? pending.slice(0, MAX_SUBAGENT_FILES) : pending) {
+        const restKey = [projectKey, input.sessionId, file.fileKey].join("\0");
+        const rest = resting.get(restKey);
+        const restMs = (rest?.until ?? 0) - Date.now();
+        if (restMs > 0 && restMs <= BACKOFF_MAX_MS) {
+            deliveries.push({ kind: "attempted", disposition: "later", detail: null, finalAck: null, inferredStored: null, inferredSetAsidePairs: 0, retryAfterMs: restMs, refusalHeld: true });
+            held = true;
+            continue;
+        }
         if (pauseNextMs !== null)
             await wait(pauseNextMs);
         const requestStartedAt = Date.now();
@@ -1147,9 +1205,18 @@ export async function deliverSubagents(opts) {
         deliveries.push(delivery);
         if (endedHeld(delivery))
             held = true;
+        if (delivery.kind === "attempted" && delivery.disposition === "later" && delivery.refusalHeld !== true && delivery.detail?.code !== CAPTURE_NOT_APPROVED) {
+            const tries = (rest?.tries ?? 0) + 1;
+            // The shortest the worker itself would pause, so that its own next try is never too early.
+            resting.set(restKey, { tries, until: Date.now() + Math.min(BACKOFF_MAX_MS, Math.max(scaledMs(backoffMs(tries, () => 0)), delivery.retryAfterMs ?? 0)) });
+        }
+        else
+            resting.delete(restKey);
         pauseNextMs = opts.unboundedTimeoutMs !== undefined && delivery.kind === "attempted" ? unboundedPaceMs(Date.now() - requestStartedAt) : null;
+        if (refusesTarget(delivery))
+            break;
     }
-    return { files, held, deliveries };
+    return { files, held, deliveries, ...(pauseNextMs === null ? {} : { pauseMs: pauseNextMs }) };
 }
 /**
  * Did this delivery end with the failure policy KEEPING its bytes?

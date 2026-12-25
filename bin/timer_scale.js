@@ -11,7 +11,7 @@
  *
  * ## What it scales, and what it does not
  *
- * Scaled: the worker's OWN backoff after a `later`, and the pace between requests (`unboundedPaceMs`, `pauseFirstMs`).
+ * Scaled: the worker's OWN backoff after a `later`, and the pace between requests (`unboundedPaceMs`).
  * NOT scaled, ever: a server-sent `Retry-After` (a stray factor must not make a client ignore what the server asked for; `scaledWaitAfterLaterMs`).
  * The factor is clamped to at least 0.05, so a stray tiny value cannot become a tight loop.
  * NOT scaled: the worker's idle poll (`IDLE_POLL_MS`, 1 s: a worker that outlives its test, which the rigs do not always stop, then makes one pass per
