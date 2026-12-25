@@ -948,7 +948,7 @@ const shellPlaces = (home) => {
     const rootOf = (folder) => workTreeRootOf(folder, roots);
     return (command, cwd) => {
         const place = commandPlace(command, cwd, home, rootOf);
-        // ⛔ Asked for commits only: one made in a folder that a `cd` led to and that is in no repository now was made in one that is gone.
+        // ⛔ A folder that a `cd` led to and that is in no repository now: a commit made there was made in one that is gone, and nothing else done there was done here.
         return typeof place === "object" && rootOf(place.folder) === null && rootOf(cwd) !== null ? "elsewhere" : place;
     };
 };

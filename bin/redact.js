@@ -34,7 +34,7 @@ import { NO_PI_FILE, piCalls, piMessage } from "./agents/pi_calls.js";
 import { DIALECTS } from "./agents/registry.js";
 import { REDACTION } from "./copy/index.js";
 import { isInside, isInsideAny, isPlanFile, piSessionOf } from "./paths.js";
-import { codexCallNamesConversationFolder, codexCallReadsConversation, codexEventNamesConversationFolder, codexPollsOf, codexStartedBy, CONVERSATION_FILE, outputIdOf } from "./codex_folders.js";
+import { codexCallNamesConversationFolder, codexCallReadsConversation, codexEventNamesConversationFolder, codexPollsOf, codexStartedBy, CONVERSATION_FILE, folderFromValue, outputIdOf } from "./codex_folders.js";
 import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, isToolNamed, namesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
 import { nearestExistingPhysical, physicalPath } from "./physical_path.js";
 /**
@@ -257,6 +257,7 @@ function isCodexInstructionRecord(record) {
 }
 const CODEX_CLI_RULES = {
     pathKeys: new Set(["workdir", "cwd", "absolute_file_path"]),
+    addresses: true,
     contentKeys: new Set(["cmd"]),
     nestedJsonKeys: new Set(["arguments"]),
     patchKeys: new Set(),
@@ -518,7 +519,10 @@ span) {
         return asWritten;
     }
     const record = isPlainObject(parsed) ? parsed : null;
-    const outside = (file) => !resolver(projectRoots, file) || scope?.hole?.(file) === true;
+    const outside = (named) => {
+        const file = rules.addresses === true && named.startsWith("file://") ? (folderFromValue(named) ?? named) : named;
+        return !resolver(projectRoots, file) || scope?.hole?.(file) === true;
+    };
     if (record !== null) {
         scope?.observe?.(record);
         if (rules.pi !== undefined)

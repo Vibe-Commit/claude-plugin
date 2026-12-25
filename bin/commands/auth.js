@@ -61,6 +61,7 @@
  * @provenance vibecommit-mcp src/transport/server.ts — POST /oauth/ingest-credential is the mint route, verified
  * @provenance vibecommit-web app/api/ingest-credentials/route.ts — the dashboard producer the paste path still serves, verified
  */
+import { AGENT_NAMES } from "../copy/history_tools.js";
 import { AUTH, COMMANDS, DEVICE, PICKER, SIGNIN, URLS } from "../copy/index.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { authCommandFor, channelCommand } from "../install.js";
@@ -234,6 +235,8 @@ export function setupStayLines(finding, summary, connect) {
     if (finding.kind === "checked" && finding.noAgentHooks)
         return wrap(AUTH.setupNoAgentHooks(connect), 2);
     // `repair` is (b) or (c) here: `auth` passes no sync-unauthorized flag, so (e) cannot hold. (b) is the commit hook; (c) an agent.
+    if (finding.kind === "checked" && finding.onlyAbsent !== null)
+        return wrap(AUTH.setupAgentNotSetUp(summary, AGENT_NAMES[finding.onlyAbsent], connect), 2);
     if (finding.kind === "checked" && finding.repair)
         return wrap(AUTH.setupRepairs(summary, connect), 2);
     return wrap(PICKER.authStays(summary), 2);

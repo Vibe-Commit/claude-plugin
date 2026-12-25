@@ -471,7 +471,6 @@ export async function closeForSeal(args) {
         eof,
         seal: true,
         allowNeverCaptured: args.allowNeverCaptured,
-        completeSubagents: true,
         worktrees: spec.worktrees,
         ...(spec.sizeCap === undefined ? {} : { sizeCap: spec.sizeCap }),
         ...(spec.isolation === undefined ? {} : { isolation: spec.isolation }),

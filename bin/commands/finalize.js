@@ -49,6 +49,7 @@ import { envCredentialToken, loadCredential, readSecretFile } from "../credentia
 import { EXIT } from "../exit.js";
 import { onceRepoSlug, onceStrictRepoSlug } from "../git.js";
 import { confinementRoots, fileSize, sendTimeoutMs, wait } from "../hooks/entry.js";
+import { terminalSafe } from "../printable.js";
 import { STALE_MARGIN_MS, claimSessionWriter } from "../hooks/fire_lock.js";
 import { firingSessions, readFirings } from "../firing.js";
 import { recordedAccount, uploadIdentity } from "../upload_account.js";
@@ -59,10 +60,10 @@ import { ANTIGRAVITY_APPS, antigravityRoot, antigravityTranscript, credentialsPa
 import { ingestUrl } from "../post.js";
 import { resolveProjectKeys } from "../project.js";
 import { loadSessionState, openTailForRepo, stuckForRepo } from "../state.js";
-import { renderErrorBlock, wrap } from "../term.js";
+import { renderErrorBlock, tildePath, wrap } from "../term.js";
 import { notAGitRepoBlock, writeFailure, writeLines } from "./context.js";
 import { credentialProblem } from "./credential_problem.js";
-import { SEND_BUDGET_MS, closeSession, closeSpecOf, observedIsolation } from "../close_session.js";
+import { SEND_BUDGET_MS, closeSession, closeSpecOf, observedIsolation, subagentSizes } from "../close_session.js";
 /** A transcript modified this recently is a session still being written. */
 export const STILL_WRITING_MS = 5_000;
 // U6b (found by U8's C26): the check reads a FRESH `ctx.now()`. It used the `nowMs` taken when the verb started, BEFORE the wait for the session's writer
@@ -373,6 +374,7 @@ async function finalizeBody(ctx, argv, releases) {
         const waits = replay === undefined ? null : waitsForAccount(replay, sessionId);
         if (waits !== null)
             return { kind: "other-account", sessionId, account: waits };
+        const subagentsAtStart = subagentSizes(ctx.home, ctx.env, transcriptPath);
         const resolved = await resolveSessionTargets({ home: ctx.home, env: ctx.env, nowMs: ctx.now().getTime(), turnEndCwd: null }, sessionId, transcriptPath, null, releases, {
             ...(replay === undefined ? {} : { replay }),
             ...(held === undefined ? {} : { held }),
@@ -384,7 +386,7 @@ async function finalizeBody(ctx, argv, releases) {
         heartbeat = resolved.heartbeat;
         if (resolved.targets.length === 0)
             return { kind: "none" };
-        return { kind: "ready", sessionId, transcriptPath, eof, specs: resolved.targets.map((target) => closeSpecOf(target, resolved.scan, resolved)) };
+        return { kind: "ready", sessionId, transcriptPath, eof, subagentsAtStart, specs: resolved.targets.map((target) => closeSpecOf(target, resolved.scan, resolved)) };
     };
     const busyBlock = () => {
         writeLines(ctx.stderr, renderErrorBlock({
@@ -533,9 +535,11 @@ async function finalizeBody(ctx, argv, releases) {
     let sessionId;
     let transcriptPath;
     let eof;
+    // Before the reading that sets how far each file may go (`CloseSessionInput.subagentsAtStart`).
+    let subagentsAtStart;
     let specs;
     if (anyFolder.kind === "ready") {
-        ({ sessionId, transcriptPath, eof, specs } = anyFolder);
+        ({ sessionId, transcriptPath, eof, subagentsAtStart, specs } = anyFolder);
     }
     else {
         // Here the cwd IS an allowed repo (the two gates above passed), so `keys`, `projectKey` and `slugOf` exist.
@@ -620,7 +624,7 @@ async function finalizeBody(ctx, argv, releases) {
             }
         }
         if (anyFolder.kind === "ready") {
-            ({ transcriptPath, eof, specs } = anyFolder);
+            ({ transcriptPath, eof, subagentsAtStart, specs } = anyFolder);
         }
         else {
             let found;
@@ -650,6 +654,7 @@ async function finalizeBody(ctx, argv, releases) {
             if (size === null)
                 return EXIT.failure;
             eof = size;
+            subagentsAtStart = subagentSizes(ctx.home, ctx.env, transcriptPath);
             // The session's other repos (parent-folder turns touched them too): resolved by the one resolver, under the one session lock.
             // This repo's own ledger target is closed exactly as before; a resolved target for the same repo REPLACES it (the hook's own
             // ledger choice), and a resolver that finds nothing leaves exactly today's single target.
@@ -696,8 +701,11 @@ async function finalizeBody(ctx, argv, releases) {
         .map((spec, index) => ({ spec, index, at: lastSentAt(spec) }))
         .sort((a, b) => a.at - b.at || a.index - b.index)
         .map((entry) => entry.spec);
+    // Where the first target that is held keeps its notes.
+    let notes = null;
     for (const spec of specs) {
         const closedOne = await closeSession({
+            subagentsAtStart,
             home: ctx.home,
             env: ctx.env,
             nodeVersion: ctx.nodeVersion,
@@ -713,12 +721,13 @@ async function finalizeBody(ctx, argv, releases) {
             eof: spec.sizeCap === undefined ? eof : Math.min(eof, spec.sizeCap.main ?? 0),
             seal: true,
             allowNeverCaptured: spec.allowNeverCaptured,
-            completeSubagents: false,
             worktrees: spec.worktrees,
             ...(spec.sizeCap === undefined ? {} : { sizeCap: spec.sizeCap }),
             ...(spec.isolation === undefined ? {} : { isolation: spec.isolation }),
             ...(heartbeat === undefined ? {} : { heartbeat }),
         });
+        if (closedOne.kind === "subagents-held")
+            notes ??= repoSessionsDir(ctx.home, spec.projectKey);
         // C25: the session's lock was taken from us. Stop BEFORE the next target's write; this outcome is the verb's answer.
         if (closedOne.kind === "lock-lost") {
             outcomes.push(closedOne);
@@ -735,8 +744,10 @@ async function finalizeBody(ctx, argv, releases) {
                 stopTarget(ctx.home, sessionId, spec.target, FOLDER_REPOSITORY_FORBIDDEN, Date.now());
             continue;
         }
-        outcomes.push(closedOne);
-        if (closedOne.kind === "stopped")
+        // A credential refused on a sub-agent's file is what a refused main file is: nothing of this session goes any more.
+        const refused = closedOne.kind === "subagents-held" && (closedOne.delivery.kind === "stopped" || (closedOne.delivery.kind === "attempted" && closedOne.delivery.disposition === "fatal"));
+        outcomes.push(refused ? { kind: "stopped" } : closedOne);
+        if (refused || closedOne.kind === "stopped")
             break; // a fatal class for the credential: no other target can send either
     }
     // ONE answer: the first target that did not close cleanly, else one line for all of them.
@@ -779,6 +790,25 @@ async function finalizeBody(ctx, argv, releases) {
         // 2xx and no acknowledgement: an older server. Delivered, NOT closed — and the exit code says so.
         writeLines(ctx.stderr, renderErrorBlock({ kind: "warn", what: FINALIZE.notAcknowledged, why: [] }, ctx.colour));
         return EXIT.unacknowledged;
+    }
+    if (closed.kind === "subagents-held") {
+        // Held, never closed without it: no later upload can file that work in its turn. Run by hand, so it says which file and what to do. A part may have gone
+        // before the reading or the saving failed (`stuck`).
+        const { delivery } = closed;
+        const why = delivery.kind === "nothing-to-send" ? delivery.why : delivery.kind === "attempted" ? delivery.stuck : undefined;
+        const [what, fixLabel] = why === "read-failed" ? [FINALIZE.subagentUnreadable(sessionId), FINALIZE.subagentUnreadableFix]
+            : why === "unwritable" ? [FINALIZE.subagentNotSaved(sessionId), FINALIZE.subagentNotSavedFix(terminalSafe(tildePath(notes ?? "", ctx.home)))]
+                : why === "subagents-left" ? [FINALIZE.subagentLeft(sessionId), FINALIZE.subagentLeftFix]
+                    : [FINALIZE.subagentNotSent(sessionId), FINALIZE.subagentNotSentFix];
+        writeLines(ctx.stderr, renderErrorBlock({
+            kind: "bad",
+            code: "FINALIZE_SUBAGENT_HELD",
+            what,
+            why: [...(closed.path === undefined ? [] : [terminalSafe(closed.path)]), FINALIZE.subagentWhy],
+            fixLabel,
+            fixes: [channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSession(sessionId))],
+        }, ctx.colour));
+        return EXIT.failure;
     }
     // Anything else did not deliver (`not-delivered`, or `lock-lost` (C25: another writer took the session; the retry command is the
     // right advice and no new line is needed); `finalize` never asks for the outcomes only a backfill can get).

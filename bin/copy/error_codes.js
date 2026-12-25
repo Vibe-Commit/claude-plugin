@@ -116,6 +116,7 @@ export const ERROR_CODES = {
     FINALIZE_AMBIGUOUS_SESSION: { summary: "More than one Codex transcript has that session id." },
     FINALIZE_OTHER_ACCOUNT: { summary: "The session was recorded under another account than the one signed in." },
     FINALIZE_STILL_WRITING: { summary: "The session's transcript changed a moment ago." },
+    FINALIZE_SUBAGENT_HELD: { summary: "A sub-agent's work could not be read or sent, so the session was not closed." },
     FINALIZE_REFUSED: { summary: "The server declined to close the session on this attempt." },
     DELIVERY_FAILED: { summary: "The session could not be delivered; nothing was closed." },
     INGEST_URL_UNAVAILABLE: { summary: "The ingest address from the environment is unusable." },

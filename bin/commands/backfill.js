@@ -45,7 +45,7 @@ import { folderStandingOf } from "../folder_grants.js";
 import { envCredentialToken, loadCredential } from "../credential.js";
 import { EXIT } from "../exit.js";
 import { firstReflogSeconds, onceStrictRepoSlug, strictProbe, unlessSilent } from "../git.js";
-import { FOLDER_REPOSITORY_FORBIDDEN } from "../policy.js";
+import { FOLDER_REPOSITORY_FORBIDDEN, planChunk } from "../policy.js";
 import { CAPTURE_NOT_APPROVED, ingestUrl } from "../post.js";
 import { antigravityConversationOf, isCodexFoldId, piSessionOf } from "../paths.js";
 import { readAncestry } from "../process_ancestry.js";
@@ -54,6 +54,7 @@ import { TOP_LEVEL_CWD_ONLY, capOf, codexFoldSkipOf, findSubagentTranscriptsChec
 import { SESSION_LIVE_WINDOW_MS } from "../spool.js";
 import { hookFired, repliesEnded, runsThisCommand } from "../unhooked.js";
 import { forgetOffer } from "../machine_state.js";
+import { fileSize, recordCutter } from "../hooks/entry.js";
 import { fileState, loadSessionState, sealIsCurrent } from "../state.js";
 import { terminalSafe } from "../printable.js";
 import { glyph, paint, renderErrorBlock, tildePath, truncateMiddle, truncatePath, wrap, WRAP_COLUMNS } from "../term.js";
@@ -63,7 +64,7 @@ import { writeLines } from "./context.js";
 import { credentialProblem } from "./credential_problem.js";
 import { authCommandFor, channelCommand, connectCommandFor } from "../install.js";
 import { uploadIdentity } from "../upload_account.js";
-import { closeSession, closeSpecOf, unreadableSubagents } from "../close_session.js";
+import { closeSession, closeSpecOf, subagentSizes, unreadableSubagents } from "../close_session.js";
 import { ingestUrlUnavailableBlock, resolveSessionTargets } from "./finalize.js";
 import { olderThanClone, scanMachine } from "./scan.js";
 import { renderVerbHelp } from "../verb_help.js";
@@ -536,6 +537,8 @@ function classify(outcome, open) {
         }
         if (why === "unwritable")
             return { kind: "failed", reason: BACKFILL.stateNotSaved };
+        if (why === "subagents-left")
+            return { kind: "failed", reason: BACKFILL.subagentLeft };
     }
     switch (outcome.kind) {
         case "stopped":
@@ -624,6 +627,7 @@ function codexAdmission(run, path, closeParent) {
         parentId,
         childId: what.childId,
         fileKey,
+        path,
         sentBefore: sentAcrossTargets(run.ctx.home, parentId, fileKey),
         closeParent: (parentPath) => closeParent(parentPath, parentId),
     });
@@ -642,16 +646,20 @@ function codexChildResult(run, child, parentClose) {
     if (parentClose?.kind === "failed" || parentClose?.kind === "held")
         return parentClose;
     const sent = sentAcrossTargets(home, child.parentId, child.fileKey);
-    if (sent > child.sentBefore)
+    const part = sent > 0 && recordsAfter(child.path, sent);
+    if (!part && sent > child.sentBefore)
         return { kind: "uploaded" };
-    if (sent > 0)
+    if (!part && sent > 0)
         return { kind: "skipped", reason: BACKFILL.codexAlreadySent };
-    if (sentAcrossTargets(home, child.parentId, "main") === 0)
+    if (!part && sentAcrossTargets(home, child.parentId, "main") === 0)
         return { kind: "skipped", reason: BACKFILL.codexParentNotUploaded };
     if (codexFolderDiffers(run, child)) {
         run.learned.set(child.childId, { parent: child.parentId, skip: "folder" });
         return { kind: "skipped", reason: CODEX_CHILD_SKIP_REASON.folder };
     }
+    // Whenever that part went: this run may have sent it before it met the child.
+    if (part)
+        return { kind: "failed", reason: BACKFILL.codexPartSent };
     const verdict = codexFoldSkipOf(child.parentId, child.fileKey);
     if (verdict === undefined) {
         // The discovery did not skip it and it did not go: the discovery never listed it. Not noted: the next run tries again.
@@ -659,6 +667,18 @@ function codexChildResult(run, child, parentClose) {
     }
     run.learned.set(child.childId, { parent: child.parentId, skip: verdict });
     return { kind: "skipped", reason: CODEX_CHILD_SKIP_REASON[verdict] };
+}
+/** Is there more to send after `sent`? Not a last line that was never finished and is longer than a request may be: it never goes. Nor a file that is gone. */
+function recordsAfter(path, sent) {
+    const size = fileSize(path) ?? 0;
+    if (size <= sent)
+        return false;
+    try {
+        return planChunk(recordCutter(path), sent, size).kind !== "wait";
+    }
+    catch {
+        return true;
+    }
 }
 /** The child's index row names a different folder from its parent's. */
 function codexFolderDiffers(run, child) {
@@ -808,7 +828,6 @@ async function uploadOne(run, candidate) {
             eof: found.size,
             seal,
             allowNeverCaptured: true,
-            completeSubagents: true,
             worktrees: spec.worktrees,
             ...(spec.isolation === undefined ? {} : { isolation: spec.isolation }),
             heartbeat,
@@ -857,6 +876,8 @@ async function uploadParent(run, candidate) {
     run.closed.add(candidate.sessionId);
     const releases = [];
     try {
+        // Before the reading that sets how far each file may go (`CloseSessionInput.subagentsAtStart`).
+        const subagentsAtStart = subagentSizes(ctx.home, ctx.env, candidate.path);
         const resolved = await resolveSessionTargets({ home: ctx.home, env: ctx.env, nowMs: ctx.now().getTime(), turnEndCwd: null }, candidate.sessionId, candidate.path, null, releases, { replay: replayConfigOf(run) });
         if (resolved.kind === "busy")
             return { kind: "skipped", reason: BACKFILL.parentBusy };
@@ -904,8 +925,8 @@ async function uploadParent(run, candidate) {
                 eof: spec.sizeCap === undefined ? found.size : Math.min(found.size, spec.sizeCap.main ?? 0),
                 seal,
                 allowNeverCaptured: true,
-                completeSubagents: true,
                 worktrees: spec.worktrees,
+                subagentsAtStart,
                 ...(spec.sizeCap === undefined ? {} : { sizeCap: spec.sizeCap }),
                 ...(spec.isolation === undefined ? {} : { isolation: spec.isolation }),
                 heartbeat,

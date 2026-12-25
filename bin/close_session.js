@@ -10,7 +10,7 @@ import { closeSync, existsSync, openSync, readdirSync, statSync } from "node:fs"
 import { join } from "node:path";
 import { headRef } from "./git.js";
 import { deliverSubagents, readSpan, recordCutter, refusesTarget, sendTimeoutMs, wait } from "./hooks/entry.js";
-import { UNSCANNED, findSubagentTranscriptsChecked, isolationOf, pastCursorOf } from "./session_targets.js";
+import { UNSCANNED, capOf, findSubagentTranscriptsChecked, isolationOf, pastCursorOf } from "./session_targets.js";
 import { sessionStatePath, subagentFileKey, subagentsDir } from "./paths.js";
 import { deliver, stickyBudget } from "./post.js";
 import { MAX_CLOSING_SHAS, MAX_SPOOLED_SHAS, deleteInferredSpool, inferredFullyResolved } from "./spool.js";
@@ -57,8 +57,8 @@ function specOf(target, scan, facts) {
         target,
     };
 }
-/** Rounds of `deliverSubagents` a complete close will make: eight files each, so 512 streams. A bound, not a goal. */
-const SUBAGENT_ROUNDS_MAX = 64;
+/** Rounds of `deliverSubagents` a close makes beyond one for each file: a file may need several, and one that is still written to never ends. A bound, not a goal. */
+const SUBAGENT_ROUNDS_MORE = 64;
 /** A delivery the failure policy KEPT the bytes of — the only kind that blocks the main stream (a `never` advanced past its span). */
 function blocksMain(delivery) {
     if (delivery.kind === "stopped")
@@ -66,12 +66,16 @@ function blocksMain(delivery) {
     return delivery.kind === "attempted" && (delivery.disposition === "later" || delivery.disposition === "fatal");
 }
 /** Something is still owed, and not because of the server: the file couldn't be read, or this client's own notes couldn't be written. */
-const wentWrong = (delivery) => delivery.kind === "nothing-to-send" ? delivery.why === "read-failed" || delivery.why === "unwritable" : delivery.kind === "attempted" && delivery.stuck !== undefined;
+const wentWrong = (delivery) => {
+    if (delivery.kind === "attempted")
+        return delivery.stuck;
+    return delivery.kind === "nothing-to-send" && (delivery.why === "read-failed" || delivery.why === "unwritable") ? delivery.why : undefined;
+};
 /**
  * Is there sub-agents' work that `ledger` still owes (`null`: all of it) and that can't be read? `path` is the file, or the folder that can't be listed; `null`
- * where an index names them and gave no answer. A file that is gone is owed no more.
+ * where an index names them and gave no answer. A file that is gone is owed no more. `listing`: for a caller that asks the same list something else too.
  */
-export function unreadableSubagents(home, env, transcriptPath, ledger) {
+export function unreadableSubagents(home, env, transcriptPath, ledger, listing = findSubagentTranscriptsChecked(home, env, transcriptPath)) {
     const refused = (look) => {
         try {
             look();
@@ -81,7 +85,7 @@ export function unreadableSubagents(home, env, transcriptPath, ledger) {
             return error.code !== "ENOENT";
         }
     };
-    const { found, listFailed } = findSubagentTranscriptsChecked(home, env, transcriptPath);
+    const { found, listFailed } = listing;
     const dir = subagentsDir(transcriptPath);
     if (listFailed)
         return { path: dir !== null && existsSync(dir) ? dir : null };
@@ -102,6 +106,10 @@ export function unreadableSubagents(home, env, transcriptPath, ledger) {
     }
     const lost = names.find((name) => subagentFileKey(name) !== null && refused(() => statSync(join(dir, name))));
     return lost === undefined ? null : { path: join(dir, lost) };
+}
+/** The size of each sub-agent's file now, by its key. */
+export function subagentSizes(home, env, transcriptPath) {
+    return new Map(findSubagentTranscriptsChecked(home, env, transcriptPath).found.map((file) => [file.fileKey, file.size]));
 }
 /** The delivery that blocks the main stream, if any. A refused range speaks for itself only, so a rejected credential or a server that is down goes before it. */
 function blockerOf(deliveries) {
@@ -161,10 +169,29 @@ export async function closeSession(input) {
     // stream and its `final` because a later ask answered differently.
     const budgetOf = input.mayContinue === undefined ? undefined : stickyBudget(input.mayContinue);
     const mayContinue = () => budgetOf === undefined || budgetOf();
-    let startedAt = Date.now();
     if (!holding())
         return { kind: "lock-lost" };
-    if (!input.completeSubagents) {
+    // ⛔ Sub-agents' work that can't be read holds the WHOLE session, before anything of it goes: a turn that is closed without it can't be put right later, and
+    // once the main stream is sent no later `backfill` offers the session. Not for the worker, which has tried the file with each firing: its seal goes ahead, or
+    // the last turn would stay open for good.
+    const byWorker = input.byWorker === true;
+    const atStart = byWorker || !input.seal ? undefined : (input.subagentsAtStart ?? subagentSizes(home, env, transcriptPath));
+    const unreadableNow = (listing = findSubagentTranscriptsChecked(home, env, transcriptPath)) => {
+        const unreadable = byWorker ? null : unreadableSubagents(home, env, transcriptPath, loadSessionState(home, spoolKey), listing);
+        return unreadable === null ? null : { kind: "subagents-held", delivery: { kind: "nothing-to-send", why: "read-failed" }, ...(unreadable.path === null ? {} : { path: unreadable.path }) };
+    };
+    const unreadable = unreadableNow();
+    if (unreadable !== null)
+        return unreadable;
+    // The files of which nothing more can go in this close, each with its size: what is left is a last line that isn't finished and is too long to go like that,
+    // or, for the worker, can't be read. One that has changed since is asked again.
+    const done = new Map();
+    let ended = false;
+    for (let round = 0, rounds = SUBAGENT_ROUNDS_MORE; round < rounds; round += 1) {
+        if (!holding())
+            return { kind: "lock-lost" };
+        if (round > 0 && !mayContinue())
+            return { kind: "paused" };
         const sent = await deliverSubagents({
             ctx: hookEnv,
             input: hookInput,
@@ -173,10 +200,12 @@ export async function closeSession(input) {
             projectKey,
             redactionRoots,
             repoSlug,
-            startedAt,
+            // A fresh budget each round: one round stops at the hook-sized budget with files left, and that is not a failure here.
+            startedAt: Date.now(),
             sendBudget: budget,
             byHook: false,
             ...(input.sizeCap === undefined ? {} : { sizeCap: input.sizeCap }),
+            skip: done,
             isolation,
             ...(beat === undefined ? {} : { heartbeat: beat }),
             ...(budgetOf === undefined ? {} : { mayContinue: budgetOf }),
@@ -186,67 +215,51 @@ export async function closeSession(input) {
         const refusal = sent.deliveries.find(refusesTarget);
         if (refusal !== undefined)
             return { kind: "not-delivered", delivery: refusal };
-        // A sub-agent stream a 400 refused without saying it was final will be sent again within minutes. Sealed now, its bytes would arrive after the turn
-        // they belong to was filed. The ledger is asked, not this pass: the pass may have met a 5xx on the retry, or stopped at its file cap before the stream.
-        // (A stream held by a 5xx alone is not waited for here: `finalize` makes one pass and leaves the rest to a later call.)
-        const ledger = loadSessionState(home, spoolKey);
-        const refusedNow = sent.deliveries.some((d) => d.kind === "attempted" && d.refusalHeld === true);
-        if (input.seal && (refusedNow || sent.files.some((file) => fileState(ledger, file.fileKey).refused !== undefined))) {
-            const none = { detail: null, finalAck: null, inferredStored: null, inferredSetAsidePairs: 0 };
-            return { kind: "subagents-held", delivery: blockerOf(sent.deliveries) ?? { kind: "attempted", disposition: "later", ...none, refusalHeld: true } };
+        // A file that fails now holds the session as an unreadable one does. One whose progress can't be saved holds the worker's close too: the main stream's
+        // couldn't be saved either, and where it could again, the turn would be closed without that file.
+        const blocked = blockerOf(sent.deliveries) ?? sent.deliveries.find((delivery) => (byWorker ? wentWrong(delivery) === "unwritable" : wentWrong(delivery) !== undefined));
+        if (blocked !== undefined)
+            return { kind: "subagents-held", delivery: blocked, path: sent.asked[sent.deliveries.indexOf(blocked)].path };
+        // No delivery in a round with a fresh budget means no stream had bytes pending.
+        if (sent.deliveries.length === 0) {
+            ended = true;
+            break;
         }
+        sent.deliveries.forEach((delivery, i) => {
+            if (delivery.kind !== "attempted" || delivery.stuck !== undefined)
+                done.set(sent.asked[i].fileKey, sent.asked[i].size);
+        });
+        if (round === 0)
+            rounds += sent.files.length;
     }
-    else {
-        // ⛔ Sub-agents' work that can't be read holds the WHOLE session, before anything of it goes: a turn that is closed without it can't be put right later, and
-        // once the main stream is sent no later `backfill` offers the session. Not for the worker, which has tried the file with each firing: its seal goes ahead, or
-        // the last turn would stay open for good.
-        const unreadable = input.byWorker === true ? null : unreadableSubagents(home, env, transcriptPath, loadSessionState(home, spoolKey));
-        if (unreadable !== null)
-            return { kind: "subagents-held", delivery: { kind: "nothing-to-send", why: "read-failed" }, ...(unreadable.path === null ? {} : { path: unreadable.path }) };
-        for (let round = 0; round < SUBAGENT_ROUNDS_MAX; round += 1) {
-            if (!holding())
-                return { kind: "lock-lost" };
-            if (round > 0 && !mayContinue())
-                return { kind: "paused" };
-            const sent = await deliverSubagents({
-                ctx: hookEnv,
-                input: hookInput,
-                url,
-                credential,
-                projectKey,
-                redactionRoots,
-                repoSlug,
-                // A fresh budget each round: one round stops at the hook-sized budget with files left, and that is not a failure here.
-                startedAt: Date.now(),
-                sendBudget: budget,
-                byHook: false,
-                ...(input.sizeCap === undefined ? {} : { sizeCap: input.sizeCap }),
-                isolation,
-                ...(beat === undefined ? {} : { heartbeat: beat }),
-                ...(budgetOf === undefined ? {} : { mayContinue: budgetOf }),
-            });
-            if (!holding())
-                return { kind: "lock-lost" };
-            const refusal = sent.deliveries.find(refusesTarget);
-            if (refusal !== undefined)
-                return { kind: "not-delivered", delivery: refusal };
-            // A file that fails now, or whose progress can't be saved, holds the session as an unreadable one does.
-            const blocked = blockerOf(sent.deliveries) ?? (input.byWorker === true ? undefined : sent.deliveries.find(wentWrong));
-            if (blocked !== undefined)
-                return { kind: "subagents-held", delivery: blocked };
-            // No delivery in a round with a fresh budget means no stream had bytes pending.
-            if (sent.deliveries.length === 0)
-                break;
-        }
-        // The main stream's clock starts HERE. Rounds of sub-agent sends can take longer than one budget, and a clock that began before
-        // them would hand the main deltas the minimum timeout and end them `later` (PR 5 review). `finalize`'s single pass keeps
-        // the clock it always had.
-        startedAt = Date.now();
-    }
+    // The main stream's clock starts HERE. Rounds of sub-agent sends can take longer than one budget, and a clock that began before
+    // them would hand the main deltas the minimum timeout and end them `later` (PR 5 review).
+    const startedAt = Date.now();
     if (!holding())
         return { kind: "lock-lost" };
     if (!mayContinue())
         return { kind: "paused" };
+    // ⛔ ONE MORE LOOK, right before the main stream closes the turn: a folder that can't be listed any more reads as "no sub-agents" above, and a file may have
+    // come or grown since the run began, past what may be sent of it now. Real sizes, then and now, never the ceilings: a folder's copy, which goes without some
+    // sub-agents' work, would never be closed. Where nothing is closed (`seal`), what comes later still finds its turn open. The worker looks only where the rounds
+    // ran out: it is asked again.
+    if (!byWorker || !ended) {
+        const listing = findSubagentTranscriptsChecked(home, env, transcriptPath);
+        const lost = unreadableNow(listing);
+        if (lost !== null)
+            return lost;
+        const ledger = loadSessionState(home, spoolKey);
+        const left = listing.found.find(({ fileKey, size }) => {
+            const { sentOffset } = fileState(ledger, fileKey);
+            if (atStart !== undefined && sentOffset < size && size !== atStart.get(fileKey))
+                return true;
+            // The question `deliverSubagents` asks: a file shorter than what was sent of it was replaced, and is owed again, if any of it may go.
+            const to = input.sizeCap === undefined ? size : Math.min(size, capOf(input.sizeCap, fileKey));
+            return done.get(fileKey) !== to && (sentOffset < to || (sentOffset > size && to > 0));
+        });
+        if (left !== undefined)
+            return { kind: "subagents-held", delivery: { kind: "nothing-to-send", why: "subagents-left" }, path: left.path };
+    }
     const delivery = await deliver({
         home,
         env,

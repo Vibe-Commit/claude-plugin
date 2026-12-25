@@ -39,6 +39,7 @@ function check(input, deps) {
     const agents = agentRepairs(verdicts, plugin);
     const noAgentHooks = !plugin && noAgentHooksHold(verdicts);
     const commitRepair = commitHooks.some((f) => f.writable && (f.stale || (!plugin && (f.state.kind === "off" || f.state.kind === "foreign"))));
+    const other = commitRepair || noAgentHooks || input.syncUnauthorized;
     return {
         kind: "checked",
         noCredential,
@@ -46,7 +47,8 @@ function check(input, deps) {
         agents,
         noAgentHooks,
         syncUnauthorized: input.syncUnauthorized,
-        repair: commitRepair || agents.length > 0 || noAgentHooks || input.syncUnauthorized,
+        repair: other || agents.length > 0,
+        onlyAbsent: !other && agents.length === 1 && agents[0].kind === "absent" ? agents[0].agentId : null,
     };
 }
 /**
@@ -112,8 +114,9 @@ function hooksWritable(dir) {
  * Repair (c). A refused agent is not repaired (its file is the user's to fix), and neither is an unwritable one. An agent
  * with none of ours is not missing anything. The plugin channel reports only the stale arm (ENG-28).
  *
- * Pi's add-on is one file, there as a whole or not, so one that is gone or cut off has none of ours. It is missing where another agent has its hooks; where
- * none has, repair (f) says so for all of them.
+ * Pi's add-on is one file, there as a whole or not, so one that is gone or cut off has none of ours. Where another agent has its hooks, a file cut off is
+ * missing, and none at all is `absent`: most often Pi came after the others, so nothing there is out of date. Where no agent has its hooks, repair (f) says so
+ * for all of them.
  */
 function agentRepairs(verdicts, plugin) {
     const out = [];
@@ -123,8 +126,12 @@ function agentRepairs(verdicts, plugin) {
             continue;
         if (verdict.stale)
             out.push({ agentId: verdict.agentId, kind: "stale" });
-        else if ((verdict.ours === "some" || (verdict.agentId === "pi" && verdict.ours === "none" && setUp)) && !plugin)
+        else if (plugin)
+            continue;
+        else if (verdict.ours === "some")
             out.push({ agentId: verdict.agentId, kind: "missing" });
+        else if (verdict.agentId === "pi" && verdict.ours === "none" && setUp)
+            out.push({ agentId: verdict.agentId, kind: existsSync(verdict.path) ? "missing" : "absent" });
     }
     return out;
 }
