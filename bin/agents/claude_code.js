@@ -250,6 +250,29 @@ function claudeGrowthAllowsSeal(growth) {
     }
     return true;
 }
+/** What a stopped reply leaves in the person's name. Compared whole: a prompt can quote it. */
+const INTERRUPTED = ["[Request interrupted by user]", "[Request interrupted by user for tool use]"];
+/** The last block of a reply has `end_turn`, one that calls a tool `tool_use`. A block in the middle of a streamed reply can have no reason: it says nothing. */
+function claudeReplyRunning(record, subagent) {
+    // A headless resume queues its prompt before the first `user` record.
+    if (record.type === "queue-operation")
+        return isPromptLike(record) ? true : null;
+    // Older versions wrote their sub-agents' records into the main file.
+    if ((record.isSidechain === true && !subagent) || (record.type !== "user" && record.type !== "assistant"))
+        return null;
+    // Another agent's message wakes this one, with no prompt.
+    if (record.isMeta === true)
+        return record.origin?.kind === "peer" ? true : null;
+    const message = record.message;
+    if (record.type === "assistant")
+        return typeof message?.stop_reason === "string" ? message.stop_reason === "tool_use" : null;
+    const content = message?.content;
+    const texts = typeof content === "string" ? [content] : Array.isArray(content) ? content.map((part) => part?.text) : [];
+    if (texts.some((text) => INTERRUPTED.includes(text)))
+        return false;
+    // a slash command or a `!` command is no prompt
+    return typeof content === "string" && !isPromptLike(record) ? null : true;
+}
 /**
  * Claude Code's sessions, by folder — `D11 · A`, `scan`.
  *
@@ -354,6 +377,7 @@ export const CLAUDE_CODE = {
     // decided by that folder (R17).
     isolatesContentRecords: true,
     growthAllowsSeal: claudeGrowthAllowsSeal,
+    replyRunning: claudeReplyRunning,
     recordTimeMs: topLevelTimestampMs,
     sessionIdFromEnv: claudeSessionIdFromEnv,
     // MEASURED (T0 X0, 2026-11-08): the Bash tool's environment carries `CLAUDECODE=1`; the nearest agent ancestor of `git` was `…/.local/bin/claude`.

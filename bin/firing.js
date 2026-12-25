@@ -26,7 +26,7 @@ import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionL
 /**
  * The line format this build writes; it reads every version up to it. A reader sees a NEWER `v` as a stop sign, never as garbage (§3.14).
  *
- * 2 to 5 have the fields of 1. A worker of an older build can outlive the update by up to an hour, so each says what the line needs of its worker, and one
+ * 2 to 6 have the fields of 1. A worker of an older build can outlive the update by up to an hour, so each says what the line needs of its worker, and one
  * that doesn't know it stops there:
  *  - 2 (0.26.0): it knows which part of a continued session is not sent (`resume/carried_over.ts`). An older one would send that part.
  *  - 3 (0.27.0): it sends what happened in other places too, with a label, and overwrites more kinds of secrets. What an older one blanks is lost to the
@@ -34,8 +34,9 @@ import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionL
  *  - 4 (0.28.0, only on lines of a Pi session): it knows Pi. One that doesn't would find no agent for the file and throw the turn away.
  *  - 5 (0.29.0): it asks a commit in which folder it was made, and says which of Codex's file changes it could place. An older one sends another repository's
  *    commit without its label, and that can't be put right later.
+ *  - 6 (0.29.1): it sends sub-agents' files before the session's own. An older one closes a turn without their work, and no later upload files it there.
  */
-export const FIRING_VERSION = 5;
+export const FIRING_VERSION = 6;
 /** A line longer than this is not written: a firing is ~300 bytes, and one `O_APPEND` write of a small buffer is what keeps hooks lock-free. */
 export const MAX_FIRING_BYTES = 32 * 1024;
 /** After this many uncaught throws on one firing, the worker skips it. A firing only sets an EOF, so the next one still covers its bytes. */

@@ -39,9 +39,10 @@ import { onceRepoSlug, onceStrictRepoSlug, resolveRepoSlug } from "../git.js";
 import { shownToken } from "../args.js";
 import { hookBudgetMs, readSpan, recordCutter, wait, DEFAULT_HOOK_BUDGET_MS } from "../hooks/entry.js";
 import { claimSessionWriter } from "../hooks/fire_lock.js";
-import { closeSpecOf } from "../close_session.js";
+import { closeSpecOf, unreadableSubagents } from "../close_session.js";
 import { SESSION_BEAT_MS, SESSION_LOCK_STALE_MS } from "../replay.js";
-import { dialectIsolates, resolveTargets } from "../session_targets.js";
+import { dialectIsolates, findSubagentTranscriptsChecked, loadTargetRecord, resolveTargets } from "../session_targets.js";
+import { hookFired, repliesEnded, runsThisCommand } from "../unhooked.js";
 import { agentHookVerdicts, installAgentHooks } from "../agent_install.js";
 import { staysPut } from "../history_tools.js";
 import { authCommandFor, channelCommand, classifyInstall, connectCommandFor, installChannel, installPostCommitHook } from "../install.js";
@@ -897,6 +898,23 @@ async function testCaptureCut(ctx, keys, found, deadline) {
         return skip(release);
     }
 }
+/**
+ * A session that no hook ever fired for goes here only when nothing of it is left behind: `backfill` is offered none whose main file went to its end, and only the
+ * main file goes here. So not one with sub-agents, whose turns would be closed without their work, by the next prompt or by us, and not one in the middle of an
+ * answer, which nobody would close. `backfill` takes those whole. The session that runs this command is always in the middle: its next hook goes on with it.
+ * ⛔ Asked before `testCaptureCut`, which saves the session's targets: the idle worker would then send a skipped session by itself, and never close it.
+ */
+function testCaptureOf(ctx, keys, found) {
+    const ledgerKeys = [keys.worktree, ...(loadTargetRecord(ctx.home, found.sessionId)?.targets ?? []).map((target) => target.ledgerKey)];
+    if (hookFired(ctx.home, found.sessionId, ledgerKeys))
+        return "send";
+    const subagents = findSubagentTranscriptsChecked(ctx.home, ctx.env, found.path, "sizes");
+    if (subagents.listFailed || subagents.found.length > 0 || unreadableSubagents(ctx.home, ctx.env, found.path, null) !== null)
+        return "skip";
+    if (runsThisCommand(ctx.env, found.sessionId))
+        return "send";
+    return repliesEnded(ctx.home, ctx.env, found.path, found.size, ctx.now().getTime()) ? "close" : "skip";
+}
 /** Does a record start at `offset`? True when the byte before it is a newline (an offset of 0 always does). */
 function startsAtRecord(path, offset) {
     if (offset <= 0)
@@ -937,6 +955,9 @@ export async function sendTestCapture(ctx, keys, credential, found) {
         return { delivery: null, withheld: true, skipped: false };
     let delivery = null;
     if (found !== null && url !== null) {
+        const how = testCaptureOf(ctx, keys, found);
+        if (how === "skip")
+            return { delivery: null, withheld: false, skipped: true };
         // ONE budget for the whole test capture: finding out what the session is, then sending it.
         const deadline = Date.now() + hookBudgetMs(ctx.env, ctx.agentId ?? "");
         const cut = await testCaptureCut(ctx, keys, found, deadline);
@@ -990,6 +1011,7 @@ export async function sendTestCapture(ctx, keys, credential, found) {
                 // ⛔ THE ONLY CALLER THAT READS A 2xx BODY (`eng-2 D2 = A`): for the session link. Hooks and
                 // `finalize` leave this unset, so the hook's hot path never reads, awaits or parses one.
                 readConversationId: true,
+                ...(how === "close" && cut.size === found.size ? { final: true } : {}),
             }, cut.size, 
             // ⛔ THE ROOT SET, and it is `confinementRoots` — THE SAME FUNCTION THE
             // HOOK PATH CALLS (`entry.ts`), not a set built here. `D184 §3`: the

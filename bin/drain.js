@@ -345,6 +345,7 @@ function quietWithNoEnd(cfg, transcript, nowMs) {
     const { found, listFailed } = findSubagentTranscriptsChecked(cfg.home, cfg.env, transcript, "sizes");
     return !listFailed && found.every((file) => nowMs - file.mtimeMs >= DRAIN_IDLE_MS);
 }
+const isSealed = (cfg, target, sessionId) => sealIsCurrent(loadSessionState(cfg.home, { repoKey: target.ledgerKey, sessionId }));
 /**
  * R8 · THE DRAIN SEAL'S PRECONDITIONS. A session the worker's own seal missed: it ended (the LAST firing is a `SessionEnd`, so no resume is known to the log),
  * every live target is not yet sealed by the `state.ts` comparison (no receipt at or after the last delivery), the transcript has been quiet for
@@ -370,8 +371,7 @@ function sealCandidate(cfg, record, transcript, size, live, nowMs, cap) {
     }
     if (nowMs - modifiedAt < DRAIN_IDLE_MS)
         return null;
-    const owed = live.some((target) => !sealIsCurrent(loadSessionState(cfg.home, { repoKey: target.ledgerKey, sessionId: record.sessionId })));
-    if (!owed)
+    if (live.every((target) => isSealed(cfg, target, record.sessionId)))
         return null;
     if (!sealGuardAllows(cfg, transcript, last.eof, size))
         return null;
@@ -506,13 +506,14 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             rotate();
             continue;
         }
-        const behind = live.some((target) => {
+        const behindIn = (target) => {
             const ledger = loadSessionState(cfg.home, { repoKey: target.ledgerKey, sessionId: record.sessionId });
             return (ledger.endHold !== null ||
                 fileState(ledger, "main").sentOffset < (cap.kind === "capped" ? Math.min(size, withEndHold(ledger, "main", cap.eof, holdAllowsFor(cfg, transcript, cap.eof, size))) : size) ||
                 // Behind, or shorter than what was sent: it was replaced, and is owed from byte 0 (`deliverSubagents`).
                 subFiles.some((file) => fileState(ledger, file.fileKey).sentOffset < cappedSubSize(cap, ledger, file) || file.size < fileState(ledger, file.fileKey).sentOffset));
-        });
+        };
+        const behind = live.some(behindIn);
         // R8: an ended session the worker's seal missed is sealed here, even when nothing is behind.
         const sealing = sealCandidate(cfg, record, transcript, size, live, now, cap);
         if (sealOnly && sealing === null) {
@@ -582,6 +583,13 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                 rotate();
                 continue;
             }
+            // Asked again of the copies that may go NOW: one whose repository the person excluded stays unsealed for good, and it closed the others on every pass.
+            if (sealingNow !== null)
+                sealingNow = sealCandidate(cfg, record, transcript, size, resolution.targets, now, lockedCap);
+            if (sealOnly && sealingNow === null) {
+                rotate();
+                continue;
+            }
             const input = { sessionId: record.sessionId, transcriptPath: transcript, cwd: "", eventName: "Stop" };
             const subs = findSubagentFiles(ctx, transcript);
             // Counted before anything below can give bytes up: the trim, the seal and the ordinary step.
@@ -612,6 +620,9 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                 // The soonest a refused target may be asked again. The others are still sealed.
                 let refusedMs;
                 for (const target of resolution.targets) {
+                    // Closed, with nothing to add: another copy of the session is what is still open.
+                    if (isSealed(cfg, target, record.sessionId) && !behindIn(target))
+                        continue;
                     const closed = await closeForSeal({
                         cfg,
                         target,
@@ -701,13 +712,18 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                     }
                     : {}),
                 heartbeat,
-                // An ordinary step owes the caps too: the main delta, then each sub-agent file, each asks first (LOW-A: it used to send every owed file).
+                // An ordinary step owes the caps too: each sub-agent file, then the main delta, each asks first (LOW-A: it used to send every owed file).
                 mayContinue: withinCaps,
             });
-            for (const target of resolution.targets)
-                pruneDeliveredEndHold(cfg.home, { repoKey: target.ledgerKey, sessionId: record.sessionId });
+            const lost = results.some((r) => r.reason.kind === "lock-lost");
+            if (!lost)
+                for (const target of resolution.targets)
+                    pruneDeliveredEndHold(cfg.home, { repoKey: target.ledgerKey, sessionId: record.sessionId });
             const delta = Math.max(0, sentBytes(cfg, resolution.targets, record.sessionId, subs) - before);
             moved(delta);
+            // The session is another writer's now: nothing more is written for it.
+            if (lost)
+                continue;
             const deliveries = results.flatMap((r) => [r.delivery, ...r.subagents.deliveries]);
             if (results.some((r) => r.reason.kind === "fatal") || deliveries.some((d) => d.kind === "attempted" && d.disposition === "fatal")) {
                 return { kind: "fatal", elapsedMs: nowMs() - startedAt };

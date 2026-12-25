@@ -1382,6 +1382,14 @@ export const BACKFILL = {
     folderNotRecorded: "folder not recorded",
     /** The transcript could not be opened at all (permissions), which is a different fact from one that records no folder. */
     couldntBeRead: "couldn't be read",
+    subagentUnreadable: "its sub-agent's work couldn't be read",
+    /** Under the summary, for each such file or folder. Nothing of the session went: a turn that is closed without its sub-agent's work can't be put right later. */
+    subagentUnreadableNote: (path, backfill) => `A session was held back, because its sub-agent's work can't be read: ${path}. Once it can be, run \`${backfill}\` again. If it is gone by then, the session goes without it.`,
+    subagentUnreadableMore: (count) => `${count} more ${count === 1 ? "session is" : "sessions are"} held back for the same reason.`,
+    /** Before the command for each. The server lists a turn once it is closed; every doubt about the last answer leaves it open. */
+    lastTurnOpenNote: (count, backfill) => count === 1
+        ? `VibeCommit can't tell whether the last answer in 1 session is finished, so its last turn isn't listed yet. If the session goes on, the next \`${backfill}\` adds it. If not, run this in the folder where the session ran:`
+        : `VibeCommit can't tell whether the last answer in ${count} sessions is finished, so their last turns aren't listed yet. If a session goes on, the next \`${backfill}\` adds it. If not, run its line in the folder where the session ran:`,
     /** The file vanished between the offer and its upload: a skip, not a refusal by the server. */
     fileGone: "the file is gone",
     /** `vibecommit off` (or a grant removed) while the run was going: the rest of that repo is not sent. */

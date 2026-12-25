@@ -6,11 +6,12 @@
  * importing `finalize.ts` would be a cycle, and the worker's rule (`upload_worker.ts`: "Static imports are the worker's own") keeps it from loading a
  * command module. The spec helpers (`CloseSpec`, `closeSpecOf`, `SpecFacts`) moved with it for the same reason.
  */
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { headRef } from "./git.js";
-import { deliverSubagents, readSpan, recordCutter, sendTimeoutMs, wait } from "./hooks/entry.js";
-import { isolationOf, pastCursorOf } from "./session_targets.js";
-import { sessionStatePath } from "./paths.js";
+import { deliverSubagents, readSpan, recordCutter, refusesTarget, sendTimeoutMs, wait } from "./hooks/entry.js";
+import { UNSCANNED, findSubagentTranscriptsChecked, isolationOf, pastCursorOf } from "./session_targets.js";
+import { sessionStatePath, subagentFileKey, subagentsDir } from "./paths.js";
 import { deliver, stickyBudget } from "./post.js";
 import { MAX_CLOSING_SHAS, MAX_SPOOLED_SHAS, deleteInferredSpool, inferredFullyResolved } from "./spool.js";
 import { checkoutKeyHeaderFor } from "./line_keys.js";
@@ -51,7 +52,7 @@ function specOf(target, scan, facts) {
         repoSlug: target.slug,
         worktrees: target.worktrees.length > 0 ? target.worktrees : [target.ledgerKey],
         allowNeverCaptured: true,
-        ...(target.kind === "folder" || facts?.capRepos === true ? { sizeCap: scan } : {}),
+        ...(target.kind === "folder" ? { sizeCap: scan } : facts?.capRepos === true ? { sizeCap: facts.unscannedSubagents === true ? { ...scan, [UNSCANNED]: Infinity } : scan } : {}),
         isolation,
         target,
     };
@@ -63,6 +64,44 @@ function blocksMain(delivery) {
     if (delivery.kind === "stopped")
         return true;
     return delivery.kind === "attempted" && (delivery.disposition === "later" || delivery.disposition === "fatal");
+}
+/** Something is still owed, and not because of the server: the file couldn't be read, or this client's own notes couldn't be written. */
+const wentWrong = (delivery) => delivery.kind === "nothing-to-send" ? delivery.why === "read-failed" || delivery.why === "unwritable" : delivery.kind === "attempted" && delivery.stuck !== undefined;
+/**
+ * Is there sub-agents' work that `ledger` still owes (`null`: all of it) and that can't be read? `path` is the file, or the folder that can't be listed; `null`
+ * where an index names them and gave no answer. A file that is gone is owed no more.
+ */
+export function unreadableSubagents(home, env, transcriptPath, ledger) {
+    const refused = (look) => {
+        try {
+            look();
+            return false;
+        }
+        catch (error) {
+            return error.code !== "ENOENT";
+        }
+    };
+    const { found, listFailed } = findSubagentTranscriptsChecked(home, env, transcriptPath);
+    const dir = subagentsDir(transcriptPath);
+    if (listFailed)
+        return { path: dir !== null && existsSync(dir) ? dir : null };
+    for (const { path, fileKey, size } of found) {
+        if (ledger !== null && fileState(ledger, fileKey).sentOffset === size)
+            continue;
+        if (refused(() => closeSync(openSync(path, "r"))))
+            return { path };
+    }
+    // A folder that can be listed and not entered: its files have a name and nothing else, and the list above leaves them out.
+    let names = [];
+    try {
+        if (dir !== null)
+            names = readdirSync(dir);
+    }
+    catch {
+        // No folder: no sub-agents.
+    }
+    const lost = names.find((name) => subagentFileKey(name) !== null && refused(() => statSync(join(dir, name))));
+    return lost === undefined ? null : { path: join(dir, lost) };
 }
 /** The delivery that blocks the main stream, if any. A refused range speaks for itself only, so a rejected credential or a server that is down goes before it. */
 function blockerOf(deliveries) {
@@ -144,6 +183,9 @@ export async function closeSession(input) {
         });
         if (!holding())
             return { kind: "lock-lost" };
+        const refusal = sent.deliveries.find(refusesTarget);
+        if (refusal !== undefined)
+            return { kind: "not-delivered", delivery: refusal };
         // A sub-agent stream a 400 refused without saying it was final will be sent again within minutes. Sealed now, its bytes would arrive after the turn
         // they belong to was filed. The ledger is asked, not this pass: the pass may have met a 5xx on the retry, or stopped at its file cap before the stream.
         // (A stream held by a 5xx alone is not waited for here: `finalize` makes one pass and leaves the rest to a later call.)
@@ -155,6 +197,12 @@ export async function closeSession(input) {
         }
     }
     else {
+        // ⛔ Sub-agents' work that can't be read holds the WHOLE session, before anything of it goes: a turn that is closed without it can't be put right later, and
+        // once the main stream is sent no later `backfill` offers the session. Not for the worker, which has tried the file with each firing: its seal goes ahead, or
+        // the last turn would stay open for good.
+        const unreadable = input.byWorker === true ? null : unreadableSubagents(home, env, transcriptPath, loadSessionState(home, spoolKey));
+        if (unreadable !== null)
+            return { kind: "subagents-held", delivery: { kind: "nothing-to-send", why: "read-failed" }, ...(unreadable.path === null ? {} : { path: unreadable.path }) };
         for (let round = 0; round < SUBAGENT_ROUNDS_MAX; round += 1) {
             if (!holding())
                 return { kind: "lock-lost" };
@@ -179,7 +227,11 @@ export async function closeSession(input) {
             });
             if (!holding())
                 return { kind: "lock-lost" };
-            const blocked = blockerOf(sent.deliveries);
+            const refusal = sent.deliveries.find(refusesTarget);
+            if (refusal !== undefined)
+                return { kind: "not-delivered", delivery: refusal };
+            // A file that fails now, or whose progress can't be saved, holds the session as an unreadable one does.
+            const blocked = blockerOf(sent.deliveries) ?? (input.byWorker === true ? undefined : sent.deliveries.find(wentWrong));
             if (blocked !== undefined)
                 return { kind: "subagents-held", delivery: blocked };
             // No delivery in a round with a fresh budget means no stream had bytes pending.
@@ -247,6 +299,9 @@ export async function closeSession(input) {
     }
     if (delivery.kind !== "attempted" || delivery.disposition !== "ok")
         return { kind: "not-delivered", delivery };
+    // The `final` rides the last part, which didn't go: no server left it unanswered.
+    if (delivery.stuck !== undefined && delivery.finalAck === null)
+        return { kind: "not-delivered", delivery: { kind: "nothing-to-send", why: delivery.stuck } };
     if (delivery.finalAck === "sealed" || delivery.finalAck === "already") {
         // C25: a write, so only while the session is still ours. The close itself DID happen (the server said so), and is reported.
         if (holding())

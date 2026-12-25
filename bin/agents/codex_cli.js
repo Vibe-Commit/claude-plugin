@@ -408,6 +408,10 @@ export const CODEX_CLI = {
     isolatesContentRecords: true,
     // Last-turn seal (R2 · D9-A): UNMEASURED live. Any byte after the hook blocks the seal (a "leave the task running" exit can keep writing); only zero growth seals.
     growthAllowsSeal: (growth) => growth.length === 0,
+    replyRunning: (record) => {
+        const event = record.type === "event_msg" ? record.payload?.type : undefined;
+        return event === "task_started" ? true : event === "task_complete" || event === "turn_aborted" ? false : null;
+    },
     recordTimeMs: topLevelTimestampMs,
     // ⛔ **MEASURED (T0, 2026-11-08, `codex exec` 0.167.0, `gpt-6-luna` low, scratch repo, probe `post-commit`).** Codex exports TWO variables into every shell it
     // runs, and git hands them to `post-commit`: `CODEX_THREAD_ID` and `CODEX_SESSION_ID`. On both ROOT runs (X1: every `CLAUDE_*` unset; X2: an outer
