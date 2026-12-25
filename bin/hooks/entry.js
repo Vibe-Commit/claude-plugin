@@ -796,7 +796,7 @@ export function modeFromPrior(home, key, asOf) {
 async function deliverTarget(opts) {
     const { ctx, input, url, credential, target, event, isSessionEnd, pace, asOf, heartbeat } = opts;
     // U5: a holder that lost its lock writes nothing, not even a promotion.
-    const lockLost = (sent = { files: [], held: false, deliveries: [] }) => heartbeat === undefined || heartbeat() ? null : { target, delivery: { kind: "nothing-to-send", why: "lock-lost" }, subagents: sent, stopped: false, reason: { kind: "lock-lost" } };
+    const lockLost = (sent = { files: [], held: false, deliveries: [], asked: [] }) => heartbeat === undefined || heartbeat() ? null : { target, delivery: { kind: "nothing-to-send", why: "lock-lost" }, subagents: sent, stopped: false, reason: { kind: "lock-lost" } };
     const lost = lockLost();
     if (lost !== null)
         return lost;
@@ -830,7 +830,7 @@ async function deliverTarget(opts) {
     if (asOf !== undefined || opts.eofIsCeiling === true) {
         const real = fileSize(input.transcriptPath);
         if (real === null) {
-            return { target, delivery: { kind: "nothing-to-send", why: "read-failed" }, subagents: { files: [], held: false, deliveries: [] }, stopped: false, reason: { kind: "not-progressed", why: "read-failed" } };
+            return { target, delivery: { kind: "nothing-to-send", why: "read-failed" }, subagents: { files: [], held: false, deliveries: [], asked: [] }, stopped: false, reason: { kind: "not-progressed", why: "read-failed" } };
         }
         const sent = fileState(loadSessionState(ctx.home, { repoKey: target.ledgerKey, sessionId: input.sessionId }), "main").sentOffset;
         const decision = replayDecision(sent, eof, real);
@@ -873,7 +873,7 @@ async function deliverTarget(opts) {
         }
     }
     let delivery = { kind: "nothing-to-send" };
-    let subagents = { files: [], held: false, deliveries: [] };
+    let subagents = { files: [], held: false, deliveries: [], asked: [] };
     let stopped = false;
     if (!opts.skipSend) {
         // --- DELEGATED WORK. `CR-124`, D76. ---
@@ -972,7 +972,7 @@ async function deliverTarget(opts) {
         }
     }
     else {
-        subagents = { files: findSubagentFiles(ctx, input.transcriptPath), held: false, deliveries: [] };
+        subagents = { files: findSubagentFiles(ctx, input.transcriptPath), held: false, deliveries: [], asked: [] };
     }
     // --- THE HONEST HOLE. D95, widened to `main` by `CR-182`. ---
     // ⛔ AFTER EVERY SEND, AND IT CANNOT MOVE: `markSkipped` sets `sentOffset = to`, so stamping first would leave `nextSpan`
@@ -1136,7 +1136,7 @@ export async function deliverSubagents(opts) {
             size: Math.min(f.size, cap === undefined ? f.size : capOf(cap, f.fileKey), fireCap === undefined || replaced.has(f.fileKey) ? f.size : (fireCap[f.fileKey] ?? 0)),
         }));
     if (files.length === 0)
-        return { files, held: false, deliveries: [] };
+        return { files, held: false, deliveries: [], asked: [] };
     // ⚠ SKIP WHAT HAS NOTHING PENDING, BEFORE THE CAP APPLIES — and this is not an
     // optimisation, it is what stops the tail starving.
     //
@@ -1148,11 +1148,12 @@ export async function deliverSubagents(opts) {
     //
     // Filtering on pending bytes makes the cap count WORK rather than calls, so
     // each invocation starts where the last one stopped.
-    const pending = files.filter((f) => fileState(before, f.fileKey).sentOffset < f.size || (replaced.has(f.fileKey) && f.size > 0));
+    const pending = files.filter((f) => opts.skip?.get(f.fileKey) !== f.size && (fileState(before, f.fileKey).sentOffset < f.size || (replaced.has(f.fileKey) && f.size > 0)));
     if (pending.length === 0)
-        return { files, held: false, deliveries: [] };
+        return { files, held: false, deliveries: [], asked: [] };
     let held = false;
     const deliveries = [];
+    const asked = [];
     // U6b (F2d): in an unbounded step each request waits `unboundedPaceMs` of the one before it.
     let pauseNextMs = null;
     for (const file of opts.unboundedTimeoutMs === undefined ? pending.slice(0, MAX_SUBAGENT_FILES) : pending) {
@@ -1161,6 +1162,7 @@ export async function deliverSubagents(opts) {
         const restMs = (rest?.until ?? 0) - Date.now();
         if (restMs > 0 && restMs <= BACKOFF_MAX_MS) {
             deliveries.push({ kind: "attempted", disposition: "later", detail: null, finalAck: null, inferredStored: null, inferredSetAsidePairs: 0, retryAfterMs: restMs, refusalHeld: true });
+            asked.push(file);
             held = true;
             continue;
         }
@@ -1203,6 +1205,7 @@ export async function deliverSubagents(opts) {
         // third party's file is exactly as out-of-tree as the main thread doing it.
         (from, to) => readSpan(file.path, from, to, redactionRoots, ctx.home, ctx.env, opts.isolation ?? { kind: "repo", ownRoots: redactionRoots }, file.fileKey), recordCutter(file.path));
         deliveries.push(delivery);
+        asked.push(file);
         if (endedHeld(delivery))
             held = true;
         if (delivery.kind === "attempted" && delivery.disposition === "later" && delivery.refusalHeld !== true && delivery.detail?.code !== CAPTURE_NOT_APPROVED) {
@@ -1216,7 +1219,7 @@ export async function deliverSubagents(opts) {
         if (refusesTarget(delivery))
             break;
     }
-    return { files, held, deliveries, ...(pauseNextMs === null ? {} : { pauseMs: pauseNextMs }) };
+    return { files, held, deliveries, asked, ...(pauseNextMs === null ? {} : { pauseMs: pauseNextMs }) };
 }
 /**
  * Did this delivery end with the failure policy KEEPING its bytes?

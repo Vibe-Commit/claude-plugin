@@ -442,9 +442,9 @@ export const UNJUDGED_FILE = "\u0000unplaced";
 export const CONVERSATION_FILE = "\u0000unjudged";
 const isMark = (file) => file === UNJUDGED_FILE || file === CONVERSATION_FILE;
 /**
- * The marks of a shell command with a `git commit` in it that didn't run where the session was. They travel with the files as the two above do, and each copy reads
- * them: `COMMIT_IN` and a folder is where it ran, `COMMIT_UNREAD` is one that nobody can read here. (One that points to another place is `UNJUDGED_FILE`.) A client
- * from before them knows neither as a file of any tree, so it labels such a call everywhere.
+ * The marks of a shell command that didn't run where it began: of a call with a `git commit` in it, and of any finished command's event. They travel with the files
+ * as the two above do, and each copy reads them: `COMMIT_IN` and a folder is where it ran, `COMMIT_UNREAD` is one that nobody can read here. (One that points to
+ * another place is `UNJUDGED_FILE`.) A client from before them knows neither as a file of any tree, so it labels such a call everywhere.
  */
 export const COMMIT_IN = "\u0000commit-in:";
 export const COMMIT_UNREAD = "\u0000commit-unread";
@@ -1123,7 +1123,19 @@ function learnInto(map, id, call, at) {
     map.bound(at);
     map.fit(at);
 }
-/** The command a record ran and the folder it began in, as the service reads them: an `exec_command` call, or the event of a finished command. Null for any other. */
+const SCRIPT_SHELLS = new Set(["zsh", "bash", "sh"]);
+/** The script of a finished command: the one form the service reads, `[shell, flag, script]` (its `commandExecutionInvocation`). Null for any other. */
+function scriptOf(command) {
+    if (!Array.isArray(command) || command.length !== 3)
+        return null;
+    const [shell, flag, script] = command;
+    const reads = typeof shell === "string" && SCRIPT_SHELLS.has(shell.slice(shell.lastIndexOf("/") + 1)) && (flag === "-lc" || flag === "-c");
+    return reads && typeof script === "string" && script !== "" ? script : null;
+}
+/**
+ * The command a record ran and the folder it began in, as the service reads them: an `exec_command` call, or the event of a finished command (`command` is null
+ * when it can't be read). Null for any other.
+ */
 function commandOf(record, turn) {
     const p = isObject(record.payload) ? record.payload : {};
     let [command, cwd] = [null, turn];
@@ -1135,19 +1147,23 @@ function commandOf(record, turn) {
         if (args.workdir !== undefined)
             cwd = typeof args.workdir === "string" ? resolveFrom(args.workdir, turn) : null;
     }
-    else if (record.type === "event_msg" && p.type === "item_completed" && isObject(p.item) && p.item.type === "CommandExecution" && Array.isArray(p.item.command)) {
-        command = p.item.command[2];
-        cwd = ownFolderOf(record) ?? null;
+    else if (record.type === "event_msg" && p.type === "item_completed" && isObject(p.item) && p.item.type === "CommandExecution") {
+        return { command: scriptOf(p.item.command), cwd: ownFolderOf(record) ?? null };
     }
     return typeof command === "string" ? { command, cwd } : null;
 }
-/** The mark of a command that commits, when it needs one. ⛔ The service links a commit by a call and its output, so the output gets the same one, through the call table. */
-function commitMarks(record, turn, shell) {
+/**
+ * The mark of a command, when it needs one. A CALL is asked for a commit only, as Claude Code's is. ⛔ The service links a commit by a call and its output, so the
+ * output gets the same one, through the call table. The EVENT of a finished command is asked whatever it ran: it is all the service has of a command that a
+ * program started, so it counts only where the command is known to have run.
+ */
+function commandMarks(record, turn, shell) {
     const ran = shell === undefined ? null : commandOf(record, turn);
-    if (ran === null || !invokesGitCommit(ran.command))
+    if (ran === null || (callIdOf(record) !== null && !invokesGitCommit(ran.command ?? "")))
         return [];
-    if (ran.cwd === null)
-        return [UNJUDGED_FILE]; // it names no folder: nobody can tell
+    // It names no folder, or no command that can be read: nobody can tell. ⛔ The service takes the output of such an event all the same, for a call with its id.
+    if (ran.command === null || ran.cwd === null)
+        return [UNJUDGED_FILE];
     const place = shell(ran.command, ran.cwd);
     if (typeof place === "object")
         return place.folder === ran.cwd ? [] : [COMMIT_IN + place.folder];
@@ -1177,11 +1193,11 @@ function unknownWith(files, inputFiles = [], evidence = [], overflow = false) {
 function guardFiles(record, env) {
     const call = callIdOf(record);
     if (call !== null)
-        return [...callGuard(record, ownFolderOf(record) ?? env.turnFolder(), env.cell), ...commitMarks(record, ownFolderOf(record) ?? env.turnFolder(), env.shell)];
+        return [...callGuard(record, ownFolderOf(record) ?? env.turnFolder(), env.cell), ...commandMarks(record, ownFolderOf(record) ?? env.turnFolder(), env.shell)];
     const output = outputIdOf(record);
     if (output !== null)
         return outputGuard(output, env);
-    return [...unmeasuredGuard(record, ownFolderOf(record) ?? env.turnFolder()), ...commitMarks(record, null, env.shell)];
+    return [...unmeasuredGuard(record, ownFolderOf(record) ?? env.turnFolder()), ...commandMarks(record, null, env.shell)];
 }
 function addFiles(result, extra) {
     if (extra.length === 0)
@@ -1686,7 +1702,7 @@ export class CodexTracker {
             const tool = toolOf(record) ?? "";
             const paths = placed_ === null ? [] : own === undefined || own === null ? placed_.paths : [...new Set([...placed_.paths, own])];
             // C57: the guard stage (`callGuard`) runs for every call, placed or not; placement only adds to it.
-            const knownFiles = [...new Set([...(placed_ !== null ? placed_.files : (partial?.files ?? [])), ...callGuard(record, callCtx.turn, callCtx.cell), ...commitMarks(record, callCtx.turn, this.shell)])];
+            const knownFiles = [...new Set([...(placed_ !== null ? placed_.files : (partial?.files ?? [])), ...callGuard(record, callCtx.turn, callCtx.cell), ...commandMarks(record, callCtx.turn, this.shell)])];
             const files = knownFiles.length > 0 ? knownFiles : undefined;
             const evidence = partial !== null && partial.evidence.length > 0 ? partial.evidence : undefined;
             const base = { tool, paths, ...(files === undefined ? {} : { files }), ...(evidence === undefined ? {} : { evidence }) };

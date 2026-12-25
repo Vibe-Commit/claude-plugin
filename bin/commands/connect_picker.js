@@ -100,9 +100,11 @@ export function connectEnding(facts) {
                     ? PICKER.quitUnfinished(facts.connectCommand)
                     : facts.setup === "repair" && facts.summary !== null
                         ? PICKER.quitRepair(facts.summary, facts.connectCommand)
-                        : facts.summary !== null
-                            ? PICKER.noChanges(facts.summary)
-                            : PICKER.noChangesPlain;
+                        : typeof facts.setup === "object" && facts.setup !== null && facts.summary !== null
+                            ? PICKER.quitAgentNotSetUp(facts.summary, AGENT_NAMES[facts.setup.absent], facts.connectCommand)
+                            : facts.summary !== null
+                                ? PICKER.noChanges(facts.summary)
+                                : PICKER.noChangesPlain;
             return { ...abandonOutcome(false, facts.holdsCredential), stdout: ["", ...wrap(line, 2)] };
         }
         case "nothingChosen":
@@ -944,6 +946,8 @@ function setupNote(setup) {
         return null;
     if (setup.noCredential)
         return "unfinished";
+    if (setup.onlyAbsent !== null)
+        return { absent: setup.onlyAbsent };
     return setup.repair ? "repair" : null;
 }
 /**

@@ -6,7 +6,7 @@
  * and `connect` cannot disagree about what is broken:
  *   - branch (a), no credential: the heading changes (the caller's job, see `setupUnfinishedLines`) and `--json` gains
  *     `setup_unfinished` (`setupUnfinishedJson`);
- *   - repair (c): an agent's hooks need an update (`agentHooksNeedUpdate`);
+ *   - repair (c): an agent's hooks need an update (`agentHooksNeedUpdate`), or it was never set up (`agentNotSetUp`);
  *   - repair (f): no coding agent holds any of ours (`noAgentHooks`);
  *   - repair (b): a commit hook is `off`, `foreign`, under `core.hooksPath`, or names a removed binary (`commitHooksStale`
  *     and the 0.7.0 lines for the other three);
@@ -112,7 +112,8 @@ export function hookStateLines(ctx, setup, captured) {
         return lines;
     const connect = channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect);
     for (const agent of setup.agents) {
-        lines.push("", ...wrap(STATUS.agentHooksNeedUpdate(AGENT_LABELS[agent.agentId], connect), 2));
+        const say = agent.kind === "absent" ? STATUS.agentNotSetUp : STATUS.agentHooksNeedUpdate;
+        lines.push("", ...wrap(say(AGENT_LABELS[agent.agentId], connect), 2));
     }
     if (setup.noAgentHooks)
         lines.push("", ...wrap(STATUS.noAgentHooks(connect), 2));

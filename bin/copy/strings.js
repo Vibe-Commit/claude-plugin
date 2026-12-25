@@ -530,6 +530,8 @@ export const STATUS = {
      * binary. Repairs print a detail line under an unchanged heading; they never change the heading or `--json` (ENG-3).
      */
     agentHooksNeedUpdate: (agent, connect) => `${agent}'s hooks need an update: run ${connect}.`,
+    /** An agent that is on the machine and was never set up, while another one is. */
+    agentNotSetUp: (agent, connect) => `${agent} isn't set up yet. To record it, run ${connect}.`,
     /** CR-PRB T9a (plan §4.4a, repair (f)). Every installed agent is missing all of ours, so `connect` never reached the agent hooks. */
     noAgentHooks: (connect) => `No coding agent on this machine has VibeCommit's hooks yet: run ${connect}.`,
     /** CR-PRB T9a (plan §4.4a, repair (b)'s stale arm, ENG-28). Our commit hook names a binary that no longer exists. */
@@ -1383,6 +1385,7 @@ export const BACKFILL = {
     /** The transcript could not be opened at all (permissions), which is a different fact from one that records no folder. */
     couldntBeRead: "couldn't be read",
     subagentUnreadable: "its sub-agent's work couldn't be read",
+    subagentLeft: "its sub-agent's work isn't all sent yet",
     /** Under the summary, for each such file or folder. Nothing of the session went: a turn that is closed without its sub-agent's work can't be put right later. */
     subagentUnreadableNote: (path, backfill) => `A session was held back, because its sub-agent's work can't be read: ${path}. Once it can be, run \`${backfill}\` again. If it is gone by then, the session goes without it.`,
     subagentUnreadableMore: (count) => `${count} more ${count === 1 ? "session is" : "sessions are"} held back for the same reason.`,
@@ -1418,6 +1421,7 @@ export const BACKFILL = {
     codexOtherFolder: "it ran in a different folder from its parent session",
     codexParentNotUploaded: "its parent session wasn't uploaded",
     codexAlreadySent: "already sent with its parent session",
+    codexPartSent: "only a part of it went",
     /** The summary. The glyph is `ok` only when nothing was held, stopped or failed. */
     summary: (uploaded, total, skipped, held, failed) => {
         const noun = total === 1 ? "session" : "sessions";
@@ -1551,6 +1555,8 @@ export const PICKER = {
     quitUnfinished: (connect) => `No choice was saved. Setup isn't finished on this machine: run ${connect} and press Enter.`,
     /** CR-PRB T9b-2b (plan §4.4a): the q/Esc line when only a repair holds. Verbatim from the plan; never a bare "Capture stays on". */
     quitRepair: (summary, connect) => `No choice was saved. Capture stays on for ${summary}. Some hooks need an update: run ${connect} and press Enter.`,
+    /** The same when the only thing to do is an agent that was never set up. */
+    quitAgentNotSetUp: (summary, agent, connect) => `No choice was saved. Capture stays on for ${summary}. ${agent} isn't set up yet. To record it, run ${connect} and press Enter.`,
     /**
      * CR-PRB T9b-2b: the count line when Enter with nothing new finishes setup (2B). Verbatim from the plan.
      */
@@ -2335,6 +2341,17 @@ export const FINALIZE = {
     refused: "The server declined to close the session on this attempt.",
     retryFix: "Run it again:",
     notDelivered: "Could not deliver the session. Nothing was closed.",
+    /** A sub-agent's file that can't be read or didn't go holds the session: a turn that is closed without it can't get it any more. The file is named under it. */
+    subagentUnreadable: (id) => `Session ${id} was not closed: its sub-agent's work can't be read.`,
+    subagentUnreadableFix: "Once it can be read, run this again. If it is gone by then, the session is closed without it:",
+    subagentLeft: (id) => `Session ${id} was not closed: its sub-agent's work isn't all sent yet.`,
+    subagentLeftFix: "The sub-agent may still be writing. When it is done, run this again:",
+    /** How far a file was sent couldn't be written down. Waiting doesn't help there. */
+    subagentNotSaved: (id) => `Session ${id} was not closed: how far its sub-agent's work was sent couldn't be saved.`,
+    subagentNotSavedFix: (folder) => `Check that the disk isn't full and that ${folder} can be written. Then run this again:`,
+    subagentNotSent: (id) => `Session ${id} was not closed: its sub-agent's work could not be sent.`,
+    subagentNotSentFix: "That work stays on this machine. Run this again in a few minutes:",
+    subagentWhy: "Closed now, the turn would stay without that work for good.",
     credentialStopped: "VibeCommit stopped sending for this credential.",
     credentialStoppedFix: "Replace it:",
     /**
@@ -2721,6 +2738,8 @@ export const AUTH = {
     setupNoAgentHooks: (connect) => `Next, choose what to capture: ${connect}`,
     /** Plan 4.12 (ENG-25), (c): some hooks need an update. Verbatim. */
     setupRepairs: (summary, connect) => `Capture stays on for ${summary} on this machine. Some hooks need an update: run ${connect} and press Enter.`,
+    /** The same when the only thing to do is an agent that was never set up. */
+    setupAgentNotSetUp: (summary, agent, connect) => `Capture stays on for ${summary} on this machine. ${agent} isn't set up yet. To record it, run ${connect} and press Enter.`,
     /** Plan 4.12 (ENG-25, ENG-2): a `connect` whose sign-in failed left its earlier sessions in `pending_offer`. Verbatim. */
     earlierNotOffered: (summary, backfill) => `Earlier sessions from ${summary} weren't offered: run ${backfill} to upload them.`,
     emptyWhat: "No credential was given.",
