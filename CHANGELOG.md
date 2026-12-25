@@ -2,6 +2,22 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.21]
+
+### Changed
+
+- **The bundled client is capture 0.29.1. More of the work of sub-agents is shown with the turn that started them.** Work that a sub-agent
+  did after the agent had answered was uploaded, but often shown in no turn. The same happened in a turn you stopped with Esc, and in the
+  earlier turns of a session that began before the setup. Sub-agents' files are now uploaded before the session's own.
+- What a sub-agent writes after the agent has answered your next prompt is still shown in no turn, and turns recorded before this release
+  stay as they are.
+- `vibecommit backfill` now files the last turn of a session you used in the last 30 minutes, when its answer is finished. Before, that turn
+  stayed out of every list. For a session it can't be sure about, it prints the command that closes it.
+- `vibecommit backfill` holds a session back when its sub-agents' work can't be read, and says which file it is. Before, the session was
+  uploaded without that work.
+- A session that worked in several repositories is no longer sent again and again after it has ended, when you excluded one of them.
+- If the npm package is installed on the same computer, update it too.
+
 ## [1.1.20]
 
 ### Changed
