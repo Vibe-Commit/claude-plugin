@@ -134,8 +134,7 @@ export function secretFileOf(path) {
     return null;
 }
 /**
- * Client state. `CR-023`'s capture-confirmed key lives here under `(repo, day)`;
- * the three negative `systemMessage` states use a per-session file.
+ * Client state, the `systemMessage` states' once-per-key markers included.
  */
 export function stateDir(home) {
     return join(rootDir(home), "state");
@@ -185,37 +184,9 @@ export function sessionNoticePath(home, sessionId, state) {
     return join(stateDir(home), "notices", sanitise(sessionId), `${sanitise(state)}.json`);
 }
 /**
- * Once-per-`(repo, day)` marker for the capture-confirmed notice — `CR-023d`.
- *
- * **The key is neither the session nor "ever", and both alternatives are wrong
- * in a way you can feel.** `PreCompact` mints a fresh `session_id` mid-task, so
- * a per-session key fires the one positive message twice in an afternoon and
- * reads as a bug. A key with no day component fires it exactly once ever, which
- * under-communicates on a tool used daily — and this is the single positive beat
- * in a channel that is otherwise silent by design (style guide §10.1).
- *
- * A per-FILE key would be wrong too, once `CR-124` (W6) starts producing
- * `agent-*` file keys: it would fire once for `main` and once per sub-agent
- * transcript in the same session. The key is deliberately chosen so that landing
- * `CR-124` cannot change how often this message appears.
- *
- * `repo-day/` namespaces this away from `sessionNoticePath`'s
- * `notices/<session>/<state>.json`: the two live at different depths under
- * `notices/`, so no session id can ever resolve onto a repo-day file.
- *
- * The repo is the same SHA-256 digest `sessionStatePath` uses, for the same
- * reason — `sanitise` truncates at 128 characters, so two deep checkouts sharing
- * a prefix would land on one key and the second repo would never see its
- * confirmation. `day` is supplied by the caller as a UTC `YYYY-MM-DD`
- * (`system_message.ts`'s `utcDay`), never read from a local clock here.
- */
-export function repoDayNoticePath(home, repoKey, day, state) {
-    return join(stateDir(home), "notices", "repo-day", repoDigest(repoKey), sanitise(day), `${sanitise(state)}.json`);
-}
-/**
  * Once-per-`(machine, day)` marker — `CR-234d`, state 5 ("this machine's credential ends …", decision 12A).
  *
- * State 4's rule applied to a thing that is about the MACHINE and not a repo: `PreCompact` mints a new
+ * The fact is about the MACHINE, not a session or a repo: `PreCompact` mints a new
  * `session_id` mid-task, and a repo key would repeat the warning once per checkout. `key` is the state name
  * plus the credential's fingerprint, so replacing the credential re-arms it (the new one has a new end date).
  * `day` is a UTC `YYYY-MM-DD` supplied by the caller, never read from a local clock here.

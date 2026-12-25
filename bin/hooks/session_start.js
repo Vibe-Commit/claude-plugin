@@ -319,7 +319,7 @@ export async function sessionStartPayload(ctx) {
             ...(ctx.budgetLeftMs === undefined ? {} : { budgetLeftMs: ctx.budgetLeftMs }),
         });
         if (found !== null) {
-            const unnamed = ctx.notice("account_grants_unnamed", null, undefined, undefined, undefined, found);
+            const unnamed = ctx.notice("account_grants_unnamed", undefined, undefined, undefined, found);
             if (unnamed !== null)
                 return unnamed;
         }
@@ -335,19 +335,19 @@ export async function sessionStartPayload(ctx) {
     else {
         const endsAt = endingSoon(metaFor(ctx.home, credentialFingerprint(load.credential)), Date.now());
         if (endsAt !== null) {
-            const ending = ctx.notice("credential_ending", null, load.credential, endsAt);
+            const ending = ctx.notice("credential_ending", load.credential, endsAt);
             if (ending !== null)
                 return ending;
         }
     }
     const readsUntil = readingEndsSoonMs(ctx.home, (ctx.now ?? (() => new Date()))().getTime());
     if (readsUntil !== null) {
-        const ending = ctx.notice("reading_ending", null, undefined, new Date(readsUntil).toISOString());
+        const ending = ctx.notice("reading_ending", undefined, new Date(readsUntil).toISOString());
         if (ending !== null)
             return ending;
     }
     if (installed.state === null)
         return null;
-    return ctx.notice(installed.state, null, undefined, undefined, installed.cloneKey);
+    return ctx.notice(installed.state, undefined, undefined, installed.cloneKey);
 }
 //# sourceMappingURL=session_start.js.map

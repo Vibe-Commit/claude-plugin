@@ -5,20 +5,7 @@
  * **without** entering the agent's context, which is why it is safe and why it
  * must stay short.
  *
- * FOUR states — `CR-023d` added the fourth, and it inverts an assumption the
- * other three shared.
- *
- * **"stdout empty on the happy path" is no longer universally true.** Every
- * populated-stdout case before `capture_confirmed` was a FAILURE signal, so a
- * consumer could read "any `systemMessage`" as "something is wrong". That
- * consumer is now wrong. This is an inversion, not a shape-preserving addition,
- * which is why it is called out here rather than left to the type.
- *
- * **The fourth state is keyed per `(repo, day)`, the other three per session.**
- * `PreCompact` mints a new `session_id` mid-task, so a per-session key would fire
- * the one positive message twice in an afternoon and read as a bug; a key with no
- * day at all would fire once ever, which under-communicates on a daily tool. See
- * `repoDayNoticePath`.
+ * A successful capture has no state here: every line is a problem, a warning or a one-time setup fact.
  *
  * ⚠ Two hard constraints from DESIGN.md §13.7/§13.9:
  *   - stdout carries **exactly one** well-formed JSON object, or nothing.
@@ -29,9 +16,9 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { COMMANDS, SYSTEM_MESSAGE, URLS } from "./copy/index.js";
+import { COMMANDS, SYSTEM_MESSAGE } from "./copy/index.js";
 import { endDateText } from "./credential_meta.js";
-import { cloneMarkerPath, machineDayNoticePath, machineEpochNoticePath, repoDayNoticePath, sessionNoticePath, } from "./paths.js";
+import { cloneMarkerPath, machineDayNoticePath, machineEpochNoticePath, sessionNoticePath, } from "./paths.js";
 import { NODE_FLOOR_TEXT } from "./runtime.js";
 /**
  * The UTC calendar day, `YYYY-MM-DD`.
@@ -94,8 +81,6 @@ export function noticeText(state, nodeVersion, authCommand = DEFAULT_AUTH_COMMAN
         }
         case "unsupported_runtime":
             return SYSTEM_MESSAGE.unsupportedRuntime(NODE_FLOOR_TEXT, nodeVersion);
-        case "capture_confirmed":
-            return SYSTEM_MESSAGE.captureConfirmed(URLS.dashboard);
         case "hooks_added":
             return SYSTEM_MESSAGE.hooksAdded;
         case "hooks_path_set":
@@ -119,13 +104,8 @@ export function noticeText(state, nodeVersion, authCommand = DEFAULT_AUTH_COMMAN
 /**
  * Where this state's once-per-key marker lives, or null if it cannot have one.
  *
- * The whole difference between the four states is here: three are keyed on the
- * session, and `capture_confirmed` is keyed on `(repo, day)`.
- *
- * Null when `capture_confirmed` has no repo. **Refuse, do not guess** — a
- * fallback key would be shared by every repo on the machine, so the first repo
- * to capture today would silence all the others. Null becomes silence, which is
- * this channel's fallback everywhere else too.
+ * Null when the key's own fact is missing (no clone, no epoch). **Refuse, do not guess**: a fallback key would be shared, so the first
+ * claim would silence all the others. Null becomes silence, which is this channel's fallback everywhere else too.
  */
 export function noticeClaimPath(ctx, state) {
     // State 9 is about the MACHINE's file, so it is once per (machine, day): a repo or session key would repeat it
@@ -147,25 +127,16 @@ export function noticeClaimPath(ctx, state) {
         // Per MACHINE and day, and per credential: replacing it re-arms (a new credential has a new end).
         return machineDayNoticePath(ctx.home, utcDay(ctx.now()), `${state}-${ctx.fingerprint ?? "unknown"}`);
     }
-    if (state !== "capture_confirmed") {
-        // State 2 is keyed by the credential too (`11A`); fingerprints are hex, so the path stays clean.
-        const key = state === "credential_revoked" && ctx.fingerprint !== undefined
-            ? `${state}-${ctx.fingerprint}`
-            : state;
-        return sessionNoticePath(ctx.home, ctx.sessionId, key);
-    }
-    if (ctx.repoKey === null || ctx.repoKey === "")
-        return null;
-    return repoDayNoticePath(ctx.home, ctx.repoKey, utcDay(ctx.now()), state);
+    // The rest are once per SESSION. State 2 is keyed by the credential too (`11A`); fingerprints are hex, so the path stays clean.
+    const key = state === "credential_revoked" && ctx.fingerprint !== undefined ? `${state}-${ctx.fingerprint}` : state;
+    return sessionNoticePath(ctx.home, ctx.sessionId, key);
 }
 /**
  * Claim the once-per-KEY slot for `state`.
  *
  * `wx` is doing real work here: it creates-or-fails atomically, so two hooks
  * firing concurrently under the same key cannot both win. A read-then-write
- * check would let both through and print the message twice. That mattered for
- * one session; it matters more now, because `capture_confirmed`'s key spans a
- * whole day and therefore many more concurrent hooks.
+ * check would let both through and print the message twice.
  *
  * Returns false on ANY failure, including an unwritable home. A message we cannot
  * record having sent is a message we do not send — repeating it every turn is

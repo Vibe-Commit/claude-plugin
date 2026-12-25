@@ -1059,7 +1059,7 @@ export const AGENT_HOOKS = {
     keptOnce: "Hooks you already had were kept and still run.",
     failedFix: (connect) => `Fix its permissions, then run ${connect}.`,
     /** The "Capture is on" proof, naming only the agents that were set up (DX-13). `names` is "Claude Code, Codex or Cursor" style. */
-    proof: (names, claude) => `The next ${names} session in any of them is captured.${claude ? ' In Claude Code, its first reply then shows "VibeCommit captured this session."' : ""}`,
+    proof: (names) => `The next ${names} session in any of them is captured.`,
     /** `status`'s warn row for an installed agent whose config cannot be written (ENG-17): the directory fails W_OK | X_OK. DRAFT copy. */
     unwritableWhat: (agent) => `Session capture cannot be updated for ${agent}.`,
     unwritableWhy: (path) => `The folder that holds ${path} is not writable, so this machine cannot register capture there.`,
@@ -1625,8 +1625,6 @@ export const PICKER = {
     hooksFailedFixLabel: "Where the hook could not be written, try again:",
     /** "Capture is on" (D18 · 12A, D19 · 13A). */
     onFor: (summary) => `Capture is on for ${summary} on this machine.`,
-    // T8: the proof is built by `AGENT_HOOKS.proof`, from the agents that were set up. This string is kept for its other callers.
-    onProof: "The next Claude Code, Codex, Cursor, Antigravity or Pi session in any of them is captured. In Claude Code, its first reply then shows \"VibeCommit captured this session.\"",
     stopOne: "To stop one repo, run inside it:",
     onNewLaptop: (names) => `Capture is on for ${names} on this machine.`,
     onNewLaptopProof: "No clone of it is here yet. Clone one and open a coding agent in it; that session is captured.",
@@ -2817,18 +2815,14 @@ export const RUNTIME = {
     floorFix: "Upgrade Node, then run:",
 };
 /**
- * The `systemMessage` channel — style guide §10.1, three states, once per
- * session (D57 plan §DX3).
+ * The `systemMessage` channel — style guide §10.1.
  *
  * ⚠ Four rules that are easy to break and expensive to notice:
  *   1. ONE LINE each. Two lines in an agent transcript reads as tool noise and
  *      gets tuned out, which returns us to the failure DX3 exists to fix.
  *   2. NO SGR ESCAPES, ever. This is a JSON string field rendered by Claude
  *      Code's own UI; embedded escapes are undefined behaviour (DESIGN.md §13.9).
- *   3. All three are FAILURE states. The positive fourth state (`capture
- *      confirmed`) is `CR-023`, and it is a two-clause amendment — it inverts
- *      "stdout empty on the happy path". Do not add it here as if it were a
- *      shape-preserving addition.
+ *   3. Only a problem, a warning or a one-time setup fact. A successful capture says nothing.
  *   4. No URL longer than the line.
  */
 export const SYSTEM_MESSAGE = {
@@ -2870,24 +2864,6 @@ export const SYSTEM_MESSAGE = {
     readingEndingFallback: (date) => `VibeCommit: agents can read your history until ${date}. To renew it, sign in to VibeCommit again.`,
     /** Templated on both versions — style guide §10.1 state 3. */
     unsupportedRuntime: (floor, running) => `VibeCommit needs Node ${floor} or newer; hooks are running on Node ${running}. Nothing is being captured.`,
-    /**
-     * State 4 — style guide §10.1, and the ONLY positive one. `CR-023d`.
-     *
-     * Templated on the URL rather than inlining it, for the same reason
-     * `unsupportedRuntime` is templated: `URLS` is declared below this object, so
-     * a direct reference would read it in its temporal dead zone.
-     *
-     * ⚠ The style guide's example ends `.../app/commits/a8f2c91`, which is
-     * ILLUSTRATIVE and not constructible here. A hook cannot know which commit a
-     * session will resolve to — that mapping happens server-side and
-     * asynchronously, long after this process has exited — so the generic
-     * dashboard URL is substituted. See the PR.
-     *
-     * Claims-register: "captured" is not a blocked phrase, and it is a weaker
-     * claim than the register's own boundary line ("the record is append-only for
-     * users and its hash chain detects post-write tampering").
-     */
-    captureConfirmed: (dashboardUrl) => `VibeCommit captured this session. ${dashboardUrl}`,
     /**
      * States 6-9 — style guide §10.1 (0.7.0, design review D16 · 10A), all emitted by the `SessionStart` hook. One
      * plain-text line each, ≤120 characters, no SGR. The wording is the design doc's and the merged style guide's,

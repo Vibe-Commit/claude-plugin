@@ -1205,7 +1205,7 @@ rerun) {
     ];
 }
 /**
- * "Capture is on" (D18 · 12A, D19 · 13A): what is on, then the first proof to expect (§10.1 state 4). A new laptop whose
+ * "Capture is on" (D18 · 12A, D19 · 13A): what is on, and which sessions are captured from now on. A new laptop whose
  * granted owner has no clone here gets its own block. ⛔ **No variant says "Nothing else to do"**: that line stays on the
  * 0.6.0 in-repo screen only.
  */
@@ -1250,10 +1250,10 @@ cloneDenied = false) {
         ...wrap(`${PICKER.stopOne} ${channelCommand(ctx.env, ctx.selfPath, COMMANDS.off)}`, 2),
     ]);
 }
-/** The proof sentence for the agents set up this run (DX-13): none when none were set up, and Claude Code's line only when it is among them. */
+/** The proof sentence for the agents set up this run (DX-13): none when none were set up. */
 function proofWhy(working) {
     if (working.length === 0)
         return [];
-    return [AGENT_HOOKS.proof(workingNames(working.map((id) => AGENT_NAMES[id])), working.includes("claude-code"))];
+    return [AGENT_HOOKS.proof(workingNames(working.map((id) => AGENT_NAMES[id])))];
 }
 //# sourceMappingURL=connect_picker.js.map

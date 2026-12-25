@@ -11,13 +11,7 @@
  *               otherwise empty. If JSON construction fails for ANY reason →
  *               empty stdout. The fallback is always silence.
  *
- * ⚠ **That stdout line reads "EMPTY on the happy path" in DESIGN.md §13.7, and
- * as of `CR-023d` it is no longer true.** Style guide §10.1's fourth state
- * (`capture confirmed`) fires on a successful send, once per `(repo, day)` — so
- * a populated stdout no longer implies something went wrong. §13.7 and §10.1
- * disagreed on this before this task; the code now follows §10.1, which D65
- * records as the executed ruling. DESIGN.md is orchestrator-owned (D66 §3), so
- * the amendment there is reported, not made here.
+ * A successful capture prints no confirmation: `vibecommit status` shows whether uploads arrive.
  *
  * **A hook that exits non-zero feeds stderr back into the user's agent and
  * derails the task they were actually doing.** That is the whole reason.
@@ -54,7 +48,7 @@ import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, sticky
 import { FOLDER_REPOSITORY_FORBIDDEN, markSkipped, replayDecision } from "../policy.js";
 import { dialectIsolates, evidenceSpecFor, findSubagentTranscripts, findSubagentTranscriptsChecked, isolationOf, loadTargetRecord, pastCursorOf, redactionScopeFor, stopTarget, } from "../session_targets.js";
 import { readSpoolUnion } from "../spool_union.js";
-import { fileState, loadSessionState, saveSessionState, sessionLostBytes, withFileState } from "../state.js";
+import { fileState, loadSessionState, saveSessionState, withFileState } from "../state.js";
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor, } from "../agents/registry.js";
 import { antigravityHookInput } from "../agents/antigravity.js";
 import { UNKNOWN_AGENT_ID } from "../agents/types.js";
@@ -64,7 +58,7 @@ import { readUploaderStatus } from "../uploader_status.js";
 import { uploaderAlive } from "./fire_lock.js";
 import { spawnUploader } from "../uploader_wake.js";
 import { checkoutKeyHeaderFor } from "../line_keys.js";
-import { announcedSubagentFileKey, planFolders, sessionFileStem, sessionLivePath, sessionStatePath, subagentFileKey, piSessionOf, } from "../paths.js";
+import { announcedSubagentFileKey, planFolders, sessionLivePath, sessionStatePath, subagentFileKey, piSessionOf, } from "../paths.js";
 import { gitToplevel, resolveProjectKeys } from "../project.js";
 export { confinementRoots } from "../project.js";
 import { startSpawnBudget } from "../spawn_budget.js";
@@ -388,17 +382,12 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     if (parsed === null)
         return null;
     let input = { ...parsed, cwd: turnEndCwd(ctx, parsed) };
-    // `repoKey` is passed per call rather than captured, because the three
-    // session-keyed states can fire BEFORE a project has been resolved at all —
-    // `unsupported_runtime` fires before anything else runs. Only
-    // `capture_confirmed` needs one, and only it supplies one.
-    const notice = (state, repoKey = null, rejected, endsAt, cloneKey, account) => 
+    const notice = (state, rejected, endsAt, cloneKey, account) => 
     // Antigravity reads a hook's output as instructions of its own and shows the person none of ours. Silent, and nothing is claimed (`status` says it).
     ctx.agentId === "antigravity" ? null : renderNotice({
         home: ctx.home,
         sessionId: input.sessionId,
         nodeVersion: ctx.nodeVersion,
-        repoKey,
         ...(cloneKey === undefined ? {} : { cloneKey }),
         // State 1 names the channel's `connect` (the same rule as state 2's `auth`): a plugin-only machine has no `vibecommit` on PATH.
         ...(state === "not_connected"
@@ -568,29 +557,20 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
         // `fatal`: a hook that stays silent about a revoked credential captures nothing forever. QUIET DURING ROTATION (`11A`): only about the credential this
         // hook is about to use; if `auth` has replaced the one the worker was rejected with, there is nothing to tell the user.
         if (status?.rejected !== undefined && status.rejected.fingerprint === credentialFingerprint(load.credential)) {
-            return notice("credential_revoked", null, load.credential);
+            return notice("credential_revoked", load.credential);
         }
         // `CR-234d` (12A): the worker remembered where the credential stands in the SIDECAR; from 14 days before the end, say so once per machine per day.
-        // It outranks the positive message: that one repeats daily, this one is the only way a person learns capture will stop.
+        // This is the only way a person learns that capture will stop.
         const endsAt = endingSoon(metaFor(ctx.home, credentialFingerprint(load.credential)), firedAt);
         if (endsAt !== null) {
-            const ending = notice("credential_ending", null, load.credential, endsAt);
+            const ending = notice("credential_ending", load.credential, endsAt);
             if (ending !== null)
                 return ending;
         }
         if (firstStop?.state != null) {
-            const install = notice(firstStop.state, null, undefined, undefined, firstStop.cloneKey);
+            const install = notice(firstStop.state, undefined, undefined, firstStop.cloneKey);
             if (install !== null)
                 return install;
-        }
-        // `capture_confirmed`: one turn later, and only on a hook of the session the outcome NAMES, still claimed once per (repo, day). The copy says
-        // "captured this session", so showing it in another session, possibly in a declined repo, would be false and would use up the claim.
-        // ⛔ AND NEVER FOR A SESSION THAT LOST BYTES, however well its later turns went: an outcome speaks for one firing, and the next worker's list starts empty,
-        // so the session's ledgers are asked.
-        const stem = sessionFileStem(input.sessionId);
-        const delivered = turnEndAllowed && keys !== null && status !== null && status.outcomes.some((o) => o.session === stem && o.class === "done:delivered");
-        if (delivered && !sessionLostBytes(ctx.home, input.sessionId)) {
-            return notice("capture_confirmed", keys.worktree);
         }
         return null;
     })();
