@@ -2,6 +2,21 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.22]
+
+### Changed
+
+- **The bundled client is capture 0.29.2. `vibecommit finalize` closes a session only when the work of all its sub-agents is uploaded.**
+  Before, it uploaded at most eight of their files and then closed the last turn. The rest was uploaded later and shown in no turn.
+- When a sub-agent's file can't be read or uploaded, or is still being written, `finalize` leaves the session open and says what to do. It
+  names the file where it can tell which one it is.
+- `vibecommit backfill` no longer counts a Codex sub-agent as uploaded when only a part of its work went. The next run sends the rest.
+- With the npm package, a command that a current version of Codex runs counts for the repository it started in, if it stayed there. Until now
+  it counted for none, so the commits Codex looked at, the pull requests it reviewed and the files it read were missing. This holds for new
+  uploads. A file read by a relative path still isn't recorded.
+- With the npm package, `vibecommit status` says that Pi isn't set up yet when it never was. Before, it said that Pi's hooks need an update.
+- If the npm package is installed on the same computer, update it too.
+
 ## [1.1.21]
 
 ### Changed
