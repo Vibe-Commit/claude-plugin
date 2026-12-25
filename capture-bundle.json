@@ -19,16 +19,16 @@
   ],
   "capture": {
     "repo": "Vibe-Commit/vibecommit-capture",
-    "commit": "5311447040ece95366ce7332ec3f2b015925f44d",
+    "commit": "1b2f1261a5bac31b11dda04fae5c10a8c297d485",
     "npmPackage": "@vibe-commit/capture",
-    "npmVersion": "0.28.1"
+    "npmVersion": "0.28.2"
   },
   "bundle": {
     "root": "bin",
     "algorithm": "sha256",
-    "digest": "e69fc43d9f34378fad2fae6e05ceeccba2157ebd0b1274a5d641b2043e3e5bd5",
+    "digest": "3258cb54416caa8d95831a180e412c5613533b4a51781c1ad7963c349697adf5",
     "fileCount": 203,
-    "byteCount": 3464984,
+    "byteCount": 3457343,
     "files": {
       "account_not_here.js": "c53aa1f6f1bc6734db8c2c377f9fafc83903973a201fc421b203e193287452de",
       "agent_hooks.js": "0639832f095e01f3439bdc1e7bc88d82ced5ae8b458c19a819398fa6d5687a70",
@@ -65,7 +65,7 @@
       "commands/browser_credential.js": "4acd6032e1ce7c91c0fce041a3c383e7f0fb74d740b496e9063939d9247c9742",
       "commands/connect.js": "d4d484b5d9d74277adb323a7c4ca90bf037d8ad3fb1dee2ffc2df3bf29cc56c0",
       "commands/connect_account.js": "ffd0efc85dbf70ef6619bb8a78446bf956e6e45a0408a9440ddeb98fa026771e",
-      "commands/connect_picker.js": "8672cf9d13653485712ce883c3643aeba8ead730c107a7979904b8194fe2ef87",
+      "commands/connect_picker.js": "a8e26a38283d8f49b289fbe5387b7b25c615a1579f77265bd6f7e27d8002de78",
       "commands/connect_retry.js": "7267659f3df78a64b35b05d23a884f4a3928a343d716ed9d246966697dae5cbf",
       "commands/context.js": "fd45422c236dd3a18575dac2b333539be97421c296642a96dcbb8a0a221179ac",
       "commands/credential_problem.js": "d6516dd560de6cc11e819a3815dda35d6cedf8aef8390129f6e363fc060c14c7",
@@ -110,7 +110,7 @@
       "copy/mcp.js": "5ac356053555053a2c1115ebd46714bd9dcf72b4b827f6dead2be757e89da373",
       "copy/resume.js": "204f9f45cbaa6ba4b392f25402a18e6c80657474981457ca8a69abc9005e3a25",
       "copy/sign_in.js": "e20bf771b245d6c448141620bbd6bb4e7f74c7e44f17ab3ce36ff7e12a87e8ec",
-      "copy/strings.js": "24656c32f3fe631c593213479913d312e9cc523648a1722d0cecc1bf30123344",
+      "copy/strings.js": "5999ae8f03e5876cc2e46ad05ca0d3844a559477b81062a14b35aa1e8b346c3f",
       "copy/time.js": "01ea725f5d575d3d7833d49346d4969a70ba19cef1fa728b01001af228358133",
       "credential.js": "978bfa81b7ac428c7b536ab7654c254453a874ccacdf16ebb48b0455e7c1a258",
       "credential_meta.js": "9a115afca8406d732ed42544bda2f0ebe259de1421214f6d123e116dbea774c1",
@@ -132,13 +132,13 @@
       "header_safety.js": "d43aa55e711d2969602cf131d82b5c18fe4983e83d0b152c63665b9770ff12b7",
       "history_tools.js": "4c91becc38c0d0b4a64215e4f80fb329ab8fb3ddf0e9f40623f06b123af24696",
       "hooks/cursor_stamp.js": "c1007d6423af8664c30ab706ed9b26ffee5b7fac980be57ab382b3cabe4761cf",
-      "hooks/entry.js": "ba9189ee2748963898d7a391000f087889305436e2d6fd3dbabfdb7eaaa38f80",
+      "hooks/entry.js": "fe6af7ed44ba28408aff1a71f5c43162be7b86d9d7830a99c543e55b9d085591",
       "hooks/fire_lock.js": "8be614a00bc68427ac61e02057a65e7bec88463c2b2ae7cc31d4c8fa23377f0d",
       "hooks/post_commit.js": "fd7ab749b3be3277f186b92cfbf2b584d76bb984ee53714b50bf3a174ff2a0d2",
       "hooks/post_rewrite.js": "142987ca6a93b59335d5d17025a9f8a5c63842997f6a891c33db6611431bd36f",
       "hooks/session_end.js": "433f7f6201689c53d2ef82822bca3eebab008ba7731a13589592985318f47580",
       "hooks/session_grants.js": "f7dc2574b6160f8ffbe2485d8272ad79462d5ccf1c761f496f6bc716571e85b5",
-      "hooks/session_start.js": "1ebf5a89431a0c637b7bac8006a2f3ffe5698ee3b80b48e161b2cab86426875b",
+      "hooks/session_start.js": "4d482960a2bf5dc53b71416ef1db47043cef65d4205fc981b44266ab3b889558",
       "hooks/stamp.js": "a956efbc6a1067f27776b1ecd285d9b24b3cc03dc24a37c0bb90ee5b96e588a8",
       "identity.js": "8c03eecc321b439b46cf7e5e621360ad6c38dcdab920da62dace3835d2e35117",
       "index.js": "64f38f0e188b9854f93c53ada754f8247e8f43e8a64787f4524022ed101b7c54",
@@ -179,7 +179,7 @@
       "oauth/ssh_signin.js": "c13ca909b3f50399927f27ec676589d7577ad52fed89e12a0b0f315b5763b7bc",
       "oauth/token.js": "9d567ccf0dd0afe77a2e73e2bedef47a211aabe7cfe12f5581428295dedeb75a",
       "oauth/whoami.js": "0cce3bb7010da0f147b162ca8f1f7554e0684ba5fe7a9c1efa0bf52d25448953",
-      "paths.js": "86c9d5203f61254ecf907ad1ef84ce76602aff356da3a449304d2907f5a3833a",
+      "paths.js": "60ab666e807bd3b1f8d5f907c5c6c96041507936f4b92b6b33d23cfb45d18e73",
       "pending_bound.js": "56228bc5b36675a9571296d7d8d15791b15a2bc7281a89da5a1cdff308fe9de9",
       "pending_prune.js": "d716590904d25aa488158579998971d1ec2dd7a957ddf3e41c3fa5a50ce1b3cd",
       "pending_revoke.js": "f00f55b5a2fa250681ebb0e9117318769fd92d19aef7ec4468d389952da4c19c",
@@ -216,9 +216,9 @@
       "spawn_budget.js": "4d62d6c5fe0c876117c45c838d1871aae986a8ae31a215bee5860b7d2c6c3cc6",
       "spool.js": "57b0af80f6821c1d48564225d7e3365fea9f8f07e4156e6d455ca0621b71ded4",
       "spool_union.js": "744c82a0419386c4f47d431ca157d25688b5e6bf665fb920c4921df9521c6448",
-      "state.js": "8a11a3ceb8a652079927c4b97d77038f3efbd4020c0230449c43358759dd2cab",
+      "state.js": "26b9fbff7464c0aacd96e4b576f430c8802509d0d993899b12a6baf0e84fea36",
       "stdin.js": "dc11c7f4597554acb0a8c3bc8e7d790691900ed47fb47a662d8b957dadb6ea73",
-      "system_message.js": "a9e3eed5cff08f779c4252849ba996d7139d1c7d44fe0eb42d2e83471923fec4",
+      "system_message.js": "ae013bb82297657e10188a3e904c49d6df8a605ebfae52482d1b1edfb1a5c761",
       "temp_roots.js": "8bb5a8cb49cf5181c3a48d678a25d07344fbe83d41582556ecace00057e48a25",
       "term.js": "d3fe201387f4e2245dcb780f246517ab414b1a97a4d81c1b081035dca4ef4471",
       "terminal.js": "9fd77828d2b8f399a3b5fb6db1b89fd48ba1c7d10473343ca4a4a557b45d0754",
@@ -232,7 +232,7 @@
       "verb_help.js": "52d38e61546855b496d243b45c0817d3c850280a68897eef40fe151540028c39",
       "verb_start.js": "14ed68677a67ef4b6073cc34e32d9aa954c730f336bd161a4817ce8d6859ab8c",
       "verbs.js": "baef09977478c92588b8cd163b0ef23593756801ef33d546b52a1a91bb20522b",
-      "version.js": "a4e2c6569d09efa1e0e6bab573746fd1ee644990e614afdd536c69699541c1b7"
+      "version.js": "e92289f833057732fb411ac9e318ef462c6d835e231bb5de106f91d9fc2e88ce"
     }
   }
 }

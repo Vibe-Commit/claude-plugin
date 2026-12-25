@@ -35,12 +35,12 @@
  * resync — so this is left unlocked rather than paying for a lockfile on the
  * hook's wall-clock budget.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { liveAtOf } from "./firing.js";
 import { pendingFileExpired } from "./pending_prune.js";
-import { repoSessionsDir, sessionFileStem, sessionStatePath, stateDir } from "./paths.js";
+import { repoSessionsDir, sessionStatePath, stateDir } from "./paths.js";
 import { DRAIN_IDLE_MS, EMPTY_FILE_STATE, markUnreachable, REFUSAL_TRIES } from "./policy.js";
 import { MAX_PENDING_SHAS, SESSION_LIVE_WINDOW_MS, WIRE_RUNGS, noteRepoKey, readInferred, readRewrites, readSpool, wellFormedCommitLines } from "./spool.js";
 export const EMPTY_SESSION_STATE = {
@@ -212,25 +212,6 @@ export function writtenOffForRepo(home, repoKey) {
 /** The holes in ONE ledger of one session, across its streams. An absent ledger has none. */
 export function gapsOf(home, key) {
     return Object.values(loadSessionState(home, key).files).reduce((sum, file) => sum + file.gapCount, 0);
-}
-/**
- * Did ANY ledger of this session give bytes up, in whatever repository or folder? Asked before the hook says "captured this session", so every doubt is a yes: a
- * ledger that is there and cannot be read counts. ⛔ Every ledger on the machine is looked for, not the ones the target record names: a session that goes on in
- * a second transcript file starts a fresh record (`resolveTargets`), and the loss is in the ledger of the first.
- */
-export function sessionLostBytes(home, sessionId) {
-    const root = join(stateDir(home), "sessions");
-    if (!existsSync(root))
-        return false;
-    try {
-        return readdirSync(root)
-            .map((repo) => join(root, repo, `${sessionFileStem(sessionId)}.json`))
-            .filter((path) => existsSync(path))
-            .some((path) => Object.values(parseSessionState(JSON.parse(readFileSync(path, "utf8"))).files).some((file) => file.gapCount > 0));
-    }
-    catch {
-        return true;
-    }
 }
 /**
  * `writtenOffForRepo` for the whole machine: the `status` that is not about a repository, and the only one that can show what a FOLDER lost. Each
