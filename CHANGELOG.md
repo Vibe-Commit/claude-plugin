@@ -2,6 +2,15 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.19]
+
+### Changed
+
+- **The bundled client is capture 0.28.2. A successful capture no longer shows a line in the agent.** Until now "VibeCommit captured this
+  session." appeared once a day in each repository. `vibecommit status` shows when the server last acknowledged an upload.
+- The notices about a problem stay: a computer that isn't connected, and a credential that is refused or about to end.
+- If the npm package is installed on the same computer, update it too.
+
 ## [1.1.18]
 
 ### Changed
