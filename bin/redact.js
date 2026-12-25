@@ -525,14 +525,17 @@ span) {
             return piLine(line, record, rules.pi, { rules, scope, span, outside });
         if (span !== undefined) {
             noteConversationCalls(record, rules, span);
-            noteStep(record, rules, span, outside);
+            noteStep(record, rules, span, outside, scope?.commitElsewhere);
         }
     }
     const files = record === null ? [] : (scope?.namedFiles?.(record) ?? []);
     // A record that can't be judged is sent and labelled, as every record whose place isn't known. ⛔ Only the judgement: a failure of what stays out holds the span.
     let elsewhere = true;
+    let placed = {};
     try {
         elsewhere = ranElsewhere(parsed, files, { rules, scope, span, outside });
+        if (record !== null && scope?.placed?.(record) === true)
+            placed = { placed: true };
     }
     catch {
         // labelled
@@ -551,12 +554,12 @@ span) {
     };
     const whole = blank(parsed, files, ctx);
     if (ctx.redacted === 0 && !whole)
-        return { line, redacted: 0, elsewhere };
+        return { line, redacted: 0, elsewhere, ...placed };
     // Padding is exact only when the rest of the line re-serialises to its own bytes; otherwise the line goes whole.
     const out = whole || JSON.stringify(JSON.parse(line)) !== line ? null : JSON.stringify(parsed);
     if (out === null || Buffer.byteLength(out) !== Buffer.byteLength(line))
         return { line: withheldLine(line), redacted: 1, elsewhere };
-    return { line: out, redacted: ctx.redacted, elsewhere };
+    return { line: out, redacted: ctx.redacted, elsewhere, ...placed };
 }
 /** RULES A AND B on one record, whatever the judgement said. True: the line has to be blanked whole (a KEY in it is data). */
 function blank(parsed, files, ctx) {
@@ -576,9 +579,14 @@ function blank(parsed, files, ctx) {
 /** THE JUDGEMENT on one record. It changes nothing. */
 function ranElsewhere(parsed, files, { rules, scope, span, outside }) {
     if (isPlainObject(parsed)) {
+        if (scope?.ownEdit?.(parsed) === true)
+            return false;
         // R17: it ran in another work tree. C48 (11): its call names a file outside this one.
         if (scope?.foreignRecord?.(parsed) === true || files.some(outside))
             return true;
+        // A patch's event whose files are all here ran here, whatever else is known of the session.
+        if (scope?.placed?.(parsed) === true)
+            return false;
         // C27: it doesn't say where it ran, in a session that worked in several repositories.
         const unplaced = scope?.multi === true ? (rules.aggregate?.(parsed) ?? null) : null;
         if (unplaced !== null)
@@ -613,7 +621,7 @@ function ranElsewhere(parsed, files, { rules, scope, span, outside }) {
     return ctx.redacted > 0;
 }
 /** The calls the server credits by their path alone (`EDIT_TOOLS` in its `file_attribution.ts`): one outside counts from elsewhere also when it writes nothing. An outside read has no credit to lose. */
-const WRITES = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+export const WRITES = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 /** Rule B in a Pi file: the lines nobody is shown. Pi's own prompt is a `message` line like the person's, and a compaction holds a second copy of it. */
 const PI_EMPTIED = new Set(["compaction", "branch_summary", "custom", "context_edit"]);
 /** What stays of them, for the server to keep the session's lines in order. */
@@ -627,7 +635,9 @@ const PI_TYPED_KEYS = new Set(["role", "command", "exitCode", "cancelled", "trun
  */
 function piLine(line, record, pi, { rules, scope, span, outside }) {
     const call = pi.answered(record, span?.at ?? 0);
-    const elsewhere = call !== null && (call.unknown === true || call.conversation === true || call.places.some((place) => outsidePi(place, scope, outside)));
+    // a command nobody can read counts where it began, unless the session worked in several repositories
+    const untold = call !== null && (call.unknown === true || (call.unread === true && scope?.multi === true));
+    const elsewhere = call !== null && (untold || call.conversation === true || call.places.some((place) => outsidePi(place, scope, outside)));
     const whole = piWhole(line, record, call);
     if (whole !== null)
         return { line: whole, redacted: 1, elsewhere };
@@ -786,6 +796,7 @@ retold = false) {
     const NEWLINE = 0x0a;
     const out = [];
     const elsewhere = [];
+    const placed = [];
     let redacted = 0;
     for (let start = 0, line = 0; start <= span.length; line += 1) {
         const newline = span.indexOf(NEWLINE, start);
@@ -799,8 +810,11 @@ retold = false) {
             redacted += result.redacted;
             // A cut character decodes to U+FFFD, which can be as long as it was. ⛔ Such a line is read like any other, since it can hold the call that opens a recorded
             // conversation; only its place can't be told.
-            if (result.elsewhere || (text.includes("\ufffd") && !Buffer.from(text).equals(segment)))
+            const cut = text.includes("\ufffd") && !Buffer.from(text).equals(segment);
+            if (result.elsewhere || cut)
                 elsewhere.push(line);
+            if (result.placed === true && !cut)
+                placed.push(line);
             out.push(result.line === text ? segment : Buffer.from(result.line, "utf8"));
         }
         else {
@@ -816,7 +830,7 @@ retold = false) {
     // The server's offsets rest on this, so it is checked here too. A failure is a failed read (`readSpan`): held, never sent as it was.
     if (bytes.length !== span.length)
         throw new Error("a redacted span changed its length");
-    return { bytes, redacted, elsewhere };
+    return { bytes, redacted, elsewhere, placed };
 }
 /**
  * C27: does `node` hold a string whose KEY PATH is not in `allowed`? A path is the object keys from the root joined by `.`, with a key that is not an
@@ -883,7 +897,7 @@ function withholdStructuredCopy(node, ctx) {
         withholdResultLeavesExcept(node.toolUseResult, ctx, ctx.rules.pathKeys);
 }
 /** `callsByPosition`: note what the calls of a step name. A step number that comes again (a rewind) replaces what was waiting. */
-function noteStep(record, rules, span, outside) {
+function noteStep(record, rules, span, outside, commitElsewhere) {
     if (rules.callsByPosition !== true || typeof record.step_index !== "number" || !Array.isArray(record.tool_calls))
         return;
     const skip = callSkipKeys(rules.contentKeys);
@@ -892,7 +906,9 @@ function noteStep(record, rules, span, outside) {
         calls: record.tool_calls.map((call) => {
             // RU2 too: a call that names the folder `vibecommit read` writes to brings back somebody's recorded conversation.
             const conversation = namesOutside(call, { rules, outside: conversationFile }) || inputNamesConversationFolder(call, skip, rules.nestedJsonKeys);
-            return { conversation, elsewhere: conversation || namesOutside(call, { rules, outside }) };
+            const args = isPlainObject(call) && call.name === "run_command" && isPlainObject(call.args) ? call.args : {};
+            const commits = typeof args.CommandLine === "string" && commitElsewhere?.(args.CommandLine, typeof args.Cwd === "string" ? args.Cwd : null) === true;
+            return { conversation, elsewhere: conversation || commits || namesOutside(call, { rules, outside }) };
         }),
     };
 }

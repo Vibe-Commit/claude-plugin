@@ -52,7 +52,7 @@ import { fileState, loadSessionState, saveSessionState, withFileState } from "..
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor, } from "../agents/registry.js";
 import { antigravityHookInput } from "../agents/antigravity.js";
 import { UNKNOWN_AGENT_ID } from "../agents/types.js";
-import { FIRING_VERSION, PI_FIRING_VERSION, MAX_FIRING_SUB_FILES, capRoots, recordFiring, liveAtOf, liveStampKeys, stampLive } from "../firing.js";
+import { FIRING_VERSION, MAX_FIRING_SUB_FILES, capRoots, recordFiring, liveAtOf, liveStampKeys, stampLive } from "../firing.js";
 import { uploadIdentity } from "../upload_account.js";
 import { readUploaderStatus } from "../uploader_status.js";
 import { uploaderAlive } from "./fire_lock.js";
@@ -524,7 +524,7 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     // `slug` only when step 3 got a REAL one, never the `local:` fallback: what the worker passes the resolver becomes a target's sticky identity.
     const turnEndSlug = keys !== null && slugOf !== null ? slugOf() : null;
     const firing = {
-        v: ctx.agentId === "pi" ? PI_FIRING_VERSION : FIRING_VERSION,
+        v: FIRING_VERSION,
         at: firedAt,
         sid: input.sessionId,
         event: input.eventName,
@@ -1460,14 +1460,15 @@ streamKey) {
         // C42: a read that reaches past the scan cursor first observes whatever lies between the observed bytes and its start, then each record as it is cut.
         if (spec !== undefined)
             isolation?.past?.begin(spec, path, fileKey, from, to, over.held);
-        const scope = isolation === undefined || spec === undefined ? undefined : redactionScopeFor(isolation, spec.cwdKeys, { fileKey, trackCalls: spec.trackCalls === true, codex: spec.codexFolders === true });
+        const scope = isolation === undefined || spec === undefined ? undefined : redactionScopeFor(isolation, spec.cwdKeys, { fileKey, trackCalls: spec.trackCalls === true, codex: spec.codexFolders === true, ...(spec.shell === undefined ? {} : { shell: spec.shell }) });
         const redacted = redactSpan(raw, projectRoots, rules, scope, start, planFolders(home, env), over.retold);
         isolation?.past?.end(fileKey, to);
         // The label line counts the lines of what is SENT, so the lines read again before it are left out of the count.
         let before = 0;
         for (let at = raw.indexOf(0x0a); at !== -1 && at < from - start; at = raw.indexOf(0x0a, at + 1))
             before += 1;
-        const label = elsewhereLine(redacted.elsewhere.map((line) => line - before).filter((line) => line >= 0));
+        const inSent = (lines) => lines.map((line) => line - before).filter((line) => line >= 0);
+        const label = elsewhereLine(inSent(redacted.elsewhere), inSent(redacted.placed));
         const sent = overwriteSecretsInSpan(redacted.bytes.subarray(from - start));
         const body = zstdCompressSync(label === null ? sent : Buffer.concat([sent, label]));
         if (label !== null)

@@ -24,22 +24,18 @@ import { dirname, isAbsolute } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionLivePath, targetsDir } from "./paths.js";
 /**
- * The line format this build writes; it reads every version up to `NEWEST_FIRING_VERSION`. A reader sees a NEWER `v` as a stop sign, never as garbage (§3.14).
+ * The line format this build writes; it reads every version up to it. A reader sees a NEWER `v` as a stop sign, never as garbage (§3.14).
  *
- * 2 and 3 have the fields of 1. A worker of an older build can outlive the update by up to an hour, so each says what the line needs of its worker, and one
+ * 2 to 5 have the fields of 1. A worker of an older build can outlive the update by up to an hour, so each says what the line needs of its worker, and one
  * that doesn't know it stops there:
  *  - 2 (0.26.0): it knows which part of a continued session is not sent (`resume/carried_over.ts`). An older one would send that part.
  *  - 3 (0.27.0): it sends what happened in other places too, with a label, and overwrites more kinds of secrets. What an older one blanks is lost to the
  *    record for good, and it would send those secrets. ⛔ A version that goes back to blanking keeps 3.
+ *  - 4 (0.28.0, only on lines of a Pi session): it knows Pi. One that doesn't would find no agent for the file and throw the turn away.
+ *  - 5 (0.29.0): it asks a commit in which folder it was made, and says which of Codex's file changes it could place. An older one sends another repository's
+ *    commit without its label, and that can't be put right later.
  */
-export const FIRING_VERSION = 3;
-/**
- * What a line of a Pi session carries: 4. The npm package and the plugin share one queue, and a worker of a build that doesn't know Pi would take such a line,
- * find no agent for its file and throw the turn away. It stops there instead. Every other agent's lines keep `FIRING_VERSION`, so that worker still takes
- * those. ⛔ A later version of either is higher than both.
- */
-export const PI_FIRING_VERSION = 4;
-export const NEWEST_FIRING_VERSION = PI_FIRING_VERSION;
+export const FIRING_VERSION = 5;
 /** A line longer than this is not written: a firing is ~300 bytes, and one `O_APPEND` write of a small buffer is what keeps hooks lock-free. */
 export const MAX_FIRING_BYTES = 32 * 1024;
 /** After this many uncaught throws on one firing, the worker skips it. A firing only sets an EOF, so the next one still covers its bytes. */
@@ -222,7 +218,7 @@ function parseFiring(text, stem) {
     const o = raw;
     if (typeof o.v !== "number" || !Number.isInteger(o.v) || o.v < 1)
         return null;
-    if (o.v > NEWEST_FIRING_VERSION)
+    if (o.v > FIRING_VERSION)
         return "newer";
     const str = (x) => typeof x === "string" && x !== "";
     if (typeof o.at !== "number" || !Number.isFinite(o.at) || o.at <= 0)

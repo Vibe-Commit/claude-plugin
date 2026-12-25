@@ -3,8 +3,9 @@
  * the repositories a session worked in (`session_targets.ts`) takes its places from it.
  *
  *   - `read`, `write` and `edit` ran where their file is; `ls`, `find` and `grep` where they looked. A path is read as Pi reads it.
- *   - A shell command ran in the session's folder, or in the folder of a plain `cd <folder>` at its start. With any other way to change folder in it (a second
- *     `cd`, `git -C`, another shell, a script), or with a prefix in Pi's settings, which Pi doesn't record, NOBODY CAN TELL.
+ *   - A shell command ran in the folder that `command_folder.ts` tells. One that points to another place, nobody can tell where. One that goes through something
+ *     we can't read (a script, another shell), or has a prefix in Pi's settings, which Pi doesn't record, nearly always ran in the session's folder: it counts as
+ *     run there, but only in a session that worked in no other repository.
  *   - A script (`codemode`) can call any of these, so nobody can tell either.
  *   - Any other tool names no place we know of.
  *
@@ -12,11 +13,12 @@
  * count their calls anew in every message, so a call looked up by its id alone can be another one, in another repository.
  */
 import { closeSync, constants, openSync, readFileSync, statSync } from "node:fs";
-import { basename, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, isAbsolute, join } from "node:path";
 import { callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, isToolNamed, namesConversationFolder, programNamesConversationFolder, programReachesConversationFolder, programResumesSession } from "../conversation_files.js";
+import { commandPlace, piPath } from "../command_folder.js";
 import { piAgentDir } from "../paths.js";
 import { linesWith, linesWithBefore, parsedLine } from "../session_lines.js";
+import { workTreeRootOf } from "../work_tree.js";
 import { readPiSession } from "./pi_file.js";
 const FILE_TOOLS = new Set(["read", "write", "edit"]);
 const SEARCH_TOOLS = new Set(["ls", "find", "grep"]);
@@ -34,56 +36,6 @@ const isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const objects = (v) => (Array.isArray(v) ? v.filter(isObj) : []);
 /** The message of a line, when it is of this role. */
 export const piMessage = (record, role) => record.type === "message" && isObj(record.message) && record.message.role === role ? record.message : null;
-/** `cd <folder>` and then something, the folder as one plain word. The quotes (`\x22`, `\x27`, `\x60`) are escapes for the source checks, which count them. */
-const LEADING_CD = /^\s*cd\s+(?:\x27([^\x27\n]+)\x27|\x22([^\x22$\x60\\\n]+)\x22|([^\s\x27\x22$\x60\\;&|<>(){}*?[\]!#-][^\s\x27\x22$\x60\\;&|<>(){}*?[\]!]*))[ \t]*(?:&&|;|\n)/;
-/** What else in a command can put it, or git, into another folder. ⛔ Each one reads a text of any length in one pass. */
-const MOVES = [
-    /(?:^|[^\w./-])(?:cd|chdir|pushd|popd|eval|source|exec|env|xargs|parallel|foreach|sudo|su|ssh|docker|podman|sh|bash|zsh|dash|ksh|fish|pwsh|powershell)(?![\w./=-])/,
-    /(?:^|[;&|(\n])[ \t]*\.\s/,
-    /\S\.(?:sh|bash|zsh|command)\b/,
-    /--git-dir|--work-tree|\bGIT_DIR\b|\bGIT_WORK_TREE\b|\bGIT_COMMON_DIR\b|core\.worktree/i,
-];
-/**
- * Words in plain quotes behind a command, such as a commit's message: what they say moves nothing. ⛔ Several words: one alone can be a program or a folder. And
- * the closing quote has to end them: a mark that is no pair, in a comment, must not swallow the commands up to the next one.
- */
-const QUOTED_WORDS = /(?<=[^\s;&|({][ \t]|=)(?:\x27[^\x27\s]*\s[^\x27]*\x27|\x22[^\x22$\x60\\\s]*\s[^\x22$\x60\\]*\x22)(?=[\s;&|)]|$)/g;
-/** `git -C`, wherever the two stand. A `-C` alone is another program's (`grep -C 3`). */
-const movesGit = (command) => /\s-C/.test(command) && /\bgit\b/.test(command);
-const isFolder = (path) => statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
-/** A path as Pi reads it: `~` is the home folder, `file://` is decoded, and `@name` and a blank in front stay part of the name. Null: it names no place here. */
-function piPath(home, cwd, raw) {
-    if (typeof raw !== "string" || raw === "")
-        return null;
-    if (raw === "~" || raw.startsWith("~/"))
-        return join(home, raw.slice(2));
-    if (!raw.startsWith("file://"))
-        return resolve(cwd, raw);
-    try {
-        return resolve(cwd, fileURLToPath(raw));
-    }
-    catch {
-        return null;
-    }
-}
-/** The folder a command began in, or null when nobody can tell. */
-function shellFolder(home, cwd, command) {
-    if (typeof command !== "string")
-        return null;
-    const cd = LEADING_CD.exec(command);
-    const rest = (cd === null ? command : command.slice(cd[0].length)).replace(QUOTED_WORDS, "_");
-    if (movesGit(rest) || MOVES.some((way) => way.test(rest)))
-        return null;
-    if (cd === null)
-        return cwd;
-    // only an unquoted `~` is the home folder, and `~name` is somebody else's
-    const [word, plain] = [cd[1] ?? cd[2] ?? cd[3], cd[3] !== undefined];
-    if (plain && word.startsWith("~") && word !== "~" && !word.startsWith("~/"))
-        return null;
-    const folder = plain ? piPath(home, cwd, word.startsWith("file://") ? `./${word}` : word) : resolve(cwd, word);
-    // a `cd` that failed leaves the command where it was
-    return folder !== null && isFolder(folder) ? folder : null;
-}
 /** Whether Pi puts something before every shell command: its settings here, or the project's. ⛔ One that can't be read may. */
 function hasPrefix(home, env, cwd) {
     return [join(piAgentDir(home, env), "settings.json"), join(cwd, ".pi", "settings.json")].some((path) => {
@@ -107,6 +59,7 @@ export const NO_PI_FILE = {
 export function piCalls(home, env, path) {
     const cwd = readPiSession(path)?.cwd ?? null;
     const prefixed = cwd !== null && hasPrefix(home, env, cwd);
+    const roots = new Map();
     let last = null;
     const named = new Map();
     const asked = new Set();
@@ -148,13 +101,17 @@ export function piCalls(home, env, path) {
     const judge = (name, args) => {
         let place = null;
         let unknown = cwd === null;
+        let unread = false;
         if (cwd !== null) {
             if (FILE_TOOLS.has(name))
                 place = piPath(home, cwd, args.path);
             else if (SEARCH_TOOLS.has(name))
                 place = piPath(home, cwd, args.path ?? ".");
-            else if (SHELLS.has(name))
-                place = prefixed ? null : shellFolder(home, cwd, args.command);
+            else if (SHELLS.has(name) && typeof args.command === "string") {
+                const ran = commandPlace(args.command, cwd, home, (folder) => workTreeRootOf(folder, roots), prefixed);
+                unread = ran === "unread";
+                place = ran === "elsewhere" ? null : ran === "unread" ? cwd : ran.folder;
+            }
             unknown = place === null && (FILE_TOOLS.has(name) || SEARCH_TOOLS.has(name) || SHELLS.has(name) || name === SCRIPT);
         }
         const code = name === SCRIPT && typeof args.code === "string" ? args.code : "";
@@ -163,7 +120,7 @@ export function piCalls(home, env, path) {
             (place !== null && leadsToConversation(place)) ||
             (code !== "" && (programResumesSession(code) || programNamesConversationFolder(code) || programReachesConversationFolder(code, cwd))) ||
             namesOurAnswer(JSON.stringify(args));
-        return { places: place === null ? [] : [place], ...(unknown ? { unknown: true } : {}), ...(conversation ? { conversation: true } : {}) };
+        return { places: place === null ? [] : [place], ...(unknown ? { unknown: true } : {}), ...(unread ? { unread: true } : {}), ...(conversation ? { conversation: true } : {}) };
     };
     const callsOf = (record) => objects(piMessage(record, "assistant")?.content).flatMap((block) => block.type === "toolCall" ? [{ id: String(block.id), name: String(block.name), args: isObj(block.arguments) ? block.arguments : {} }] : []);
     const judged = (record) => {

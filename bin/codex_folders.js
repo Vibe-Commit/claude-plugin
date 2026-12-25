@@ -28,6 +28,7 @@ import { CALL_LOG_BUDGET_BYTES, DIR_OVERHEAD_BYTES, boundedId, boundedName, byte
 import { MAX_PATH_BYTES, joinRaw, pathTooLong } from "./physical_path.js";
 import { callReachesConversationFolder, inputNamesConversationFolder, programNamesConversationFolder, programReachesConversationFolder, programResumesSession, programStrings } from "./conversation_files.js";
 import { fileURLToPath } from "node:url";
+import { invokesGitCommit } from "./commit_command.js";
 /** The longest `file://` URL that can decode to a path of `MAX_PATH_BYTES`: every byte percent-encoded (3 characters), plus the scheme and a little slack. */
 const FILE_URL_MAX_CHARS = 3 * MAX_PATH_BYTES + 16;
 /** A folder given as a `file://` URL (a finished command item's `cwd`) or as a path, as a plain absolute path; null when it is neither. */
@@ -440,6 +441,14 @@ export const UNJUDGED_FILE = "\u0000unplaced";
  */
 export const CONVERSATION_FILE = "\u0000unjudged";
 const isMark = (file) => file === UNJUDGED_FILE || file === CONVERSATION_FILE;
+/**
+ * The marks of a shell command with a `git commit` in it that didn't run where the session was. They travel with the files as the two above do, and each copy reads
+ * them: `COMMIT_IN` and a folder is where it ran, `COMMIT_UNREAD` is one that nobody can read here. (One that points to another place is `UNJUDGED_FILE`.) A client
+ * from before them knows neither as a file of any tree, so it labels such a call everywhere.
+ */
+export const COMMIT_IN = "\u0000commit-in:";
+export const COMMIT_UNREAD = "\u0000commit-unread";
+const isCommitMark = (file) => file === COMMIT_UNREAD || file.startsWith(COMMIT_IN);
 // C75 (8): a call whose stored places (`paths` and `files`) alone pass the log budget is UNKNOWN (null), like one that names more than MAX_PLACED_FILES: it is never stored.
 const placed = (paths, files = [], inputFiles = []) => (bytesOf(paths) + bytesOf(files) > CALL_LOG_BUDGET_BYTES ? null : { paths, files, inputFiles });
 /**
@@ -1038,7 +1047,7 @@ export function lookupId(entry, position) {
     if (live.length === 0)
         return undefined;
     // A guard's mark (learned as a file, C59 (1)) is never a folder.
-    return { paths: live.map((learned) => learned.dir).filter((dir) => !isMark(dir)), files: live.filter((learned) => learned.file === true).map((learned) => learned.dir) };
+    return { paths: live.map((learned) => learned.dir).filter((dir) => !isMark(dir) && !isCommitMark(dir)), files: live.filter((learned) => learned.file === true).map((learned) => learned.dir) };
 }
 /** A set union that never silently slices: past the bound the list gains UNJUDGED_FILE. A mark is never sliced off. */
 function unionCapped(a, b) {
@@ -1114,6 +1123,36 @@ function learnInto(map, id, call, at) {
     map.bound(at);
     map.fit(at);
 }
+/** The command a record ran and the folder it began in, as the service reads them: an `exec_command` call, or the event of a finished command. Null for any other. */
+function commandOf(record, turn) {
+    const p = isObject(record.payload) ? record.payload : {};
+    let [command, cwd] = [null, turn];
+    if (record.type === "response_item" && p.type === "function_call" && p.name === "exec_command") {
+        const args = decodedArguments(p.arguments);
+        if (!isObject(args))
+            return null;
+        command = Array.isArray(args.cmd) ? args.cmd.join(" ") : args.cmd;
+        if (args.workdir !== undefined)
+            cwd = typeof args.workdir === "string" ? resolveFrom(args.workdir, turn) : null;
+    }
+    else if (record.type === "event_msg" && p.type === "item_completed" && isObject(p.item) && p.item.type === "CommandExecution" && Array.isArray(p.item.command)) {
+        command = p.item.command[2];
+        cwd = ownFolderOf(record) ?? null;
+    }
+    return typeof command === "string" ? { command, cwd } : null;
+}
+/** The mark of a command that commits, when it needs one. ⛔ The service links a commit by a call and its output, so the output gets the same one, through the call table. */
+function commitMarks(record, turn, shell) {
+    const ran = shell === undefined ? null : commandOf(record, turn);
+    if (ran === null || !invokesGitCommit(ran.command))
+        return [];
+    if (ran.cwd === null)
+        return [UNJUDGED_FILE]; // it names no folder: nobody can tell
+    const place = shell(ran.command, ran.cwd);
+    if (typeof place === "object")
+        return place.folder === ran.cwd ? [] : [COMMIT_IN + place.folder];
+    return [place === "unread" ? COMMIT_UNREAD : UNJUDGED_FILE];
+}
 const UNKNOWN = { unknown: true };
 /** UNKNOWN, carrying whatever named files could still be read (they are judged whether or not the folder is known). */
 function unknownWith(files, inputFiles = [], evidence = [], overflow = false) {
@@ -1138,16 +1177,32 @@ function unknownWith(files, inputFiles = [], evidence = [], overflow = false) {
 function guardFiles(record, env) {
     const call = callIdOf(record);
     if (call !== null)
-        return callGuard(record, ownFolderOf(record) ?? env.turnFolder(), env.cell);
+        return [...callGuard(record, ownFolderOf(record) ?? env.turnFolder(), env.cell), ...commitMarks(record, ownFolderOf(record) ?? env.turnFolder(), env.shell)];
     const output = outputIdOf(record);
     if (output !== null)
         return outputGuard(output, env);
-    return unmeasuredGuard(record, ownFolderOf(record) ?? env.turnFolder());
+    return [...unmeasuredGuard(record, ownFolderOf(record) ?? env.turnFolder()), ...commitMarks(record, null, env.shell)];
 }
 function addFiles(result, extra) {
     if (extra.length === 0)
         return result;
     return { ...result, files: [...new Set([...(result.files ?? []), ...extra])] };
+}
+/**
+ * Every file a patch changed, from Codex's own event for it (`FileChange`), whatever tool or program the patch came from; a moved file under both its paths.
+ * `null`: such an event whose files can't all be read. `undefined`: another record. MEASURED (26 events, 45 files, Codex 0.177): `changes` is keyed by the
+ * absolute path, and `move_path` is one too.
+ */
+export function fileChangePaths(record) {
+    if (record.type !== "event_msg" || !isObject(record.payload) || record.payload.type !== "item_completed")
+        return undefined;
+    const { item } = record.payload;
+    if (!isObject(item) || item.type !== "FileChange")
+        return undefined;
+    if (!isObject(item.changes))
+        return null;
+    const files = Object.entries(item.changes).flatMap(([path, change]) => [path, ...(isObject(change) && change.move_path !== undefined && change.move_path !== null ? [change.move_path] : [])]);
+    return files.length > 0 && files.every((file) => typeof file === "string" && isAbsolute(file) && !pathTooLong(file)) ? files : null;
 }
 /** The effective folder(s) of `record` (see the module note). The guard stage first, then the placement. */
 export function recordFolders(record, env) {
@@ -1179,11 +1234,15 @@ function placeRecord(record, env) {
     }
     if (record.type === "session_meta" || record.type === "turn_context")
         return own !== undefined && own !== null ? { dirs: [own] } : UNKNOWN;
+    // A patch's event names its files itself: they are its places, wherever the session runs.
+    const changed = fileChangePaths(record);
+    if (changed !== undefined)
+        return changed === null ? UNKNOWN : { dirs: changed, files: changed };
     // C50 (1): the files a record names (its call's files for an output, a review's) are judged whether or not it carries an own folder.
     const output = outputIdOf(record);
     if (output !== null) {
         // The marks are the guard's (`outputGuard`); the placement only needs the real files for the folders it reports.
-        const files = env.callFiles(output).filter((file) => !isMark(file));
+        const files = env.callFiles(output).filter((file) => !isMark(file) && !isCommitMark(file));
         if (own === null)
             return unknownWith(files);
         if (own !== undefined) {
@@ -1454,9 +1513,20 @@ function unmeasuredGuard(record, turn = null) {
     // RU2: a command event that names the conversation folder carries that command's output: blanked in every copy.
     if (codexEventNamesConversationFolder(record, turn))
         return [CONVERSATION_FILE];
-    if (record.type === "session_meta" || record.type === "turn_context" || takesTurnFolder(record))
+    if (record.type === "session_meta" || record.type === "turn_context" || takesTurnFolder(record) || Array.isArray(fileChangePaths(record)))
         return [];
     return (JSON.stringify(record) ?? "").includes(PATCH_BEGIN) ? [UNJUDGED_FILE] : [];
+}
+/**
+ * The decision on a commit nobody could read, made when its call is read and kept for its output: it counts as any other call in a session that runs inside one
+ * repository and knows no other, and everywhere else nobody can tell.
+ */
+export function settledCommit(call, oneRepository) {
+    if (call.files?.includes(COMMIT_UNREAD) !== true)
+        return call;
+    const { files, ...rest } = call;
+    const left = [...new Set(files.flatMap((file) => (file !== COMMIT_UNREAD ? [file] : oneRepository ? [] : [UNJUDGED_FILE])))];
+    return { ...rest, ...(left.length === 0 ? {} : { files: left }) };
 }
 /** C65 (2): the call of an output whose call is not known: placed nowhere, naming nothing. */
 const UNKNOWN_CALL = { tool: "", paths: [] };
@@ -1490,6 +1560,7 @@ export class CodexTracker {
     known;
     bounds;
     seen;
+    shell;
     turn;
     sessions;
     cells;
@@ -1504,10 +1575,11 @@ export class CodexTracker {
     /** The calls known from before this tracker started (the persisted table). */
     known, bounds, 
     /** C62 (3): has the checkpoint seen a call with this id (an entry, or one it dropped)? Exact membership: the sticky all-mark does not count. */
-    seen = () => false) {
+    seen = () => false, shell) {
         this.known = known;
         this.bounds = bounds;
         this.seen = seen;
+        this.shell = shell;
         this.turn = init.turn;
         this.sessions = new IdMap(init.sessions);
         this.cells = new IdMap(init.cells);
@@ -1520,7 +1592,7 @@ export class CodexTracker {
      * them), so they are shared too.
      */
     clone() {
-        const copy = new CodexTracker({ turn: this.turn, sessions: this.sessions, cells: this.cells, openCalls: this.open }, this.known, this.bounds, this.seen);
+        const copy = new CodexTracker({ turn: this.turn, sessions: this.sessions, cells: this.cells, openCalls: this.open }, this.known, this.bounds, this.seen, this.shell);
         for (const [id, info] of this.closed)
             copy.closed.set(id, info);
         for (const id of this.dropped)
@@ -1529,6 +1601,14 @@ export class CodexTracker {
             copy.droppedNamed.add(id);
         copy.droppedNamedAll = this.droppedNamedAll;
         return copy;
+    }
+    /** Decide a commit that nobody could read, for the call's output too (`settledCommit`). */
+    settleCommit(id, oneRepository) {
+        for (const table of [this.open, this.closed]) {
+            const info = table.get(id);
+            if (info?.files?.includes(COMMIT_UNREAD) === true)
+                table.set(id, settledCommit(info, oneRepository));
+        }
     }
     /** A call this tracker has seen, else one the persisted table knows; a dropped one is not known. */
     callInfo(id) {
@@ -1606,7 +1686,7 @@ export class CodexTracker {
             const tool = toolOf(record) ?? "";
             const paths = placed_ === null ? [] : own === undefined || own === null ? placed_.paths : [...new Set([...placed_.paths, own])];
             // C57: the guard stage (`callGuard`) runs for every call, placed or not; placement only adds to it.
-            const knownFiles = [...new Set([...(placed_ !== null ? placed_.files : (partial?.files ?? [])), ...callGuard(record, callCtx.turn, callCtx.cell)])];
+            const knownFiles = [...new Set([...(placed_ !== null ? placed_.files : (partial?.files ?? [])), ...callGuard(record, callCtx.turn, callCtx.cell), ...commitMarks(record, callCtx.turn, this.shell)])];
             const files = knownFiles.length > 0 ? knownFiles : undefined;
             const evidence = partial !== null && partial.evidence.length > 0 ? partial.evidence : undefined;
             const base = { tool, paths, ...(files === undefined ? {} : { files }), ...(evidence === undefined ? {} : { evidence }) };
