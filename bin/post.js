@@ -1287,6 +1287,10 @@ export function stickyBudget(mayContinue) {
  * ⛔ A 2xx never changes a delta's outcome, and a hook reads no body (eng-2 D2): the only body read is `connect`'s opt-in.
  */
 export async function deliver(ctx, eof, readBody, cutter) {
+    // from the first line: what is prepared before an upload takes time too, and the wait after a refusal counts from the answer
+    const clock = ctx.clock ?? Date.now;
+    const startedAt = clock();
+    const now = () => ctx.nowMs + clock() - startedAt;
     const key = { repoKey: ctx.repoKey, sessionId: ctx.sessionId };
     // asked once for the whole call: the loaded part is written before the agent opens the session, so it does not move under it
     let over;
@@ -1300,9 +1304,6 @@ export async function deliver(ctx, eof, readBody, cutter) {
     catch {
         return { kind: "nothing-to-send", why: "read-failed" };
     }
-    const clock = ctx.clock ?? Date.now;
-    const startedAt = clock();
-    const now = () => ctx.nowMs + clock() - startedAt;
     if (cutter === undefined)
         return deliverChunk(ctx, eof, readBody, undefined, over, now);
     let chunkCtx = ctx;

@@ -31,19 +31,23 @@ import { codexThreadIdOf } from "./agents/codex_cli.js";
 import { admitsTranscript, agentForTranscript, DIALECTS, dialectFor, transcriptRoots } from "./agents/registry.js";
 import { CALL_LOG_BUDGET_BYTES, DIR_OVERHEAD_BYTES, boundedId, bytesOf, storedBytes } from "./bounded_id.js";
 import { nearestExistingPhysical, pathTooLong, physicalPath } from "./physical_path.js";
+import { commandPlace } from "./command_folder.js";
+import { invokesGitCommit } from "./commit_command.js";
+import { workTreeRootOf } from "./work_tree.js";
 import { carriedOver } from "./resume/carried_over.js";
 import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
-import { ALL_UNKNOWN, CodexTracker, CONVERSATION_FILE, DROPPED_CALL, IdMap, UNJUDGED_FILE, boundedIdEntries, carriesNames, poisonRepeated, folderFromValue, lookupIn, placesIn, ownFoldersOf, recordFolders } from "./codex_folders.js";
+import { ALL_UNKNOWN, CodexTracker, CONVERSATION_FILE, COMMIT_IN, COMMIT_UNREAD, DROPPED_CALL, IdMap, fileChangePaths, settledCommit, UNJUDGED_FILE, boundedIdEntries, carriesNames, poisonRepeated, folderFromValue, lookupIn, placesIn, ownFoldersOf, recordFolders } from "./codex_folders.js";
 import { writeFileAtomic } from "./atomic_write.js";
 import { captureStanding, normalizeSlug } from "./consent.js";
 import { folderStandingOf } from "./folder_grants.js";
 import { strictRepoSlug } from "./git.js";
 import { announcedSubagentFileKey, isInside, isInsideAny, repoKeyDigest, sessionFileStem, sessionsRoot, sessionStatePath, sessionTargetsPath, subagentFileKey, subagentsDir, targetsDir, } from "./paths.js";
 import { confinementRoots, resolveProjectKeys } from "./project.js";
-import { rulesFor, rulesForTranscript } from "./redact.js";
+import { rulesFor, rulesForTranscript, WRITES } from "./redact.js";
 import { resolveCaps } from "./policy.js";
 import { fileState, loadSessionState } from "./state.js";
 import { MIN_SPAWN_TIMEOUT_MS, spawnTimeoutMs } from "./spawn_budget.js";
+export { workTreeRootOf };
 /** Bytes read per `read(2)`. */
 const SCAN_CHUNK_BYTES = 64 * 1024;
 /**
@@ -143,7 +147,7 @@ export function scanTranscriptKeys(path, start, end, spec, options = {}) {
         const callState = { overflow: false };
         const codexState = spec.codexFolders === true
             ? {
-                tracker: new CodexTracker({ turn: options.codex?.turn ?? null, sessions: options.codex?.sessions ?? [], cells: options.codex?.cells ?? [], openCalls: options.codex?.openCalls ?? [] }, options.codex?.calls ?? (() => undefined), CALL_BOUNDS, options.codex?.seen),
+                tracker: new CodexTracker({ turn: options.codex?.turn ?? null, sessions: options.codex?.sessions ?? [], cells: options.codex?.cells ?? [], openCalls: options.codex?.openCalls ?? [] }, options.codex?.calls ?? (() => undefined), CALL_BOUNDS, options.codex?.seen, spec.shell),
                 changes: [],
                 unknown: false,
                 skipped: undefined,
@@ -423,6 +427,10 @@ function noteCodex(record, calls, note) {
             for (const dir of [...step.open.paths, ...(step.open.evidence ?? [])])
                 note({ kind: "path", value: dir });
     }
+    // A file that a patch's event names leads to its repository, as one that Claude Code edits does. The `exec` program that made the patch names none.
+    if (note !== undefined)
+        for (const file of fileChangePaths(record) ?? [])
+            note({ kind: "path", value: file });
     if (step.close !== undefined)
         calls.closes.push({ id: step.close, at: calls.at });
     if (step.unknown)
@@ -433,6 +441,25 @@ function noteCodex(record, calls, note) {
     return step.open?.overflow === true || step.collapsed === true;
 }
 const NO_CONTENT_KEYS = new Set();
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+/** Where a Claude Code shell call with a `git commit` in it ran, or null: it is another call, or a folder in no repository, which says nothing (a work tree removed since). */
+function commitPlace(call, cwd, spec) {
+    const command = isObject(call.input) ? call.input.command : null;
+    if (spec.shell === undefined || call.name !== "Bash" || typeof command !== "string" || typeof cwd !== "string" || !invokesGitCommit(command))
+        return null;
+    const place = spec.shell(command, cwd);
+    return typeof place === "object" && workTreeRootOf(place.folder, new Map()) === null ? null : place;
+}
+/**
+ * The decision on a commit nobody could read, made when its call is read and kept for its result. It nearly always ran where the session is, so it counts there
+ * as any other call: in a session that runs inside one repository and knows no other. Everywhere else nobody can tell.
+ */
+const settleUnread = (call, oneRepository) => {
+    const { unread, ...rest } = call;
+    return unread !== true || oneRepository ? rest : { ...rest, incomplete: true, commit: true };
+};
+/** Whether these blocks of a Claude Code message are nothing but edits. */
+const holdsOnlyEdits = (blocks) => blocks.length > 0 && blocks.every((block) => isObject(block) && block.type === "tool_use" && typeof block.name === "string" && WRITES.has(block.name));
 /**
  * C40 (1): the calls of one Claude record. A `tool_use` block whose input holds a path key is OPENED with the paths it names; a `tool_result` block
  * CLOSES the call with its `tool_use_id`. A call that names no file is not recorded (its result is the stated residual).
@@ -450,6 +477,8 @@ note) {
     const blocks = message.content;
     if (!Array.isArray(blocks))
         return false;
+    const copy = record.type !== "assistant";
+    const edit = !copy && holdsOnlyEdits(blocks);
     for (const block of blocks) {
         if (block === null || typeof block !== "object")
             continue;
@@ -477,15 +506,21 @@ note) {
             const conversation = inputNamesConversationFolder(b.input, skip, spec.nestedJsonKeys, undefined, typeof b.name === "string" ? b.name : null) ||
                 callReachesConversationFolder(b.input, typeof record.cwd === "string" ? record.cwd : null, typeof b.name === "string" ? b.name : null);
             const refs = backgroundRefs(b.input, skip);
-            const incomplete = truncated || tooLong || overBudget || conversation;
+            const ran = copy ? null : commitPlace(b, record.cwd, spec);
+            if (ran !== null && typeof ran === "object")
+                paths.add(ran.folder);
+            const incomplete = truncated || tooLong || overBudget || conversation || ran === "elsewhere";
             // C44 (4): a call nested past the depth keeps whatever paths it showed, marked INCOMPLETE: its result is unknown, and the log is not overflowed for it.
-            if (paths.size > 0 || incomplete || all || refs.length > 0) {
+            if (paths.size > 0 || incomplete || all || ran !== null || refs.length > 0) {
                 calls.opens.push({
                     id: boundedId(b.id),
                     at: calls.at,
                     paths: [...paths],
                     ...(incomplete ? { incomplete: true } : {}),
                     ...(conversation ? { conversation: true } : {}),
+                    ...(edit && !incomplete ? { edit: true } : {}),
+                    ...(copy ? { copy: true } : {}),
+                    ...(ran === null ? {} : ran === "unread" ? { unread: true } : { commit: true }),
                     ...(refs.length > 0 ? { refs } : {}),
                 });
             }
@@ -898,12 +933,22 @@ export function evidenceSpecFor(home, env, transcriptPath) {
         nestedJsonKeys: rules.nestedJsonKeys,
         contentKeys: rules.contentKeys,
         // C40 (1): Claude's results can name no file (an image Read), so its calls are tracked; the other dialects are not scanned for evidence.
-        ...(matches.length === 1 && matches[0].redaction === "claude-code" ? { trackCalls: true } : {}),
+        ...(matches.length === 1 && matches[0].redaction === "claude-code" ? { trackCalls: true, shell: shellPlaces(home) } : {}),
         // Part (b): Codex records name their folder on few types; the scan keeps the turn-folder timeline and every call.
-        ...(matches.length === 1 && matches[0].redaction === "codex-cli" ? { trackCalls: true, codexFolders: true } : {}),
+        ...(matches.length === 1 && matches[0].redaction === "codex-cli" ? { trackCalls: true, codexFolders: true, shell: shellPlaces(home) } : {}),
+        ...(matches.length === 1 && matches[0].redaction === "antigravity" ? { shell: shellPlaces(home) } : {}),
         ...(rules.pi === undefined ? {} : { places: rules.pi.places }),
     };
 }
+const shellPlaces = (home) => {
+    const roots = new Map();
+    const rootOf = (folder) => workTreeRootOf(folder, roots);
+    return (command, cwd) => {
+        const place = commandPlace(command, cwd, home, rootOf);
+        // ⛔ Asked for commits only: one made in a folder that a `cd` led to and that is in no repository now was made in one that is gone.
+        return typeof place === "object" && rootOf(place.folder) === null && rootOf(cwd) !== null ? "elsewhere" : place;
+    };
+};
 /**
  * The nearest existing ancestor of `path`, physically resolved (`/tmp` and `/private/tmp` are one place; a deleted file maps up). C70: `..` is resolved AFTER the
  * links before it (`physicalPath`), as the kernel does, never lexically first.
@@ -923,46 +968,6 @@ function unresolvable(path, cache) {
     const verdict = isAbsolute(path) && nearestExisting(path) === null;
     cache?.set(path, verdict);
     return verdict;
-}
-/**
- * The work tree a place belongs to, found by `stat` alone (no spawn): the nearest ancestor holding `.git` (a directory, or
- * the file a linked worktree and a submodule have). ⛔ NEAREST WINS, so a nested repo beats its parent (Q4).
- */
-export function workTreeRootOf(path, cache) {
-    if (!isAbsolute(path))
-        return null;
-    const start = nearestExisting(path);
-    if (start === null)
-        return null;
-    const walked = [];
-    let dir = start;
-    try {
-        if (!statSync(start).isDirectory())
-            dir = dirname(start);
-    }
-    catch {
-        return null;
-    }
-    let found = null;
-    for (;;) {
-        const known = cache.get(dir);
-        if (known !== undefined) {
-            found = known;
-            break;
-        }
-        walked.push(dir);
-        if (existsSync(join(dir, ".git"))) {
-            found = dir;
-            break;
-        }
-        const parent = dirname(dir);
-        if (parent === dir)
-            break;
-        dir = parent;
-    }
-    for (const visited of walked)
-        cache.set(visited, found);
-    return found;
 }
 const idMaps = new WeakMap();
 function idMapsOf(log) {
@@ -1019,20 +1024,24 @@ function idEntriesBefore(entries, start) {
  * are open at a position (`openCallsAt`, `persistedCodexEnv`), a call table has no position of its own; `incomplete` is set only for a Claude call (a Codex scan
  * never marks it), and Claude calls do not go through the tracker.
  */
-function callInfoOf(entry) {
+function callInfoOf(entry, log) {
+    // a command that a client read which didn't look for commits: nobody can tell where it ran
+    const files = entry.tool === "exec_command" && entry.at < (log.commitsFrom ?? Number.POSITIVE_INFINITY) ? [...(entry.files ?? []), COMMIT_UNREAD] : entry.files;
     return {
         tool: entry.tool ?? "",
         paths: entry.paths,
-        ...(entry.files === undefined ? {} : { files: entry.files }),
+        ...(files === undefined ? {} : { files }),
         ...(entry.named === true ? { named: true } : {}),
     };
 }
 /** The calls of a persisted log still waiting for an output at `start`, oldest first, as the tracker holds them. */
 function openCallsAt(log, start) {
     const out = [];
-    for (const entry of log?.entries ?? []) {
+    if (log === undefined)
+        return out;
+    for (const entry of log.entries) {
         if (entry.at < start && (entry.closedAt === null || entry.closedAt >= start)) {
-            out.push([entry.id, callInfoOf(entry)]);
+            out.push([entry.id, callInfoOf(entry, log)]);
         }
     }
     return out;
@@ -1046,8 +1055,8 @@ function openCallsAt(log, start) {
  */
 function persistedCall(log, id, position, inclusive) {
     const entry = entryOf(log, id);
-    if (entry !== undefined && (inclusive ? entry.at <= position : entry.at < position))
-        return callInfoOf(entry);
+    if (log !== undefined && entry !== undefined && (inclusive ? entry.at <= position : entry.at < position))
+        return callInfoOf(entry, log);
     return droppedCallInfo(log, id);
 }
 /** C62: a call log's entries by id, built once per log (a log is immutable once persisted; an id has at most one entry): O(1) per lookup, not a scan per record. */
@@ -1083,6 +1092,14 @@ function seenCallId(log, id, before) {
     if (at !== undefined && (before === undefined || at < before))
         return true;
     return seen.gone.has(id);
+}
+/**
+ * Claude Code: does the checkpoint know this id from ANOTHER call? `scanned`: how far its scan has read. A call before that is one it read itself, so an id it
+ * has let go since says nothing about it.
+ */
+function isAnotherCallsId(log, open, scanned) {
+    const entry = entryOf(log, open.id);
+    return entry !== undefined ? entry.copy !== true && entry.at !== open.at : open.at >= scanned && seenCallId(log, open.id);
 }
 /** `DROPPED_CALL` when the checkpoint evicted call `id` carrying files or evidence (or that set overflowed), else undefined. */
 function droppedCallInfo(log, id) {
@@ -1122,10 +1139,11 @@ function callsLostAt(isolation, fileKey, position, viewStart) {
     return position <= log.horizon && viewStart > 0;
 }
 /** What places a Codex record from the persisted checkpoint alone (a record before the observer's start, or a delivery with no observer). */
-function persistedCodexEnv(isolation, fileKey, position) {
+function persistedCodexEnv(isolation, fileKey, position, shell) {
     const log = isolation.folders?.[fileKey];
     const maps = idMapsOf(log);
     return {
+        ...(shell === undefined ? {} : { shell }),
         turnFolder: () => lastChangeAtOrBefore(log?.changes, position),
         callFolders: (id) => {
             const logCalls = isolation.calls === undefined || isolation.calls === null ? undefined : isolation.calls[fileKey];
@@ -1185,6 +1203,7 @@ const PAST_GAP_CHECK_LINE_BYTES = 256 * 1024;
  * after the fact, cannot judge a result by the log). Then it observes its OWN delivered bytes from the first one it delivers, in order. A call seen
  * earlier gives its paths; one not seen gives `none` only when the observer started at byte 0 of the stream (it saw every byte before the result);
  * a copy that starts mid-stream below the horizon keeps the persisted verdict (`unknown`), so the result of a call the 4,096-entry cap dropped stays labelled.
+ * And when the read starts below `commitsFrom`: an older client scanned that part and asked no call where its commit was made.
  */
 export function pastCursorOf(isolation, cursors, options = {}) {
     const maxGapBytes = options.maxGapBytes ?? MAX_PAST_GAP_BYTES;
@@ -1222,12 +1241,16 @@ export function pastCursorOf(isolation, cursors, options = {}) {
         if (sessionMulti === null || (sessionMulti.fileKey === fileKey && at < sessionMulti.at))
             sessionMulti = { fileKey, at };
     };
-    const codexEnv = (fileKey, position) => {
+    /** As far as this delivery knows, the session runs inside this copy's repository and worked in no other. */
+    const oneRepository = () => sessionMulti === null && isolation.multi !== true && isolation.above !== true;
+    // ⛔ `shell` is the stream's own: without facts (a read that starts above the call horizon) there is no other, and a commit would never be asked where it ran.
+    const codexEnv = (fileKey, position, shell) => {
         const f = facts.get(fileKey);
         const tracker = f?.tracker;
         if (f === undefined || tracker === undefined || position < f.start)
-            return persistedCodexEnv(isolation, fileKey, position);
+            return persistedCodexEnv(isolation, fileKey, position, shell);
         return {
+            ...(shell === undefined ? {} : { shell }),
             turnFolder: () => tracker.turn,
             callFolders: (id) => tracker.callInfo(id)?.paths,
             callFiles: (id) => tracker.callInfo(id)?.files ?? [],
@@ -1256,11 +1279,13 @@ export function pastCursorOf(isolation, cursors, options = {}) {
             // Part (b): a Codex stream. The tracker walks the record exactly as the resolver's scan does (turn change, call opened with its folders, output
             // closing and teaching the session and cell maps); a record whose effective folders are inside another work tree raises the session-wide multi flag.
             const stepped = f.tracker?.step(record, offset);
+            if (stepped?.open !== undefined)
+                f.tracker?.settleCommit(stepped.open.id, oneRepository());
             // C75 (9): an id map collapsed an entry (its byte budget): evidence was lost, so the session is multi from this record (C54 (1)).
             if (stepped?.collapsed === true && sessionMulti === null && isolation.kind !== "folder")
                 raiseMulti(fileKey, offset);
             if (sessionMulti === null && isolation.kind !== "folder") {
-                const effective = recordFolders(record, codexEnv(fileKey, offset));
+                const effective = recordFolders(record, codexEnv(fileKey, offset, f.spec.shell));
                 // C53: an UNKNOWN placement still names the folders and files it could read; one in another work tree makes the span multi.
                 // A CALL carrying UNJUDGED_FILE (more places than are kept, or one that cannot be resolved) cannot rule another work tree out: the span is multi too (C54 (1)).
                 if (("dirs" in effective ? effective.dirs : (effective.evidence ?? [])).some(foreign) || ("unknown" in effective && effective.overflow === true))
@@ -1274,11 +1299,20 @@ export function pastCursorOf(isolation, cursors, options = {}) {
             // RU2: a call that refers to a background task a conversation read started (held in this span or in the persisted log) reads the conversation too.
             const persisted = isolation.calls?.[fileKey];
             const isHeld = (ref) => f.held.has(ref) || persisted?.held?.includes(ref) === true;
-            for (const open of events.opens) {
-                if (f.calls.has(open.id))
+            for (const noted of events.opens) {
+                const open = settleUnread(noted, oneRepository());
+                const seen = f.calls.get(open.id);
+                if (seen !== undefined && (open.copy === true || seen.at === open.at))
                     continue;
-                const conversation = open.conversation === true || (open.refs ?? []).some(isHeld);
-                f.calls.set(open.id, { at: open.at, paths: open.paths, ...(open.incomplete === true || conversation ? { incomplete: true } : {}), ...(conversation ? { conversation: true } : {}) });
+                // ⛔ A copy never takes the place of a saved call: that one holds what was decided when it was read.
+                const saved = open.copy === true ? entryOf(persisted, open.id) : undefined;
+                if (saved !== undefined && saved.copy !== true)
+                    continue;
+                const known = seen?.copy === true ? undefined : seen;
+                const twice = open.copy !== true && (known !== undefined || isAnotherCallsId(persisted, open, cursors[fileKey] ?? 0));
+                const conversation = known?.conversation === true || open.conversation === true || (open.refs ?? []).some(isHeld);
+                const incomplete = twice || open.incomplete === true || conversation;
+                f.calls.set(open.id, { at: known?.at ?? open.at, paths: open.paths, ...(incomplete ? { incomplete: true } : {}), ...(conversation ? { conversation: true } : {}), ...(open.edit === true && !incomplete ? { edit: true } : {}), ...(open.commit === true || known?.commit === true ? { commit: true } : {}), ...(open.copy === true ? { copy: true } : {}) });
             }
             for (const close of events.closes) {
                 if (close.background === undefined)
@@ -1317,7 +1351,8 @@ export function pastCursorOf(isolation, cursors, options = {}) {
             // Below this offset the persisted log cannot vouch for a result: a pruned call (the horizon), a stream with no log, an overflowed log.
             const log = isolation.calls[fileKey];
             const horizon = log === undefined || log.overflowed ? cursor : log.horizon;
-            const belowHorizon = spec.trackCalls === true && from <= horizon;
+            // What a client from before that rule scanned was never asked for commits. It can still wait for its upload, so it is read again here.
+            const belowHorizon = spec.trackCalls === true && (from <= horizon || from < (log?.commitsFrom ?? cursor));
             // C51 (1): a stream that already has facts (an earlier chunk of this delivery created the observer) is ALWAYS brought up to `from`, whatever the cursor and
             // the horizon say: `deliver()` skips a record that is too large to send without passing it through `readSpan`, and the bytes it skipped must still be observed.
             let f = facts.get(fileKey);
@@ -1333,7 +1368,7 @@ export function pastCursorOf(isolation, cursors, options = {}) {
                         sessions: idEntriesBefore(log?.sessions, start),
                         cells: idEntriesBefore(log?.cells, start),
                         openCalls: openCallsAt(isolation.calls?.[fileKey], start),
-                    }, (id) => persistedCodexInfo(fileKey, id, start), CALL_BOUNDS, (id) => seenCallId(isolation.calls === undefined || isolation.calls === null ? undefined : isolation.calls[fileKey], id, start))
+                    }, (id) => persistedCodexInfo(fileKey, id, start), CALL_BOUNDS, (id) => seenCallId(isolation.calls === undefined || isolation.calls === null ? undefined : isolation.calls[fileKey], id, start), spec.shell)
                     : undefined;
                 f = { start, spec, coveredTo: start, calls: new Map(), unreliable: false, held: new Set(), ...(tracker === undefined ? {} : { tracker }) };
                 facts.set(fileKey, f);
@@ -1471,7 +1506,9 @@ export function isolationOf(target, record) {
         return base;
     if (record === null)
         return { ...base, multi: true, calls: null };
-    return { ...base, multi: target.multi === true, calls: record.calls, folders: record.folders };
+    const launch = record.launchFolder === null ? null : workTreeRootOf(record.launchFolder, new Map());
+    const above = launch === null || !target.redactionRoots.some((root) => (nearestExisting(root) ?? root) === launch);
+    return { ...base, multi: target.multi === true, above, calls: record.calls, folders: record.folders };
 }
 /**
  * The redaction scope for one stream (A-T4). Pure `stat` walks, memoised for the span (`workTreeRootOf` caches per directory);
@@ -1519,6 +1556,44 @@ export function redactionScopeFor(isolation, cwdKeys, stream) {
             },
         }
         : {};
+    /** What is known of a call. What the observer read itself goes before what is saved. */
+    const callOf = (rawId) => (typeof rawId === "string" ? (spanFacts()?.calls.get(boundedId(rawId)) ?? entryOf(logOf(), boundedId(rawId))) : undefined);
+    /**
+     * The files of an edit, by its call's id. Null: it was no edit, or a file says nothing of a repository, and the edit belongs where the session was. That is a file
+     * in no repository (a plan in `~/.claude/plans`), and one whose folder is gone: it can have been a clone of another repository.
+     */
+    const editOf = (rawId) => {
+        if (typeof rawId !== "string" || !("calls" in callsOf))
+            return null;
+        const call = callOf(rawId);
+        return call?.edit === true && call.paths.length > 0 && call.paths.every((file) => isAbsolute(file) && existsSync(dirname(file)) && workTreeRootOf(file, cache) !== null) ? call.paths : null;
+    };
+    /** Claude Code: what a message holds. ⛔ None for a copy of one (`CallEntry.copy`): it made no call, and is labelled as before. */
+    const spoken = (record) => (record.type === "assistant" || record.type === "user") && isObject(record.message) && Array.isArray(record.message.content) ? record.message.content : [];
+    /**
+     * Claude Code: a message that holds a `git commit` which ran in another repository, or its result. It is asked beside the folder the session was in, and only
+     * ever adds to it: the copy of the repository the commit was made in gets its link from that repository's own hook.
+     */
+    const commitsElsewhere = (record, foreign) => {
+        const blocks = spoken(record).filter(isObject);
+        return blocks.some((block) => {
+            const isResult = block.type === "tool_result";
+            const call = callOf(isResult ? block.tool_use_id : block.type === "tool_use" ? block.id : null);
+            // ⛔ A client that didn't look for commits can have saved the call for another reason (a file it writes to, a background task). One that names a file is no shell command,
+            // and a copy of a call (`CallEntry.copy`) was never asked.
+            const asked = call !== undefined && (call.paths.length > 0 || (call.copy !== true && (spanFacts()?.calls.has(boundedId(String(isResult ? block.tool_use_id : block.id))) === true || call.at >= (logOf()?.commitsFrom ?? Number.POSITIVE_INFINITY))));
+            if (asked)
+                return call.commit === true && (call.incomplete === true || call.paths.some(foreign));
+            return isResult && "calls" in callsOf && logOf()?.commitsFrom !== 0 && (spanFacts()?.start ?? 1) !== 0 && (base.multi === true || isolation.above === true);
+        });
+    };
+    /** Claude Code: the files that say where this record belongs, whatever folder the session was in: a message's that holds nothing but edits, or nothing but their results. */
+    const editedBy = (record) => {
+        const blocks = spoken(record);
+        const ids = holdsOnlyEdits(blocks) ? blocks.map((block) => block.id) : blocks.every((block) => isObject(block) && block.type === "tool_result") ? blocks.map((block) => block.tool_use_id) : [];
+        const files = ids.map(editOf);
+        return files.length === 0 || files.includes(null) ? null : files.flatMap((list) => list ?? []);
+    };
     const base = {
         ...(stream !== undefined && (isolation.calls !== undefined || past !== undefined) ? { at: (offset) => void (position = offset) } : {}),
         ...callsOf,
@@ -1537,27 +1612,6 @@ export function redactionScopeFor(isolation, cwdKeys, stream) {
             },
         });
     }
-    // C48 (11): the files a Codex record's call names (and its output's call), judged by redact.ts like a Claude path. A record whose folders cannot be told
-    // names none here (it is UNKNOWN, decided by the one unknown rule).
-    const codexEnvNow = () => (past !== undefined && stream !== undefined ? past.codexEnv(stream.fileKey, position) : persistedCodexEnv(isolation, stream?.fileKey ?? "", position));
-    const namedFiles = codex && stream !== undefined
-        ? {
-            namedFiles: (record) => {
-                const f = spanFacts();
-                // A repo copy labels such a record through `foreignRecord` (the span is multi from where the facts were lost). A folder copy has no multi flag, so the record
-                // itself carries the mark that labels it in every copy (C66 (1)).
-                if (f !== undefined && f.unreliable && position >= f.start)
-                    return isolation.kind === "folder" ? [UNJUDGED_FILE] : [];
-                const effective = recordFolders(record, codexEnvNow());
-                // A file the turn deleted or moved is judged by its nearest existing ancestor (the Claude rule's `isInside` calls a missing path "outside").
-                // C52 (1): an UNKNOWN placement still carries the files the record names.
-                return [...(effective.files ?? []), ...(effective.inputFiles ?? [])].map((file) => (file === UNJUDGED_FILE ? file : (nearestExisting(file) ?? file)));
-            },
-        }
-        : {};
-    if (isolation.kind === "folder") {
-        return Object.defineProperties({ hole: (candidate) => workTreeRootOf(candidate, cache) !== null, ...namedFiles }, Object.getOwnPropertyDescriptors(base));
-    }
     const own = new Set(isolation.ownRoots.map((root) => nearestExisting(root) ?? root));
     const verdicts = new Map();
     const foreign = (cwd) => {
@@ -1569,6 +1623,41 @@ export function redactionScopeFor(isolation, cwdKeys, stream) {
         verdicts.set(cwd, verdict);
         return verdict;
     };
+    // C48 (11): the files a Codex record's call names (and its output's call), judged by redact.ts like a Claude path. A record whose folders cannot be told
+    // names none here (it is UNKNOWN, decided by the one unknown rule).
+    const codexEnvNow = () => (past !== undefined && stream !== undefined ? past.codexEnv(stream.fileKey, position, stream.shell) : persistedCodexEnv(isolation, stream?.fileKey ?? "", position, stream?.shell));
+    const namedFiles = codex && stream !== undefined
+        ? {
+            // ⛔ The event's paths alone decide, never what the client remembers of the session: they are whole, and they name every file of the patch.
+            placed: (record) => fileChangePaths(record)?.every((file) => !file.includes("\0") && !unresolvable(file, unresolvableCache)) === true,
+            namedFiles: (record) => {
+                const changed = fileChangePaths(record);
+                if (changed !== undefined && changed !== null)
+                    return changed.map((file) => nearestExisting(file) ?? file);
+                const f = spanFacts();
+                // A repo copy labels such a record through `foreignRecord` (the span is multi from where the facts were lost). A folder copy has no multi flag, so the record
+                // itself carries the mark that labels it in every copy (C66 (1)).
+                if (f !== undefined && f.unreliable && position >= f.start)
+                    return isolation.kind === "folder" ? [UNJUDGED_FILE] : [];
+                const effective = recordFolders(record, codexEnvNow());
+                // A file the turn deleted or moved is judged by its nearest existing ancestor (the Claude rule's `isInside` calls a missing path "outside").
+                // C52 (1): an UNKNOWN placement still carries the files the record names.
+                return [...(effective.files ?? []), ...(effective.inputFiles ?? [])].flatMap((file) => {
+                    if (file === UNJUDGED_FILE)
+                        return [file];
+                    if (file === COMMIT_UNREAD)
+                        return base.multi === true || isolation.above === true ? [UNJUDGED_FILE] : [];
+                    if (file.startsWith(COMMIT_IN))
+                        return foreign(file.slice(COMMIT_IN.length)) ? [UNJUDGED_FILE] : [];
+                    return [nearestExisting(file) ?? file];
+                });
+            },
+        }
+        : {};
+    if (isolation.kind === "folder") {
+        // a folder is no repository: a commit made in one is that one's
+        return Object.defineProperties({ hole: (candidate) => workTreeRootOf(candidate, cache) !== null, foreignRecord: (record) => commitsElsewhere(record, foreign), ...namedFiles }, Object.getOwnPropertyDescriptors(base));
+    }
     if (codex && stream !== undefined) {
         // Part (b): Codex records name a folder on few types; every record's folder is its EFFECTIVE folder (its own cwd, its call's workdir or patched files,
         // its call's folder for an output, else the turn folder in force). A record that cannot be placed is UNKNOWN: labelled in a multi-repo copy, not in a
@@ -1576,10 +1665,13 @@ export function redactionScopeFor(isolation, cwdKeys, stream) {
         const fileKey = stream.fileKey;
         const multiNow = () => isolation.multi === true || (past !== undefined && past.multi(fileKey, position));
         const foreignRecord = (record) => {
+            const changed = fileChangePaths(record);
+            if (changed !== undefined && changed !== null && !changed.some((file) => unresolvable(file, unresolvableCache)))
+                return changed.some(foreign);
             const f = spanFacts();
             if (f !== undefined && f.unreliable && position >= f.start)
                 return multiNow();
-            const effective = recordFolders(record, past !== undefined ? past.codexEnv(fileKey, position) : persistedCodexEnv(isolation, fileKey, position));
+            const effective = recordFolders(record, past !== undefined ? past.codexEnv(fileKey, position, stream.shell) : persistedCodexEnv(isolation, fileKey, position, stream.shell));
             if (!("dirs" in effective))
                 return multiNow();
             const roots = new Set();
@@ -1599,7 +1691,19 @@ export function redactionScopeFor(isolation, cwdKeys, stream) {
         };
         return Object.defineProperties({ foreignRecord, ...namedFiles }, Object.getOwnPropertyDescriptors(base));
     }
-    return Object.defineProperties({ foreignRecord: (record) => cwdsOfRecord(record, cwdKeys).some(foreign) }, Object.getOwnPropertyDescriptors(base));
+    return Object.defineProperties({
+        foreignRecord: (record) => (editedBy(record) ?? cwdsOfRecord(record, cwdKeys)).some(foreign) || commitsElsewhere(record, foreign),
+        // MEASURED (`agy` 1.6.3, 17 calls): Antigravity's calls name no folder, so one began where its turn ended, in this copy's repository
+        ...(stream?.shell === undefined || stream.trackCalls
+            ? {}
+            : {
+                commitElsewhere: (command, cwd) => {
+                    const place = invokesGitCommit(command) ? stream.shell(command, cwd ?? isolation.ownRoots[0] ?? "/") : null;
+                    return place === "elsewhere" || (place === "unread" && base.multi === true) || (place !== null && typeof place === "object" && foreign(place.folder));
+                },
+            }),
+        ownEdit: (record) => editedBy(record)?.every((file) => own.has(workTreeRootOf(file, cache) ?? "")) === true,
+    }, Object.getOwnPropertyDescriptors(base));
 }
 function sessionFiles(home, sessionId) {
     const sessions = sessionsRoot(home);
@@ -1725,7 +1829,7 @@ function chooseLedger(home, sessionId, candidates) {
     return { ledgerKey: best, setAside: holding.filter((worktree) => worktree !== best), adopted: true };
 }
 /** A stream scanned from its first byte: nothing is unknown yet. */
-const FRESH_CALL_LOG = { entries: [], horizon: 0, overflowed: false };
+const FRESH_CALL_LOG = { entries: [], horizon: 0, overflowed: false, commitsFrom: 0 };
 /**
  * C56 (1) / C57 G4: the ids of entries that LEFT the table (evicted for the cap, dropped for the closed cap, or pruned once every copy had passed them) and carried
  * names. Bounded at MAX_DROPPED_IDS; past the bound every output whose call is not an entry is unjudged (sticky). C62: a Set (insertion order, O(1) per drop), so a
@@ -1835,7 +1939,7 @@ function shedCallsExact(log, free, includePathless, measure, keepNewest) {
     }
     const ids = droppedFrom > 0 ? droppedIds.slice(droppedFrom) : droppedIds;
     return {
-        log: { entries, horizon, overflowed, ...(ids.length > 0 ? { droppedIds: ids } : {}), ...named.fields(), ...(departed.size > 0 ? { prunedIds: [...departed] } : {}), ...(log.held === undefined ? {} : { held: log.held }) },
+        log: { entries, horizon, overflowed, ...(log.commitsFrom === undefined ? {} : { commitsFrom: log.commitsFrom }), ...(ids.length > 0 ? { droppedIds: ids } : {}), ...named.fields(), ...(departed.size > 0 ? { prunedIds: [...departed] } : {}), ...(log.held === undefined ? {} : { held: log.held }) },
         freed,
     };
 }
@@ -2187,19 +2291,29 @@ export function applyCallEvents(log, events, unread) {
     const refersToHeld = (refs) => refs !== undefined && refs.some((ref) => held.has(ref));
     for (const open of events.opens) {
         const prior = index.get(open.id);
-        if (prior !== undefined) {
-            // C62 (3): a Codex call that opens an id already in the table poisons it (the entry is reopened); a Claude call keeps the first, as before.
+        if (prior !== undefined && (open.copy === true || entries[prior].copy !== true)) {
+            // C62 (3): a call that opens an id already in the table poisons it (the entry is reopened): nobody can tell whose the next result is.
             if (open.tool !== undefined)
                 entries[prior] = { ...poisonRepeated(entries[prior], open), closedAt: null };
+            else if (open.copy !== true && entries[prior].at !== open.at) {
+                const { edit: _, ...first } = entries[prior];
+                entries[prior] = { ...first, incomplete: true, closedAt: null, ...(open.commit === true ? { commit: true } : {}), ...(open.conversation === true || refersToHeld(open.refs) ? { conversation: true } : {}) };
+            }
             continue;
         }
-        index.set(open.id, entries.length);
+        if (prior === undefined)
+            index.set(open.id, entries.length);
+        const again = open.tool === undefined && open.copy !== true && droppedSeen.has(open.id);
         const entry = {
             id: open.id,
             at: open.at,
             paths: open.paths,
             closedAt: null,
-            ...(open.incomplete === true ? { incomplete: true } : {}),
+            ...(open.incomplete === true || again ? { incomplete: true } : {}),
+            ...(open.edit === true && !again ? { edit: true } : {}),
+            ...(open.commit === true ? { commit: true } : {}),
+            ...(open.unread === true ? { unread: true } : {}),
+            ...(open.copy === true ? { copy: true } : {}),
             ...(open.tool === undefined ? {} : { tool: open.tool }),
             ...(open.files === undefined ? {} : { files: open.files }),
             ...(open.named === true ? { named: true } : {}),
@@ -2209,7 +2323,11 @@ export function applyCallEvents(log, events, unread) {
         // An id the checkpoint dropped earlier is known too.
         const kept1 = open.tool !== undefined && droppedSeen.has(open.id) ? poisonRepeated(entry) : entry;
         // C75 (8): an entry whose own stored places pass the budget is never stored: it is UNKNOWN (Codex: UNJUDGED_FILE; Claude: INCOMPLETE). (`placeCall` and `noteCalls` already refuse it; this is the table's own guard.)
-        entries.push(pathBytes(kept1) > CALL_LOG_BUDGET_BYTES ? (kept1.tool !== undefined ? { ...poisonRepeated({ ...kept1, files: [] }, kept1), paths: [] } : { ...kept1, paths: [], incomplete: true }) : kept1);
+        const stored1 = pathBytes(kept1) > CALL_LOG_BUDGET_BYTES ? (kept1.tool !== undefined ? { ...poisonRepeated({ ...kept1, files: [] }, kept1), paths: [] } : { ...kept1, paths: [], incomplete: true }) : kept1;
+        if (prior === undefined)
+            entries.push(stored1);
+        else
+            entries[prior] = stored1;
     }
     let heldGrew = false;
     for (const close of events.closes) {
@@ -2288,6 +2406,7 @@ export function applyCallEvents(log, events, unread) {
         entries: kept,
         horizon,
         overflowed,
+        ...(log.commitsFrom === undefined ? {} : { commitsFrom: log.commitsFrom }),
         ...(droppedIds.length > 0 ? { droppedIds } : {}),
         ...named.fields(),
         ...(departed.size > 0 ? { prunedIds: [...departed] } : {}),
@@ -2322,6 +2441,7 @@ export function pruneCalls(log, lowWater) {
             entries: kept,
             horizon,
             overflowed: log.overflowed,
+            ...(log.commitsFrom === undefined ? {} : { commitsFrom: log.commitsFrom }),
             ...(log.droppedIds === undefined ? {} : { droppedIds: log.droppedIds }),
             ...named.fields(),
             ...(pruned.size > 0 ? { prunedIds: [...pruned] } : {}),
@@ -2454,7 +2574,7 @@ export function resolveTargets(ctx) {
         const priorLog = calls[stream.fileKey] ?? (prior === undefined ? FRESH_CALL_LOG : { entries: [], horizon: prior.offset, overflowed: true });
         // C45 (2): only bytes the scan did not READ (an oversize line) make the call log unreliable. `result.capped` also means a walk was TRUNCATED (or the
         // distinct-hit cap was reached), which is about the evidence and, for a call, already marks that one entry INCOMPLETE; it must not set the sticky overflow.
-        calls[stream.fileKey] = applyCallEvents(priorLog, result.calls, result.oversizeLines > 0);
+        calls[stream.fileKey] = applyCallEvents(priorLog.commitsFrom === undefined ? { ...priorLog, commitsFrom: prior?.offset ?? 0 } : priorLog, result.calls, result.oversizeLines > 0);
         if (spec.codexFolders === true) {
             // Part (b): the turn-folder timeline, the session and cell maps, and whether any record's folder could not be told. An output whose call is not
             // in the table (a dropped one included) is unknown: the call table is what places it.
@@ -2688,6 +2808,13 @@ export function resolveTargets(ctx) {
         keep.push(target);
         targets.push(target);
     }
+    // The commits this scan read that nobody could read are decided now, by what the session is known to be, and stay so.
+    const launchRoot = launchFolder === null ? null : workTreeRootOf(launchFolder, cache);
+    const launchedIn = launchRoot === null ? undefined : roots[launchRoot];
+    const oneRepository = launchedIn?.state === "repo" && !oversize && unresolved.length === 0 && Object.entries(roots).every(([root, info]) => ledgerOnly.has(root) || (info.state === "repo" && groupKey(info) === groupKey(launchedIn)));
+    for (const [fileKey, log] of Object.entries(calls))
+        if (log.entries.some((entry) => entry.unread === true || entry.files?.includes(COMMIT_UNREAD) === true))
+            calls[fileKey] = { ...log, entries: log.entries.map((entry) => settledCommit(settleUnread(entry, oneRepository), oneRepository)) };
     // --- 4. A folder target: only when the session is OVER, fully read, and named no repo at all (R6 · R18). ----------------
     const complete = exhausted && !oversize && !files.unmappedSpool && !anyTorn;
     // Part (b): a Codex session whose records' folders were not all determined has no folder target (every record must be placeable before the whole
