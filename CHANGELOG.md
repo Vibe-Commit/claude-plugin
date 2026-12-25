@@ -8,8 +8,9 @@ All notable changes to this plugin will be documented here.
 
 - **The bundled client is capture 0.29.0. A commit counts for the repository it was made in.** When a session in one repository ran
   `cd ../other && git commit`, that commit was linked to the first repository too. Now the client follows the command to its folder.
-- When a command points to a place the client can't tell, the session links no commit from it. A commit that the repository's own hook saw is
-  linked in any case.
+- When a command points to a place the client can't tell, the session links no commit from it.
+- A commit made in another repository gets its link there from that repository's git hook. This plugin installs no git hooks: they come with
+  the npm package and `vibecommit connect`. With the plugin alone, such a commit is linked to neither repository.
 - Still not noticed: a script or a program that commits in another repository by itself, in the same command as a commit here.
 - An edit Claude Code makes in another repository than the one it was started in now counts there.
 - With the npm package, a commit made by Codex can now show which turn wrote each file.
