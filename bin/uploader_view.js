@@ -13,6 +13,7 @@
  * Counts, classes and times only. No session id, path or body leaves this module.
  */
 import { STATUS, relativeAge } from "./copy/index.js";
+import { LOCAL } from "./copy/local.js";
 import { firingSessions, readCursor, readFirings } from "./firing.js";
 import { outboxWaiting } from "./commit_outbox.js";
 import { uploaderAlive } from "./hooks/fire_lock.js";
@@ -107,7 +108,14 @@ export function uploaderJson(view) {
     };
 }
 /** The screen rows: none until something has ever been recorded for upload (an empty scan says nothing, and the JSON still reports `sessions_checked: 0`). */
-export function uploaderRows(view, nowMs, indent) {
+export function uploaderRows(view, nowMs, indent, local = false) {
+    if (local) {
+        const { waiting, rejected, dropped } = view.commits;
+        return [
+            ...(view.behind.sessionsChecked === 0 ? [] : [LOCAL.saving({ state: view.state, sessions: view.behind.sessions })]),
+            ...(waiting + rejected + dropped === 0 ? [] : [LOCAL.savingCommits(waiting, rejected + dropped)]),
+        ].map((value, i) => labelled(indent, i === 0 ? LOCAL.savingLabel : "", value));
+    }
     const commitRow = view.commits.waiting > 0 || view.commits.rejected > 0 || view.commits.tagsDropped > 0 || view.commits.dropped > 0
         ? [labelled(indent, STATUS.uploadLabel, STATUS.uploadCommits(view.commits.waiting, view.commits.rejected, view.commits.tagsDropped, view.commits.dropped, view.commits.retrying))]
         : [];

@@ -44,7 +44,7 @@
 import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { keepsPendingLine } from "./pending_bound.js";
-import { repoKeyNotePath, repoSessionsDir, sessionStatePath } from "./paths.js";
+import { repoKeyNotePath, repoSessionsDir, sessionFileStem, sessionStatePath, stateDir } from "./paths.js";
 import { writeFileAtomic } from "./atomic_write.js";
 import { recordDropped } from "./dropped_tally.js";
 import { liveAtOf, readLiveStamp } from "./firing.js";
@@ -142,12 +142,68 @@ export function appendSpool(home, key, entry) {
     try {
         mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
         noteRepoKey(home, key.repoKey);
-        appendFileSync(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-        chmodSync(path, 0o600);
+        withListLock(path, () => {
+            appendFileSync(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+            chmodSync(path, 0o600);
+        });
         return true;
     }
     catch {
         return false;
+    }
+}
+/**
+ * Put commits BEFORE everything in the list, in the order given: those of the part from local mode, which are older than what a hook of the cloud's mode wrote
+ * since. ⛔ Not behind it: a late hook carries only the front of the list up to the first line that is newer than itself (`pinnedPrefix`), so an older line behind
+ * a newer one would go with the next hook, to the next prompt. One that is in the list already isn't added again.
+ */
+export function prependSpool(home, key, entries) {
+    const path = spoolPath(home, key);
+    if (path === null)
+        return false;
+    try {
+        mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+        noteRepoKey(home, key.repoKey);
+        withListLock(path, () => {
+            const there = readSpoolLines(path);
+            const have = new Set(there.flatMap((line) => parseEntry(line)?.sha ?? []));
+            const added = entries.filter(({ sha }) => !have.has(sha)).map((entry) => JSON.stringify(entry));
+            if (added.length > 0)
+                writeFileAtomic(path, [...added, ...there].map((line) => `${line}\n`).join(""), 0o600);
+        });
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/** These went with the part from local mode. ⛔ In a list of the cloud's they would go once more with the next hook, to the next prompt. */
+export function forgetCommits(home, sessionId, shas) {
+    const gone = new Set(shas);
+    let folders = [];
+    try {
+        folders = gone.size === 0 ? [] : readdirSync(join(stateDir(home), "sessions"));
+    }
+    catch {
+        // Nothing waits.
+    }
+    for (const folder of folders) {
+        for (const list of ["spool", "pending"]) {
+            const path = join(stateDir(home), "sessions", folder, `${sessionFileStem(sessionId)}.${list}.jsonl`);
+            try {
+                if (!existsSync(path))
+                    continue;
+                withListLock(path, () => {
+                    const lines = readSpoolLines(path);
+                    const kept = lines.filter((line) => !gone.has(parseEntry(line)?.sha ?? ""));
+                    if (kept.length < lines.length)
+                        writeFileAtomic(path, kept.map((line) => `${line}\n`).join(""), 0o600);
+                });
+            }
+            catch {
+                // Then it goes twice, as before.
+            }
+        }
     }
 }
 /**
@@ -242,24 +298,21 @@ const heldReasonOf = (rung) => (rung === "recency_heuristic" ? "held_ambiguous" 
  * well-formed lines are still the same ones we delivered, and dropping exactly
  * that many is correct against the current file rather than against a stale snapshot.
  *
- * ⚠ **A residual race remains and is accepted (D14):** a commit landing between this
- * re-read and the end of the write is lost. The window is one `readFileSync` plus one
- * `writeFileSync` on a small file, the cost is one un-delivered commit row, and
- * closing it properly means a lock file on a path that must never block
- * (`post-commit` runs inside the user's `git commit`). Recorded rather than
- * hidden. The worker runs this mid-turn rather than at an idle Stop, so the window is
- * hit more often than it was; the upgrade path if a lost commit is ever observed is
- * one file per commit.
+ * The re-read, the rewrite and `post-commit`'s append share one lock (`withListLock`). A residual race is left for an append that could not wait any
+ * longer (`post-commit` runs inside the user's `git commit`), and for an older client's, which takes no lock: a commit landing between the re-read and the
+ * end of the write is then lost (D14).
  */
 export function dropSpooled(home, key, count) {
     const path = spoolPath(home, key);
     if (path === null || count <= 0)
         return false;
     try {
-        const { consumed, rest } = walkConsumed(readFileSync(path, "utf8"), count, isEntryLine);
-        countConsumedDrops(home, key.repoKey, consumed);
-        writeFileSync(path, rest.map((l) => `${l}\n`).join(""), { mode: 0o600 });
-        chmodSync(path, 0o600);
+        withListLock(path, () => {
+            const { consumed, rest } = walkConsumed(readFileSync(path, "utf8"), count, isEntryLine);
+            countConsumedDrops(home, key.repoKey, consumed);
+            writeFileSync(path, rest.map((l) => `${l}\n`).join(""), { mode: 0o600 });
+            chmodSync(path, 0o600);
+        });
         return true;
     }
     catch {
@@ -290,14 +343,16 @@ export function settleSpooled(home, key, count, keep) {
     if (path === null || count <= 0)
         return false;
     try {
-        const { consumed, rest } = walkConsumed(readFileSync(path, "utf8"), count, isEntryLine);
-        const kept = consumed.filter((line) => {
-            const entry = parseEntry(line);
-            return entry !== null && WIRE_RUNGS.includes(entry.attribution) && keep.has(entry.sha);
+        withListLock(path, () => {
+            const { consumed, rest } = walkConsumed(readFileSync(path, "utf8"), count, isEntryLine);
+            const kept = consumed.filter((line) => {
+                const entry = parseEntry(line);
+                return entry !== null && WIRE_RUNGS.includes(entry.attribution) && keep.has(entry.sha);
+            });
+            countConsumedDrops(home, key.repoKey, consumed); // a KEPT line is a wire line, which is never counted: the retry the server asked for is not a drop
+            writeFileSync(path, [...kept, ...rest].map((l) => `${l}\n`).join(""), { mode: 0o600 });
+            chmodSync(path, 0o600);
         });
-        countConsumedDrops(home, key.repoKey, consumed); // a KEPT line is a wire line, which is never counted: the retry the server asked for is not a drop
-        writeFileSync(path, [...kept, ...rest].map((l) => `${l}\n`).join(""), { mode: 0o600 });
-        chmodSync(path, 0o600);
         return true;
     }
     catch {
@@ -320,35 +375,37 @@ export function settleSpooledLines(home, key, consume, keep) {
     if (path === null || consume.size === 0)
         return false;
     try {
-        const lines = readFileSync(path, "utf8").split("\n").filter((l) => l.trim() !== "");
-        const last = Math.max(...consume);
-        const out = [];
-        const dropped = [];
-        let index = 0;
-        for (const line of lines) {
-            const entry = parseEntry(line);
-            if (entry === null) {
-                if (index <= last) {
-                    dropped.push(line); // malformed, inside the consumed region: dropped for free (and counted: `torn`)
+        withListLock(path, () => {
+            const lines = readFileSync(path, "utf8").split("\n").filter((l) => l.trim() !== "");
+            const last = Math.max(...consume);
+            const out = [];
+            const dropped = [];
+            let index = 0;
+            for (const line of lines) {
+                const entry = parseEntry(line);
+                if (entry === null) {
+                    if (index <= last) {
+                        dropped.push(line); // malformed, inside the consumed region: dropped for free (and counted: `torn`)
+                        continue;
+                    }
+                    out.push(line);
                     continue;
                 }
-                out.push(line);
-                continue;
+                const mine = consume.has(index);
+                index += 1;
+                if (!mine) {
+                    out.push(line);
+                    continue;
+                }
+                if (WIRE_RUNGS.includes(entry.attribution) && keep.has(entry.sha))
+                    out.push(line);
+                else
+                    dropped.push(line);
             }
-            const mine = consume.has(index);
-            index += 1;
-            if (!mine) {
-                out.push(line);
-                continue;
-            }
-            if (WIRE_RUNGS.includes(entry.attribution) && keep.has(entry.sha))
-                out.push(line);
-            else
-                dropped.push(line);
-        }
-        countConsumedDrops(home, key.repoKey, dropped);
-        writeFileSync(path, out.map((l) => `${l}\n`).join(""), { mode: 0o600 });
-        chmodSync(path, 0o600);
+            countConsumedDrops(home, key.repoKey, dropped);
+            writeFileSync(path, out.map((l) => `${l}\n`).join(""), { mode: 0o600 });
+            chmodSync(path, 0o600);
+        });
         return true;
     }
     catch {
@@ -609,9 +666,9 @@ function liveSessions(home, repoKey, nowMs, windowMs) {
     return live;
 }
 /**
- * ⛔ **THE TWO RUNGS THAT MAY GO ON `x-commit-attributions` (`D190`).**
+ * ⛔ **THE RUNGS THAT MAY GO ON `x-commit-attributions` (`D190`).**
  *
- * The server's vocabulary is exactly these two (`edge_derivation.ts:178`) and a
+ * The server's vocabulary is exactly these and a
  * rung outside it is **skipped silently** — no edge, no error, no log. So the
  * refusal lives here, on the producing side, rather than being discovered as a
  * zero where edges should have been.
@@ -621,7 +678,7 @@ function liveSessions(home, repoKey, nowMs, windowMs) {
  * closed server, so the cell types the literals itself — round-tripping this
  * constant through our own code would only prove it equals itself (`D190 §5`).
  */
-export const WIRE_RUNGS = ["env_session_id", "sole_live_session"];
+export const WIRE_RUNGS = ["env_session_id", "sole_live_session", "commit_in_output"];
 /**
  * The SHAs this hook will carry, their rungs, and how many lines to drop after a
  * 2xx.
@@ -1473,6 +1530,7 @@ function parseRung(value) {
     switch (value) {
         case "env_session_id":
         case "sole_live_session":
+        case "commit_in_output":
         case "env_session_unmatched":
             return value;
         default:
@@ -1525,7 +1583,7 @@ function parseRung(value) {
  * worker replays an old firing. The cap of 16 dropped 126 commits on one machine.
  * What keeps a WRONG commit out is the promotion bound (`pending_bound.ts`), not this.
  *
- * ⚠ A promotion pass holds the lock `git commit` waits on (`PENDING_LOCK_WAIT_MS`),
+ * ⚠ A promotion pass holds the lock `git commit` waits on (`LIST_LOCK_WAIT_MS`),
  * so this also bounds that wait: time a full pass before raising it.
  */
 export const MAX_PENDING_SHAS = 512;
@@ -1536,28 +1594,28 @@ export function pendingSpoolPath(home, key) {
         return null;
     return state.replace(/\.json$/, ".pending.jsonl");
 }
-/** How long a writer of a pending file waits for the other one. Either needs the file for milliseconds, and one of the two waits inside the user's `git commit`. */
-const PENDING_LOCK_WAIT_MS = 1_000;
+/** How long a writer of one of these lists waits for the other one. Either needs the file for milliseconds, and one of the two waits inside the user's `git commit`. */
+const LIST_LOCK_WAIT_MS = 1_000;
 /** The age at which a lock left by a killed process may be taken over. */
-const PENDING_LOCK_STALE_MS = 2_000;
-const PENDING_LOCK_POLL_MS = 5;
+const LIST_LOCK_STALE_MS = 2_000;
+const LIST_LOCK_POLL_MS = 5;
 /**
- * Run `body` as the only writer of the pending file at `path`.
+ * Run `body` as the only writer of the commit list at `path`: a session's spool or its pending file, each with a lock of its own.
  *
- * ⛔ The file has two writers in two processes: `post-commit` appends a line, and a promotion pass reads the file, then rewrites or removes it. An append that landed
+ * ⛔ Both have two writers in two processes: `post-commit` appends a line, and the uploader (a promotion pass, a delivery's settle, a move) reads the file, then rewrites or removes it. An append that landed
  * inside the pass went with the old contents, and that commit was never linked. The pass cannot avoid this by swapping the file with a `rename` instead: an append
  * that already had the old file open would land in the one that was replaced.
  *
  * ⚠ `body` runs even when the lock cannot be had (a folder this process may not write to, a holder that does not finish in time). Skipping it is worse than the
  * narrow race it is then exposed to: a skipped append is a commit lost for certain, and the lines of a skipped promotion are refused by the next turn's bound.
  */
-function withPendingLock(path, body) {
+function withListLock(path, body) {
     let claim = null;
     try {
         accessSync(dirname(path), constants.W_OK); // no lock can be made in a folder that refuses it: do not wait for one
-        const deadline = Date.now() + PENDING_LOCK_WAIT_MS;
-        while ((claim = claimPath(`${path}.lock`, PENDING_LOCK_STALE_MS)) === null && Date.now() < deadline) {
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, PENDING_LOCK_POLL_MS);
+        const deadline = Date.now() + LIST_LOCK_WAIT_MS;
+        while ((claim = claimPath(`${path}.lock`, LIST_LOCK_STALE_MS)) === null && Date.now() < deadline) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LIST_LOCK_POLL_MS);
         }
     }
     catch {
@@ -1585,7 +1643,7 @@ function withPendingLock(path, body) {
  * `appendFileSync`s one line: a promotion that emptied the file in between leaves D alone in a fresh file, and B is never resurrected.
  * The cap (`MAX_PENDING_SHAS`) moved to `readPending` and to promotion's own rewrite, so an append never has to rewrite anything.
  *
- * The append itself is made under `withPendingLock`, so it lands before a promotion pass or after it, never inside one.
+ * The append itself is made under `withListLock`, so it lands before a promotion pass or after it, never inside one.
  */
 export function appendPending(home, key, entry, seams = {}) {
     const path = pendingSpoolPath(home, key);
@@ -1598,7 +1656,7 @@ export function appendPending(home, key, entry, seams = {}) {
         seams.afterDedupeRead?.();
         mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
         noteRepoKey(home, key.repoKey);
-        withPendingLock(path, () => {
+        withListLock(path, () => {
             appendFileSync(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
             chmodSync(path, 0o600);
         });
@@ -1701,9 +1759,9 @@ asOfMs = Number.POSITIVE_INFINITY, seams = {}) {
     // Nothing is pending on the usual Stop, and then no lock is taken.
     if (path === null || readPending(home, key).length === 0)
         return 0;
-    return withPendingLock(path, () => promoteHeld(home, key, bound, mode, asOfMs, seams));
+    return withListLock(path, () => promoteHeld(home, key, bound, mode, asOfMs, seams));
 }
-/** `promotePending`'s pass, from its read of the pending file to the settle: one step under `withPendingLock`. */
+/** `promotePending`'s pass, from its read of the pending file to the settle: one step under `withListLock`. */
 function promoteHeld(home, key, bound, mode, asOfMs, seams) {
     const all = readPendingAll(home, key);
     const pending = all.slice(-MAX_PENDING_SHAS);
@@ -1722,7 +1780,9 @@ function promoteHeld(home, key, bound, mode, asOfMs, seams) {
         recordDropped(home, key.repoKey, "pending_before_turn", due.length - kept.length);
     // U2: `observedAt` STAYS on the line. It is the clock the worker pins a delivery by (`observedAt <= firing.at`), and a promoted
     // line is no exception: a commit made in turn 2 must not ride a delivery capped at turn 1 because it passed through pending.
-    const landed = insertSpooled(home, key, kept.map((entry) => ({ ...entry, attribution: "env_session_id" })), seams);
+    const promoted = kept.map((entry) => ({ ...entry, attribution: "env_session_id" }));
+    const spool = spoolPath(home, key);
+    const landed = spool === null || promoted.length === 0 ? new Set() : withListLock(spool, () => insertSpooled(home, key, promoted, seams));
     // D10 · OV4: a corroborated line whose insert did NOT land stays in the pending file and is retried by the next promotion, instead of being deleted with the settled
     // ones (a silent loss of a commit this session was proved to have made). Still bounded: `MAX_PENDING_SHAS` caps what the file keeps and the 7-day prune ages it out.
     const retry = new Set(kept.map((entry) => entry.sha).filter((sha) => !landed.has(sha)));
@@ -1738,9 +1798,9 @@ function promoteHeld(home, key, bound, mode, asOfMs, seams) {
  * malformed line is passed over and kept as raw text, and never counts as newer.
  *
  * Appends when nothing newer is there (the common case: one `appendFileSync`); rewrites the file, keeping every other line's raw text,
- * only when something is. The rewrite shares `dropSpooled`'s accepted window (D14).
+ * only when something is.
  *
- * ⛔ ONE READ, ONE WRITE, ONE RE-READ, HOWEVER MANY LINES. The caller holds the lock `git commit` waits on. Reading the spool for each line made the pass grow with
+ * ⛔ ONE READ, ONE WRITE, ONE RE-READ, HOWEVER MANY LINES. The caller holds the locks `git commit` waits on. Reading the spool for each line made the pass grow with
  * the square of the turn: about 1 s at `MAX_PENDING_SHAS`, which is as long as `post-commit` waits before it appends without the lock.
  */
 function insertSpooled(home, key, entries, seams) {
@@ -1811,7 +1871,7 @@ function readSpoolLines(path) {
 /**
  * After a promotion pass: forget the pending lines that were settled (promoted or dropped), KEEP those observed after `asOfMs`.
  * With nothing newer the file is removed, as `clearPending` always did. The kept lines are capped at `MAX_PENDING_SHAS`.
- * The caller holds `withPendingLock`. The re-read still matters when it could not be had, and beside an older client, which takes no lock:
+ * The caller holds `withListLock`. The re-read still matters when it could not be had, and beside an older client, which takes no lock:
  * a line appended since the pass began is then judged by its own clock.
  */
 function settlePending(home, key, asOfMs, retry, seams) {

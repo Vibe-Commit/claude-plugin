@@ -12,6 +12,9 @@ export function verbStartRetryRuns(verb, argv, ctx) {
     // Not for `--help`, not for `scan` (network-free by contract, README).
     if (verb === "scan" || argv.includes("--help") || argv.includes("-h"))
         return false;
+    // Not on the way to local mode, which starts with no request.
+    if (argv.includes("--local"))
+        return false;
     // F8 (L10): nor for `auth` run with `--stdin`, piped or with no terminal ("it only saves the credential" stays exactly true of it).
     return !(verb === "auth" && (argv.includes("--stdin") || !ctx.stdinIsTty));
 }

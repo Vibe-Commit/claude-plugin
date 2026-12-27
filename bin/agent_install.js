@@ -40,7 +40,7 @@
  */
 import { accessSync, constants, existsSync } from "node:fs";
 import { dirname } from "node:path";
-import { hasRegistration, hookCommand, mergeHookDocument, readAgentConfig, registrationStale, stampCommand, writeAgentHooks, } from "./agent_hooks.js";
+import { hasRegistration, hookCommand, mergeHookDocument, readAgentConfig, registrationStale, stampCommand, clearAgentHooks, writeAgentHooks, } from "./agent_hooks.js";
 import { DIALECTS } from "./agents/registry.js";
 import { HOOK_EVENTS } from "./agents/types.js";
 import { piAgentDir } from "./paths.js";
@@ -106,6 +106,14 @@ only) {
             path,
             install: writeAgentHooks(path, dialect.hookConfig.shape, registrationsFor(dialect, binPath)),
         };
+    });
+}
+/** Take capture out of every agent on this computer. The Claude Code plugin's hooks are the plugin's own. */
+export function removeAgentHooks(home, env) {
+    // Any copy of this client counts, by the two names one is started by.
+    return DIALECTS.flatMap((dialect) => {
+        const path = dialect.hookConfig.path(home, env);
+        return clearAgentHooks(path, dialect.hookConfig.shape, ["vibecommit", "index.js"].flatMap((program) => registrationsFor(dialect, program))) ? [] : [path];
     });
 }
 /** The verdict for every agent that is on this machine (`agentPresent`). An agent that is not here has no verdict. */

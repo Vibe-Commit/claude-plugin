@@ -32,7 +32,7 @@ import { COMMANDS, SIGNIN, WHY } from "../copy/index.js";
 import { rerunLine } from "../args.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { EXIT } from "../exit.js";
-import { gitProbe, isShallowClone, resolveRepoSlug } from "../git.js";
+import { diffOfFile, gitProbe, isShallowClone, resolveRepoSlug } from "../git.js";
 import { emitJson } from "../json.js";
 import { mcpUrl } from "../oauth/discovery.js";
 import { terminalSafe } from "../printable.js";
@@ -40,6 +40,7 @@ import { readWithSession } from "../oauth/signin.js";
 import { resolveProjectKey } from "../project.js";
 import { WRAP_COLUMNS, paint, wrap } from "../term.js";
 import { notAGitRepoBlock, writeFailure, writeLines } from "./context.js";
+import { localAnswerLines, tellAboutCommits } from "./why_local.js";
 import { channelCommand, installChannel, readSignInCommandFor } from "../install.js";
 /** One read, one POST. Generous because it contains a server-side join. */
 const READ_TIMEOUT_MS = 15_000;
@@ -140,7 +141,7 @@ export function localHistory(root, cwd, target) {
     if (paths.length !== 1)
         return { kind: "unreadable" };
     const path = paths[0];
-    const diff = gitProbe(root, ["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", "HEAD", "--", path]);
+    const diff = diffOfFile(root, path);
     if (diff === null)
         return { kind: "unreadable" };
     const hunks = parseHunks(diff);
@@ -633,6 +634,7 @@ export async function why(ctx, argv, deps = {}) {
         rev: "HEAD",
         ...callerArgs(ctx.env, ctx.stdinIsTty, stdoutIsTty),
     };
+    const later = await tellAboutCommits(ctx, root, args.repo, commits);
     const read = deps.read ?? readWithSession;
     const outcome = await read(endpoint, "explain_code", args, {
         home: ctx.home,
@@ -666,7 +668,8 @@ export async function why(ctx, argv, deps = {}) {
     if (isPageSkew(parsed))
         return skew(ctx, json);
     const page = parsed;
-    const asked = local.commits.length > commits.length ? [WHY.commitsCapped(commits.length, local.commits.length)] : [];
+    const here = localAnswerLines(ctx, outcome.document, later);
+    const asked = [...(local.commits.length > commits.length ? [WHY.commitsCapped(commits.length, local.commits.length)] : []), ...here.lines];
     if (json) {
         const outcomeName = reportedNothing(page) ? "empty" : "history";
         emitJson(ctx.stdout, "why", outcomeName, {
@@ -683,6 +686,7 @@ export async function why(ctx, argv, deps = {}) {
         });
         return reportedNothing(page) ? EXIT.empty : EXIT.ok;
     }
-    return renderPage(ctx, page, WHY.heading(terminalSafe(targetText(local.path, target))), asked);
+    const coverage = { ...page.coverage, noCapture: page.coverage.noCapture.filter((sha) => !here.said.has(sha)) };
+    return renderPage(ctx, { ...page, coverage }, WHY.heading(terminalSafe(targetText(local.path, target))), asked);
 }
 //# sourceMappingURL=why.js.map

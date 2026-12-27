@@ -14,6 +14,7 @@ import { readAgentConfig } from "./agent_hooks.js";
 import { dialectFor } from "./agents/registry.js";
 import { writeFileAtomic } from "./atomic_write.js";
 import { installChannel, resolveOnPath } from "./install.js";
+import { modeAt } from "./mode.js";
 import { claudeConfigPath, piAgentDir } from "./paths.js";
 import { runProgram } from "./run_program.js";
 /** The entry's name in every agent's setup, and the plugin's own name. */
@@ -92,6 +93,8 @@ const claudeFolder = (m) => dirname(dialectFor("claude-code").hookConfig.path(m.
 /** Where `agy mcp add` writes. */
 const antigravityFile = (m) => join(dirname(dialectFor("antigravity").hookConfig.path(m.home, m.env)), "mcp_config.json");
 const codexFile = (m) => join(dirname(dialectFor("codex-cli").hookConfig.path(m.home, m.env)), "config.toml");
+/** Every file where an agent keeps the programs that bring it tools. */
+export const toolFiles = (m) => [claudeConfigPath(m.home, m.env), codexFile(m), antigravityFile(m), serversFile(m, "cursor"), serversFile(m, "pi")];
 /**
  * Codex's entry, as `codex mcp add` writes it: a `[mcp_servers.vibecommit]` table. Read by hand, because this package has no TOML reader.
  * An entry written in another form reads as none, and `codex mcp add` then replaces it all the same.
@@ -193,6 +196,13 @@ export async function addTools(m, agentId, asked = true) {
     }
     const add = addCommand(agentId, entry);
     const failed = { kind: "failed", byHand: add.map(quoted).join(" "), file: null };
+    // An agent's own program may use the network, so local mode leaves starting it to the person.
+    if (modeAt(m.home) !== "cloud") {
+        if (sameEntry(now.entry, entry))
+            return { kind: "already" };
+        const first = agentId === "claude-code" && now.entry !== null ? [removeCommand(agentId)] : [];
+        return { kind: "by-hand", byHand: [...first, add].map((command) => command.map(quoted).join(" ")).join(" && ") };
+    }
     if (agentId === "codex-cli" || agentId === "antigravity") {
         if (sameEntry(now.entry, entry))
             return { kind: "already" };
@@ -217,6 +227,8 @@ export async function removeTools(m, agentId) {
         return changeServers(file, null) ? { kind: "removed" } : { kind: "failed", byHand: JSON.stringify(NAME), file };
     }
     const remove = removeCommand(agentId);
+    if (modeAt(m.home) !== "cloud")
+        return { kind: "by-hand", byHand: remove.map(quoted).join(" ") };
     return (await run(m, remove)) ? { kind: "removed" } : { kind: "failed", byHand: remove.map(quoted).join(" "), file: null };
 }
 /** What takes the tools out again: a command, or for Cursor and Pi the file to take the entry out of. */

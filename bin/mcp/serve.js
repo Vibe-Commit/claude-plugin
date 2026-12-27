@@ -1,6 +1,9 @@
 /**
  * The process around `bridge.ts`: one JSON-RPC message per line on stdin and stdout, and nothing else on stdout, ever.
  */
+import { LOCAL } from "../copy/local.js";
+import { channelCommand } from "../install.js";
+import { deleteDue, enterMode, modeAt, modeFileUnusable } from "../mode.js";
 import { mcpUrl } from "../oauth/discovery.js";
 import { createBridge } from "./bridge.js";
 const AGENT_FLAG = "--agent=";
@@ -19,7 +22,24 @@ export function serveMcp(argv, env, home) {
         },
         agentFlag: argv.find((arg) => arg.startsWith(AGENT_FLAG))?.slice(AGENT_FLAG.length) ?? null,
         startedBy: process.ppid,
-        endpoint: mcpUrl(env),
+        get endpoint() {
+            return mcpUrl(env);
+        },
+        localProblem: async (signIn) => {
+            if (modeFileUnusable(home))
+                return LOCAL.modeFileWhat;
+            if (modeAt(home) !== "local")
+                return null;
+            const due = deleteDue(home);
+            if (due !== null)
+                return LOCAL.deleteWaits(`${new Date(due).toISOString().slice(0, 16).replace("T", " ")} UTC`);
+            // As in the commands (`inThisMode`): that sign-in is there from the first `connect` until everything is deleted.
+            if (signIn !== "there")
+                return [...(signIn === "none" ? [LOCAL.recordsNothingWhat, LOCAL.recordLabel] : [LOCAL.markerUnusable]), channelCommand(env, selfPath, LOCAL.connectCommand)].join("\n\n  ");
+            const { faultFixes, packageFault } = await import("../local_package.js");
+            const fault = packageFault(home);
+            return fault === null ? LOCAL.noAnswer(channelCommand(env, selfPath, LOCAL.statusCommand)) : [LOCAL.fault(fault), ...faultFixes(home, fault)].join("\n\n  ");
+        },
         fetch: globalThis.fetch,
         nowMs: Date.now,
         send: (message) => void process.stdout.write(`${JSON.stringify(message)}\n`),
@@ -31,6 +51,9 @@ export function serveMcp(argv, env, home) {
     process.stdin.on("data", (chunk) => {
         const lines = (pending + chunk).split("\n");
         pending = lines.pop() ?? "";
+        // An agent's window stays open across a switch, so each call goes by the mode of its own moment.
+        if (lines.length > 0)
+            enterMode(home, env);
         for (const line of lines)
             bridge.receive(line);
     });

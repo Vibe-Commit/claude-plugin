@@ -13,11 +13,12 @@
  * ⛔ **KEYED TAGS ARE THE MOST A RECORD HOLDS** — no message, no author, no diff text, no unkeyed hash. It rests here for at most 14 days
  * (`exp`). `off` and a revocation clear it. The records of another account stay until their own expiry and are never sent with this account's credential.
  */
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { withMachineLock } from "./machine_lock.js";
-import { commitObservedPath, commitOutboxDir, stateDir } from "./paths.js";
+import { cloudFile, hasModeFile, machineDir, switchesToCloud } from "./mode.js";
+import { commitObservedPath, commitOutboxDir, OUTBOX, outboxRoot, stateDir } from "./paths.js";
 export const OUTBOX_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 /** The most records one account's outbox holds; over it a new record is not written. */
 export const OUTBOX_MAX_RECORDS = 1000;
@@ -35,41 +36,88 @@ function fileCount(dir) {
         return 0;
     }
 }
+/** Every file of EVERY identity in these outboxes. */
+function* filesIn(roots) {
+    for (const root of roots) {
+        for (const identity of namesIn(root))
+            for (const name of namesIn(join(root, identity)))
+                yield { root, identity, name };
+    }
+}
+function namesIn(dir) {
+    try {
+        return readdirSync(dir);
+    }
+    catch {
+        return [];
+    }
+}
 /**
  * Delete every record of EVERY identity that is older than its 14 days (by the file's own age, one `stat` each). Run on every write and when the worker starts, so a full outbox of
- * expired records frees itself and an identity nobody reads again does not keep its files past the promise. Never throws.
+ * expired records frees itself and an identity nobody reads again does not keep its files past the promise. On a computer that has been in local mode also where
+ * an older client writes them: nobody sends those (`hideOutbox`). Never throws.
  */
-export function purgeExpired(home, nowMs) {
+export function purgeExpired(home, nowMs, roots = [outboxRoot(home), ...(hasModeFile(home) ? [join(machineDir(home), "state", OUTBOX)] : [])]) {
     let removed = 0;
+    for (const { root, identity, name } of filesIn(roots)) {
+        const path = join(root, identity, name);
+        try {
+            if (nowMs - statSync(path).mtimeMs > OUTBOX_TTL_MS) {
+                rmSync(path, { force: true });
+                removed += 1;
+            }
+        }
+        catch {
+            // gone already
+        }
+    }
+    return removed;
+}
+/**
+ * At the first switch to local mode: what waits goes where an older client doesn't look (`outboxRoot`), each file as it is, its age too. ⛔ Only at the first. This
+ * client has written there since, so what lies in the old place later is an older one's, which can have noted it in local mode. Never throws.
+ */
+export function hideOutbox(home) {
+    if (switchesToCloud(home).length > 0)
+        return;
+    const state = join(machineDir(home), "state");
+    for (const { root, identity, name } of filesIn([join(state, OUTBOX)])) {
+        try {
+            const dir = join(state, cloudFile(OUTBOX), identity);
+            mkdirSync(dir, { recursive: true, mode: 0o700 });
+            renameSync(join(root, identity, name), join(dir, name));
+        }
+        catch {
+            // It stays where it was, and goes by its 14 days.
+        }
+    }
+}
+/**
+ * In local mode nobody sends what still waits for the cloud, so nobody would delete it either. Its files go by the same 14 days, by their age alone: none is
+ * opened. Commits, and the notes of which sessions wait. Never throws.
+ */
+export function purgeCloudQueue(home, nowMs) {
+    const state = join(machineDir(home), "state");
+    purgeExpired(home, nowMs, [join(state, OUTBOX), join(state, cloudFile(OUTBOX))]);
+    const notes = join(state, "notices", "_session-targets");
     try {
-        const root = join(stateDir(home), "commit-outbox");
-        for (const identity of readdirSync(root)) {
-            const dir = join(root, identity);
-            let names;
-            try {
-                names = readdirSync(dir);
-            }
-            catch {
+        for (const name of readdirSync(notes)) {
+            // ⛔ A log goes with the note of how far it was read, by the log's age: that note alone would make the first lines of the next log look read. The record of
+            // where the session goes is deleted too, and first: with no log beside it nothing says whose it was, and the idle upload takes it for its own.
+            const stem = /^(.+)\.firings\.(?:jsonl|cursor)$/.exec(name)?.[1];
+            if (stem === undefined)
                 continue;
-            }
-            for (const name of names) {
-                const path = join(dir, name);
-                try {
-                    if (nowMs - statSync(path).mtimeMs > OUTBOX_TTL_MS) {
-                        rmSync(path, { force: true });
-                        removed += 1;
-                    }
-                }
-                catch {
-                    // gone already
-                }
-            }
+            const [log, cursor] = [join(notes, `${stem}.firings.jsonl`), join(notes, `${stem}.firings.cursor`)];
+            const written = statSync(log, { throwIfNoEntry: false })?.mtimeMs;
+            if (written !== undefined && nowMs - written <= OUTBOX_TTL_MS)
+                continue;
+            for (const path of [join(notes, `${stem}.targets`), cursor, log])
+                rmSync(path, { force: true });
         }
     }
     catch {
-        // no outbox
+        // no queue
     }
-    return removed;
 }
 // ---------------------------------------------------------------------------
 // The shas this identity observed (what a rewrite's collapsed intermediates are matched against)
@@ -361,7 +409,7 @@ export function removeObservations(paths) {
 export function clearOutboxFor(home, repo, keep = new Set(), onlyIdentity) {
     let removed = 0;
     try {
-        const root = join(stateDir(home), "commit-outbox");
+        const root = outboxRoot(home);
         for (const identity of onlyIdentity === undefined ? readdirSync(root) : [onlyIdentity]) {
             const dir = join(root, identity);
             for (const name of readdirSync(dir)) {

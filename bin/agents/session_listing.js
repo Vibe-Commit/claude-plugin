@@ -14,6 +14,7 @@
  */
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { packedCopyOf } from "../paths.js";
 /**
  * The entries of a directory, `null` when it is simply not there, and a THROW
  * for anything else (permissions, I/O) — the caller turns a throw into the
@@ -30,14 +31,15 @@ export function readEntries(dir) {
         throw err;
     }
 }
-/** One regular file's times, or null for anything that is not one. Never opens it. */
+/** One regular file's times, or null for anything that is not one. A session that Codex packed has the times of its packed copy. Never opens it. */
 export function sessionFile(path) {
     try {
         const stat = lstatSync(path);
         return stat.isFile() ? { path, mtimeMs: stat.mtimeMs } : null;
     }
     catch {
-        return null;
+        const packed = packedCopyOf(path);
+        return packed === null ? null : { path, mtimeMs: packed.mtimeMs };
     }
 }
 /** `<dir>/<name>` for each entry that is a real directory (a symlink is not one). */

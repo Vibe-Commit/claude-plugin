@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { headRef } from "./git.js";
 import { deliverSubagents, readSpan, recordCutter, refusesTarget, sendTimeoutMs, wait } from "./hooks/entry.js";
 import { UNSCANNED, capOf, findSubagentTranscriptsChecked, isolationOf, pastCursorOf } from "./session_targets.js";
+import { onDisk } from "./packed_sessions.js";
 import { sessionStatePath, subagentFileKey, subagentsDir } from "./paths.js";
 import { deliver, stickyBudget } from "./post.js";
 import { MAX_CLOSING_SHAS, MAX_SPOOLED_SHAS, deleteInferredSpool, inferredFullyResolved } from "./spool.js";
@@ -92,7 +93,7 @@ export function unreadableSubagents(home, env, transcriptPath, ledger, listing =
     for (const { path, fileKey, size } of found) {
         if (ledger !== null && fileState(ledger, fileKey).sentOffset === size)
             continue;
-        if (refused(() => closeSync(openSync(path, "r"))))
+        if (refused(() => closeSync(openSync(onDisk(path), "r"))))
             return { path };
     }
     // A folder that can be listed and not entered: its files have a name and nothing else, and the list above leaves them out.

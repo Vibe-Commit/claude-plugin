@@ -16,13 +16,14 @@
  * ## What a firing holds: paths and numbers only
  * No credential, no transcript content. The worker re-confines `transcript` and `announced` with `admitsTranscript` before every read.
  *
- * ## ⛔ A LEAF MODULE. It imports `paths` and `atomic_write` and nothing else of this package's, because `spool.ts` and `state.ts` both
+ * ## ⛔ A LEAF MODULE. It imports `paths`, `mode` and `atomic_write` and nothing else of this package's, because `spool.ts` and `state.ts` both
  * read liveness through it and neither may import the other.
  */
-import { appendFileSync, chmodSync, closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
+import { appendFileSync, chmodSync, closeSync, fstatSync, futimesSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
-import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionLivePath, targetsDir } from "./paths.js";
+import { hasModeFile } from "./mode.js";
+import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionLivePath, targetsDir, targetsDirIn } from "./paths.js";
 /**
  * The line format this build writes; it reads every version up to it. A reader sees a NEWER `v` as a stop sign, never as garbage (§3.14).
  *
@@ -35,8 +36,14 @@ import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionL
  *  - 5 (0.29.0): it asks a commit in which folder it was made, and says which of Codex's file changes it could place. An older one sends another repository's
  *    commit without its label, and that can't be put right later.
  *  - 6 (0.29.1): it sends sub-agents' files before the session's own. An older one closes a turn without their work, and no later upload files it there.
+ *  - 7 (0.30.0, only on a computer with a mode file): it knows that a session can have a part from local mode that may not go. An older one knows no local mode
+ *    and would send all of the session, also after a no.
  */
-export const FIRING_VERSION = 6;
+export const FIRING_VERSION = 7;
+/** On a computer that was never in local mode, so that nothing changes there. */
+const WITHOUT_MODE_FILE = 6;
+/** The version a line gets now. */
+export const lineVersion = (home) => (hasModeFile(home) ? FIRING_VERSION : WITHOUT_MODE_FILE);
 /** A line longer than this is not written: a firing is ~300 bytes, and one `O_APPEND` write of a small buffer is what keeps hooks lock-free. */
 export const MAX_FIRING_BYTES = 32 * 1024;
 /** After this many uncaught throws on one firing, the worker skips it. A firing only sets an EOF, so the next one still covers its bytes. */
@@ -79,10 +86,13 @@ export function appendFiring(home, sessionId, firing) {
     }
 }
 /**
- * What the hook calls: `appendFiring`, and if the line is refused while it carries a `sub` map, once more WITHOUT it (uncapped, the behaviour before
+ * What the hook calls, and the only way a line is written: `appendFiring` with the version for this computer, and if the line is refused while it carries a `sub` map, once more WITHOUT it (uncapped, the behaviour before
  * the cap existed). The map is the one part of a line that grows with the session; the cap must never cost a firing. Never throws.
  */
-export function recordFiring(home, sessionId, firing) {
+export function recordFiring(home, sessionId, line) {
+    // ⛔ First, as every line begins: `raiseLines` changes it in its place.
+    const v = lineVersion(home);
+    const firing = Object.assign({ v }, line, { v });
     if (appendFiring(home, sessionId, firing))
         return true;
     // Drop order when a line is over MAX_FIRING_BYTES: `sub` first (uncapped replay, today's behaviour), then `roots` (no recovery). Never the firing.
@@ -93,6 +103,46 @@ export function recordFiring(home, sessionId, firing) {
         return false;
     const { roots: _roots, ...withoutBoth } = withoutSub;
     return appendFiring(home, sessionId, withoutBoth);
+}
+/**
+ * What was recorded in the cloud's folder before the computer went to local mode gets the version of now. ⛔ The session of such a line can go on in local mode, and
+ * the end of a session is sent as far as its file goes by then: an older worker would take along what local mode recorded.
+ *
+ * One byte in its place, and nothing else, because a hook may be adding a line at this moment. Never throws: a log that can't be changed stays as it is.
+ */
+export function raiseLines(state) {
+    const folder = targetsDirIn(state);
+    let names = [];
+    try {
+        names = readdirSync(folder).filter((name) => name.endsWith(".firings.jsonl"));
+    }
+    catch {
+        // Nothing was ever recorded there.
+    }
+    const begins = Buffer.from('{"v":');
+    for (const name of names) {
+        let fd = null;
+        try {
+            fd = openSync(join(folder, name), "r+");
+            const { atime, mtime, size } = fstatSync(fd);
+            const log = readFileSync(fd);
+            for (let at = 0; at < log.length; at = log.indexOf(0x0a, at) + 1 || log.length) {
+                const version = at + begins.length;
+                if (log.subarray(at, version).equals(begins) && log[version + 1] === 0x2c && log[version] < 0x30 + FIRING_VERSION)
+                    writeSync(fd, String(FIRING_VERSION), version);
+            }
+            // ⛔ Its age says when it is thrown away (`commit_outbox.ts`). A line that was added meanwhile is new.
+            if (fstatSync(fd).size === size)
+                futimesSync(fd, atime, mtime);
+        }
+        catch {
+            // The others are still raised.
+        }
+        finally {
+            if (fd !== null)
+                closeSync(fd);
+        }
+    }
 }
 /**
  * The firings from `from` (a cursor offset) on. Never throws: an unreadable log reads as empty.
@@ -106,6 +156,9 @@ export function readFirings(home, sessionId, from = 0) {
     try {
         fd = openSync(sessionFiringsPath(home, sessionId), "r");
         const size = fstatSync(fd).size;
+        // Past its end: that was said of an earlier log under this name. Read again, a line that went already changes nothing.
+        if (from > size)
+            from = 0;
         if (!Number.isSafeInteger(from) || from < 0 || from >= size)
             return { ...empty, through: Math.min(Math.max(from, 0), size) };
         const buf = Buffer.alloc(size - from);

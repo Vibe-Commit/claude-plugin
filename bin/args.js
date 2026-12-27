@@ -30,6 +30,10 @@ export const FLAG_TABLE = {
         // T7 (4.9, B3): skips the earlier-sessions offer, its question and the test capture. A `connect` flag, never a "yes" (D65 §DR7).
         { name: "--no-backfill", value: false },
         { name: "--typed", value: false },
+        { name: "--local", value: false },
+        { name: "--cloud", value: false },
+        { name: "--read-old-sessions", value: false },
+        { name: "--upload-history", value: true },
         { name: "--agents", value: true },
         { name: "--agent", value: true, equalsOnly: true },
     ],
@@ -40,8 +44,12 @@ export const FLAG_TABLE = {
         { name: "--device", value: false },
     ],
     scan: [{ name: "--json", value: false }],
-    why: [{ name: "--json", value: false }],
+    why: [
+        { name: "--json", value: false },
+        { name: "--local", value: false },
+    ],
     read: [
+        { name: "--local", value: false },
         { name: "--turns", value: true },
         { name: "--view", value: true },
     ],
@@ -57,9 +65,16 @@ export const FLAG_TABLE = {
         { name: "--json", value: false },
     ],
     status: [{ name: "--json", value: false }],
-    off: [],
+    off: [
+        { name: "--local", value: false },
+        { name: "--delete", value: false },
+        { name: "--cancel", value: false },
+    ],
     backfill: [],
-    erase: [{ name: "--cancel", value: false }],
+    erase: [
+        { name: "--cancel", value: false },
+        { name: "--local", value: false },
+    ],
     machines: [],
     // `--repo` is given once for Copilot and may repeat for CodeRabbit; the verb reads the repeats itself.
     integrations: [

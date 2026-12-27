@@ -25,6 +25,7 @@ import { GRANTS_VERB_BODY_BYTES, planSync, syncGrants } from "./grants_sync.js";
 import { readPerClone } from "./machine_state.js";
 import { countPendingRevokes } from "./pending_revoke_file.js";
 import { ingestUrl } from "./post.js";
+import { modeAt } from "./mode.js";
 import { boundIdentity } from "./upload_account.js";
 import { STATUS } from "./copy/index.js";
 import { wrap } from "./term.js";
@@ -63,7 +64,8 @@ options = {}) {
             return { kind: "skipped" };
         const grants = read.kind === "ok" ? read.grants : EMPTY_GRANTS;
         const consented = consentedSlugs(ctx.home);
-        const first = grants.synced_at === null;
+        // In local mode there is no account to save anything to, so there is nothing to announce.
+        const first = grants.synced_at === null && modeAt(ctx.home) === "cloud";
         let disclosed = false;
         if (first) {
             // ⛔ A first sync that cannot say what it is saving waits.

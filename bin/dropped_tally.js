@@ -18,11 +18,12 @@ export const DROPPED_TALLY_NAME = "dropped-commits.tally";
  *   held_unmatched      the commit named a session that matches none (`env_session_unmatched`), or any other line that never goes on the wire; consumed by a 2xx
  *   agent_mismatch      no id, the commit's agent is known, and the only live session is a different known agent (D5): refused at `post-commit`, no line written
  *   walk_failed         two agents were evidenced and the process walk could not name the nearest (D4/D9): refused at `post-commit`, no line written
+ *   head_unread         git did not say which commit was made: nothing to write a line about
  *   pending_before_turn a waiting line observed before the turn being delivered started, or a stale session with no turn start: dropped by the promotion bound
  *   pending_over_cap    a waiting line past `MAX_PENDING_SHAS`: only the newest are kept
  *   torn                a malformed line inside a consumed region of the spool
  */
-export const DROP_REASONS = ["held_ambiguous", "held_unmatched", "agent_mismatch", "walk_failed", "pending_before_turn", "pending_over_cap", "torn"];
+export const DROP_REASONS = ["held_ambiguous", "held_unmatched", "agent_mismatch", "walk_failed", "head_unread", "pending_before_turn", "pending_over_cap", "torn"];
 const SHAPE = { reasons: new Set(DROP_REASONS) };
 /** Count `n` (default 1) commit lines dropped for one reason, in this repo. Never throws. Call it BEFORE the delete it describes. */
 export function recordDropped(home, repoKey, reason, n = 1, nowMs = Date.now()) {

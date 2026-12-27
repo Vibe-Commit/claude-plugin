@@ -25,6 +25,7 @@ import { EXIT } from "../exit.js";
 import { onceStrictRepoSlug } from "../git.js";
 import { readTools } from "../history_tools.js";
 import { channelCommand, resolveOnPath } from "../install.js";
+import { modeAt, personsEnv } from "../mode.js";
 import { mcpUrl } from "../oauth/discovery.js";
 import { readWithSession } from "../oauth/signin.js";
 import { terminalSafe } from "../printable.js";
@@ -162,7 +163,7 @@ export async function resumeVerb(ctx, argv, deps) {
     agent ??= installed.find((id) => id === running) ?? installed.find((id) => id !== from) ?? installed[0];
     // 4. Load it, say what came of it, open it.
     const composed = compose(recorded, [...(last === "missing" ? [RESUME.lastTurnNotHere(picked)] : []), ...(earlier === null ? [] : [RESUME.earlierNotLoaded(earlier)])]);
-    const opening = await load({ home: ctx.home, env: ctx.env, agent, program: resolveOnPath(ctx.env, PROGRAMS[agent]), cwd: ctx.cwd, conversation: picked, from, messages: composed.messages, nowMs: ctx.now().getTime() });
+    const opening = await load({ home: ctx.home, env: ctx.env, agent, program: resolveOnPath(ctx.env, PROGRAMS[agent]), cwd: ctx.cwd, conversation: picked, from, messages: composed.messages, nowMs: ctx.now().getTime(), startNothing: !asks && modeAt(ctx.home) !== "cloud" });
     const missing = recorded.at(-1)?.turns.filter((t) => t.status !== "served") ?? [];
     const say = (text) => writeLines(ctx.stdout, wrap(text, 2));
     if (opening.loaded) {
@@ -358,7 +359,7 @@ function openHere({ program, args }, ctx) {
             process.off("SIGINT", ignore);
             resolve(how);
         };
-        const child = spawn(program, [...args], { cwd: ctx.cwd, env: ctx.env, stdio: "inherit" });
+        const child = spawn(program, [...args], { cwd: ctx.cwd, env: personsEnv(ctx.env), stdio: "inherit" });
         child.on("error", () => end(null));
         child.on("close", (code, signal) => end(code ?? signal));
     });

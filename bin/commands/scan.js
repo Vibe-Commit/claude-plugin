@@ -198,7 +198,7 @@ function emptyAgents() {
 export function scanMachine(home, env, deps = {}) {
     const find = makeWalk(deps.readEntries ?? readEntries);
     let ambiguous = 0;
-    let missing = 0;
+    const missing = [];
     let nonRepo = 0;
     let gitSilent = 0;
     let unindexed = 0;
@@ -219,7 +219,7 @@ export function scanMachine(home, env, deps = {}) {
                     dir = realpathSync(row.cwd);
                 }
                 catch {
-                    missing += 1;
+                    missing.push({ agent: dialect.id, session: row.session });
                     continue;
                 }
                 placed.push({ agent: dialect.id, session: row.session, dir });
@@ -237,7 +237,7 @@ export function scanMachine(home, env, deps = {}) {
                 if (resolution.kind === "ambiguous")
                     ambiguous += folder.sessions.length;
                 else if (resolution.kind === "missing")
-                    missing += folder.sessions.length;
+                    missing.push(...folder.sessions.map((session) => ({ agent: dialect.id, session })));
                 else {
                     for (const session of folder.sessions) {
                         placed.push({ agent: dialect.id, session, dir: resolution.dir });
@@ -298,7 +298,6 @@ export function scanMachine(home, env, deps = {}) {
             const known = noRemoteByCommonDir.get(tree.commonDir);
             if (known === undefined || tree.top < known)
                 noRemoteByCommonDir.set(tree.commonDir, tree.top);
-            continue;
         }
         const at = session.startedMs ?? session.mtimeMs;
         let group = groups.get(tree.slug);
@@ -321,7 +320,7 @@ export function scanMachine(home, env, deps = {}) {
         group.trees.set(tree.top, tree);
         group.members.push({ agent, session, dir, clone: tree.top, commonDir: tree.commonDir });
     }
-    const repos = [...groups.values()]
+    const all = [...groups.values()]
         .map((group) => ({
         slug: group.slug,
         sessions: group.sessions,
@@ -338,12 +337,14 @@ export function scanMachine(home, env, deps = {}) {
         .sort((a, b) => b.latestMs - a.latestMs || (a.slug < b.slug ? -1 : 1));
     const folders = [...folderGroups.values()].sort((a, b) => b.latestMs - a.latestMs || (a.path < b.path ? -1 : 1));
     return {
-        repos,
+        repos: all.filter(({ slug }) => !slug.startsWith("local:")),
+        withoutRemote: all.filter(({ slug }) => slug.startsWith("local:")),
         folders,
+        withoutFolder: missing,
         notListed: {
             noRemote: [...noRemoteByCommonDir.values()].sort(),
             ambiguousSessions: ambiguous,
-            missingFolderSessions: missing,
+            missingFolderSessions: missing.length,
             nonRepoSessions: nonRepo,
             gitSilentSessions: gitSilent,
             pathReusedSessions: reused,

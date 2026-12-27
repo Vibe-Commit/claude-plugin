@@ -178,14 +178,14 @@ export function createBridge(deps) {
                     deps.send({ jsonrpc: "2.0", id, error: answer.error });
                     return;
                 case "not-authorized":
-                    return reply(toolError(notAuthorized(answer.authorized)));
+                    return reply(toolError((await deps.localProblem?.(answer.authorized.kind !== "no-session" ? "there" : answer.authorized.load.kind === "absent" ? "none" : "unusable")) ?? notAuthorized(answer.authorized)));
                 case "unauthorized":
                     // Refused again straight after a refresh: this sign-in is over, whatever its dates say.
                     return reply(toolError(MCP.signInEnded(setUpCommandFor(deps.env, deps.selfPath))));
                 case "http-error":
-                    return reply(toolError(MCP.serverError(answer.status)));
+                    return reply(toolError((await deps.localProblem?.("there")) ?? MCP.serverError(answer.status)));
                 case "unreachable":
-                    return reply(toolError(late.aborted ? MCP.noAnswerInTime(limitMs / 1000) : MCP.unreachable));
+                    return reply(toolError((await deps.localProblem?.("there")) ?? (late.aborted ? MCP.noAnswerInTime(limitMs / 1000) : MCP.unreachable)));
             }
         }
         finally {

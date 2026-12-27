@@ -7,7 +7,9 @@
  * name came from.
  */
 import { normalizeSlug, ownerOfSlug, readAccountState, readGrants } from "./consent.js";
+import { unnamedSlugsOf } from "./git.js";
 import { readPerClone } from "./machine_state.js";
+import { modeAt } from "./mode.js";
 /**
  * The predicate for one call: grants and the account record are read once, and the per-clone consents are resolved to their remotes at most once, and only when a name needs them (each
  * resolution is a `git remote get-url`, so a hook asking about many names must not pay for each). A resolution lasts as long as the closure, which a caller makes per call and drops.
@@ -26,7 +28,8 @@ export function slugConsent(home) {
             return false;
         if (grants !== null && (grants.repos.includes(name) || grants.owners.includes(ownerOfSlug(name))))
             return true;
-        perCloneSlugs ??= new Set(readPerClone(home).flatMap((c) => (c.slug === null ? [] : [normalizeSlug(c.slug)])));
+        const unnamed = (commonDir) => (modeAt(home) === "local" ? unnamedSlugsOf(commonDir).map(normalizeSlug) : []);
+        perCloneSlugs ??= new Set(readPerClone(home).flatMap((c) => (c.slug === null ? unnamed(c.commonDir) : [normalizeSlug(c.slug)])));
         return perCloneSlugs.has(name);
     };
 }

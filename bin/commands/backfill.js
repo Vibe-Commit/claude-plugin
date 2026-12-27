@@ -47,7 +47,7 @@ import { EXIT } from "../exit.js";
 import { firstReflogSeconds, onceStrictRepoSlug, strictProbe, unlessSilent } from "../git.js";
 import { FOLDER_REPOSITORY_FORBIDDEN, planChunk } from "../policy.js";
 import { CAPTURE_NOT_APPROVED, ingestUrl } from "../post.js";
-import { antigravityConversationOf, isCodexFoldId, piSessionOf } from "../paths.js";
+import { antigravityConversationOf, isCodexFoldId, packedCopyOf, piSessionOf, sessionFileStem } from "../paths.js";
 import { readAncestry } from "../process_ancestry.js";
 import { resolveProjectKeys } from "../project.js";
 import { TOP_LEVEL_CWD_ONLY, capOf, codexFoldSkipOf, findSubagentTranscriptsChecked, forgetCodexFoldSkips, groupKey, loadTargetRecord, scanTranscriptKeys, stopKeyOf, stopTarget, workTreeRootOf } from "../session_targets.js";
@@ -55,7 +55,14 @@ import { SESSION_LIVE_WINDOW_MS } from "../spool.js";
 import { hookFired, repliesEnded, runsThisCommand } from "../unhooked.js";
 import { forgetOffer } from "../machine_state.js";
 import { fileSize, recordCutter } from "../hooks/entry.js";
-import { fileState, loadSessionState, sealIsCurrent } from "../state.js";
+import { fileState, loadSessionState, sealIsCurrent, sentStreams } from "../state.js";
+import { HISTORY } from "../copy/history.js";
+import { LOCAL } from "../copy/local.js";
+import { isLocals } from "../locals_first.js";
+import { isSettled, readDone } from "../history_state.js";
+import { isErased, readErased } from "../erased_list.js";
+import { modeAt, readMode } from "../mode.js";
+import { onDisk, withUnpacked } from "../packed_sessions.js";
 import { terminalSafe } from "../printable.js";
 import { glyph, paint, renderErrorBlock, tildePath, truncateMiddle, truncatePath, wrap, WRAP_COLUMNS } from "../term.js";
 import { canAsk } from "../terminal.js";
@@ -70,6 +77,8 @@ import { olderThanClone, scanMachine } from "./scan.js";
 import { renderVerbHelp } from "../verb_help.js";
 /** A transcript larger than this on disk is not offered (the 50 MiB policy cap). Sub-agent streams are not capped. */
 const MAX_SESSION_BYTES = 50 * 1024 * 1024;
+/** Local mode reads a file of any size, in pieces: the largest sessions hold a good part of the commits. */
+const maxSessionBytes = (home) => (modeAt(home) === "local" ? Infinity : MAX_SESSION_BYTES);
 /** How long a repo's upload runs before the static `…` line appears (§10.14: "over 4 s"). */
 const SLOW_REPO_MS = 4_000;
 /** So many unreadable files are named under the summary, one for a session. */
@@ -100,15 +109,27 @@ function sessionIdOf(agent, path) {
     // Claude Code: `<session id>.jsonl`. Cursor: `<conversation id>/<conversation id>.jsonl`.
     return stem === "" ? null : stem;
 }
-/** A regular file's size and time. `lstat`, so a symlink is not a session; metadata only. */
+/** How much larger a session is than its packed copy: 3.2 times, over the 1,246 on the author's machine, and rather too much than too little. */
+const UNPACKED_TIMES = 4;
+/** A regular file's size and time. `lstat`, so a symlink is not a session; metadata only, except of a packed session after the yes (`onDisk`). */
 function statFile(path) {
     try {
-        const stat = lstatSync(path);
+        const stat = lstatSync(onDisk(path));
         return stat.isFile() ? { size: stat.size, mtimeMs: stat.mtimeMs } : null;
     }
     catch {
-        return null;
+        const packed = packedCopyOf(path);
+        return packed === null ? null : { size: packed.size * UNPACKED_TIMES, mtimeMs: packed.mtimeMs, packed: packed.size };
     }
+}
+const isOverSize = (home, found) => (found.packed ?? found.size) > maxSessionBytes(home);
+/**
+ * Has all of this stream gone to the session's ledger `state`? Of a packed one, whose size nobody knows before it is read: something went, and the session was
+ * closed after its last line. A close sends everything first.
+ */
+function allSent(state, fileKey, found) {
+    const { sentOffset } = fileState(state, fileKey);
+    return found.packed === undefined ? sentOffset >= found.size : sentOffset > 0 && sealIsCurrent(state) && state.finalized.at >= found.mtimeMs;
 }
 /**
  * Plan the offer from a scan. ⛔ Opens no transcript: a session's size is its `lstat`, and "unsent" is a comparison with the
@@ -147,7 +168,15 @@ export function planBackfill(ctx, scanFn = scanMachine) {
     let total = 0;
     let cursorSessions = 0;
     let overSize = 0;
-    for (const repo of scanned.repos) {
+    const local = modeAt(ctx.home) === "local";
+    const wasLocal = readMode(ctx.home).kind === "ok";
+    const erased = readErased(ctx.home);
+    // One that local mode recorded goes with the links of its commits (`upload_history.ts`). From here it would go without, and they couldn't follow.
+    const heldHere = new Set();
+    const isHeld = (sessionId) => !local && wasLocal && isLocals(ctx.home, sessionId) && heldHere.add(sessionId) !== undefined;
+    const isGone = (sessionId) => erased === "unreadable" || (sessionId !== null && (erased.has(sessionId) || isHeld(sessionId)));
+    const sentWhole = [];
+    for (const repo of local ? [...scanned.repos, ...(scanned.withoutRemote ?? [])] : scanned.repos) {
         const candidates = [];
         const admitted = new Map();
         for (const member of repo.members ?? []) {
@@ -166,12 +195,15 @@ export function planBackfill(ctx, scanFn = scanMachine) {
             if (found === null || isTaken(member.session.path))
                 continue;
             const sessionId = sessionIdOf(member.agent, member.session.path);
-            const sent = sessionId === null
-                ? 0
-                : fileState(loadSessionState(ctx.home, { repoKey: member.clone, sessionId }), "main").sentOffset;
-            if (sent >= found.size)
+            if (isGone(sessionId))
                 continue;
-            if (member.agent === "codex-cli" && sessionId !== null && codexChildSettled(ctx.home, notes, sessionId, found.size))
+            if (sessionId === null ? found.size === 0 : allSent(loadSessionState(ctx.home, { repoKey: member.clone, sessionId }), "main", found)) {
+                const first = local && member.agent !== "cursor" ? firstReflogOf(member.clone) : null;
+                if (typeof first === "number" && !olderThanClone(found.mtimeMs, first))
+                    sentWhole.push({ ...candidateOf(member, repo.slug, sessionId, found), firstReflogSec: first });
+                continue;
+            }
+            if (member.agent === "codex-cli" && sessionId !== null && codexChildSettled(ctx.home, notes, sessionId, found))
                 continue;
             if (member.agent === "cursor") {
                 cursorSessions += 1;
@@ -190,7 +222,7 @@ export function planBackfill(ctx, scanFn = scanMachine) {
             // ⛔ The scan's own test once more: it makes none where git told it that there is no reflog, whatever the reason.
             if (olderThanClone(found.mtimeMs, firstReflogSec))
                 continue;
-            if (found.size > MAX_SESSION_BYTES) {
+            if (isOverSize(ctx.home, found)) {
                 overSize += 1;
                 continue;
             }
@@ -203,7 +235,8 @@ export function planBackfill(ctx, scanFn = scanMachine) {
         repos.push({ slug: repo.slug, candidates });
         total += candidates.length;
     }
-    const parent = planParentSessions(ctx, scanned, notes, isTaken);
+    const outside = [];
+    const parent = planParentSessions(ctx, scanned, notes, isTaken, isGone, outside);
     total += parent.length;
     return {
         repos,
@@ -213,8 +246,26 @@ export function planBackfill(ctx, scanFn = scanMachine) {
         overSize,
         gitSilent,
         recordUnreadable,
+        folderGone: countFolderGone(ctx.home, scanned.withoutFolder ?? [], isGone),
+        ...(local ? { sent: sentWhole, outside } : {}),
+        ...(heldHere.size === 0 ? {} : { heldHere: { count: countNotMoved(ctx.home, heldHere), command: channelCommand(ctx.env, ctx.selfPath ?? "", LOCAL.toCloudCommand) } }),
         noReflog: [...noReflog.entries()].map(([path, sessions]) => ({ path, sessions })).sort((a, b) => (a.path < b.path ? -1 : 1)),
     };
+}
+/** Those that no account has yet. */
+function countNotMoved(home, sessions) {
+    const moved = new Set(readDone(home).flatMap((one) => (isSettled(one) ? [one.id] : [])));
+    return [...sessions].filter((id) => !moved.has(id)).length;
+}
+/** How many sessions whose folder is gone never went. The ones recorded while their folder was there are not left out of anything. */
+function countFolderGone(home, members, isGone) {
+    if (members.length === 0)
+        return 0;
+    const sent = sentStreams(home);
+    return members.filter(({ agent, session }) => {
+        const id = sessionIdOf(agent, session.path);
+        return !isGone(id) && (id === null || !(sent.has(sessionFileStem(id)) || sent.has(`agent-${id}`)));
+    }).length;
 }
 /**
  * The sessions run from folders outside every repository, minus those already fully delivered. ⛔ Opens no transcript. Offered only
@@ -223,7 +274,9 @@ export function planBackfill(ctx, scanFn = scanMachine) {
  * record says it is settled with every target's ledger at its end is done; one that touched nothing chosen is re-checked each run
  * (cheap, and a later grant may change the answer), which the offer says plainly.
  */
-function planParentSessions(ctx, scanned, notes, isTaken) {
+function planParentSessions(ctx, scanned, notes, isTaken, isGone, 
+/** Filled with the ones that are done. */
+doneOnes) {
     const nowMs = (ctx.now ?? (() => new Date()))().getTime();
     if (!hasAnyConsent(ctx.home))
         return [];
@@ -236,16 +289,15 @@ function planParentSessions(ctx, scanned, notes, isTaken) {
             if (!agentIsolatesRecords(member.agent))
                 continue;
             const found = statFile(member.session.path);
-            if (found === null || found.size > MAX_SESSION_BYTES || isTaken(member.session.path))
+            if (found === null || isOverSize(ctx.home, found) || isTaken(member.session.path))
                 continue;
             const sessionId = sessionIdOf(member.agent, member.session.path);
-            if (sessionId === null)
+            if (sessionId === null || isGone(sessionId))
                 continue;
-            if (member.agent === "codex-cli" && codexChildSettled(ctx.home, notes, sessionId, found.size))
+            if (member.agent === "codex-cli" && codexChildSettled(ctx.home, notes, sessionId, found))
                 continue;
-            if (parentDone(ctx.home, ctx.env, sessionId, member.session.path, found.size, nowMs - found.mtimeMs >= SESSION_LIVE_WINDOW_MS))
-                continue;
-            out.push({
+            const done = parentDone(ctx.home, ctx.env, sessionId, member.session.path, found, nowMs - found.mtimeMs >= SESSION_LIVE_WINDOW_MS);
+            (done ? doneOnes : out).push({
                 agent: member.agent,
                 sessionId,
                 path: member.session.path,
@@ -262,13 +314,13 @@ function planParentSessions(ctx, scanned, notes, isTaken) {
  * A Codex thread a previous run found to be a sub-agent, with nothing left for a run to do (`codex_children_state.ts`): sent with its
  * parent to its current size, judged unable to fold, or naming no parent. Opens no transcript: notes and ledgers only.
  */
-function codexChildSettled(home, notes, threadId, size) {
+function codexChildSettled(home, notes, threadId, found) {
     const note = notes.get(threadId);
     if (note === undefined)
         return false;
     if (note.parent === null || note.skip !== undefined)
         return true;
-    return sentAcrossTargets(home, note.parent, `agent-${threadId}`) >= size;
+    return ledgersOf(home, note.parent).some((state) => allSent(state, `agent-${threadId}`, found));
 }
 /**
  * Has this target's ledger sent EVERY stream of the session to its end (C29 ii)? The main stream to `mainEof` and each delegated file to
@@ -296,10 +348,14 @@ function streamsSentTo(state, mainEof, subs, sizeCap) {
  *     far (bytes appended since are offered, not skipped for ever), and a session that named no repository at all whose launch
  *     folder is granted now but has no folder target yet is not done.
  */
-function parentDone(home, env, sessionId, transcriptPath, size, quiet) {
+function parentDone(home, env, sessionId, transcriptPath, found, quiet) {
     const record = loadTargetRecord(home, sessionId);
     if (record === null || !record.settled)
         return false;
+    // Of a packed session: what the scan saw is all of it, when the scan came after its last line.
+    if (found.packed !== undefined && record.updatedAt < found.mtimeMs)
+        return false;
+    const size = found.packed === undefined ? found.size : (record.scan.main?.size ?? -1);
     // ⛔ C29 (i): THE SCAN MUST HAVE SEEN EVERY STREAM AS IT IS NOW. `settled` says the streams that were scanned were read to their end;
     // it says nothing about a delegated file that appeared, or a file that GREW, since. Each stream's cursor remembers the size it
     // scanned (`size`), so a stream whose file is a different size now has unread bytes, and a stream with no cursor at all was never read.
@@ -406,6 +462,10 @@ function notOfferedLines(plan, colour, home) {
         // Left-cut to leave room for the sentence around it (§13.4); the clone's last segments identify it.
         lines.push(...wrap(BACKFILL.noReflogNote(clone.sessions, truncatePath(tildePath(clone.path, home), 40)), ROW_INDENT));
     }
+    if (plan.heldHere !== undefined && plan.heldHere.count > 0)
+        lines.push(...wrap(HISTORY.heldHere(plan.heldHere.count, plan.heldHere.command), ROW_INDENT));
+    if ((plan.folderGone ?? 0) > 0)
+        lines.push(...wrap(BACKFILL.folderGoneNote(plan.folderGone), ROW_INDENT));
     return lines.map((line) => paint(colour, "muted", line));
 }
 /**
@@ -592,12 +652,10 @@ function classify(outcome, open) {
 }
 /** The most of a stream any of the session's target ledgers has sent. */
 function sentAcrossTargets(home, sessionId, fileKey) {
-    let most = 0;
-    for (const target of loadTargetRecord(home, sessionId)?.targets ?? []) {
-        most = Math.max(most, fileState(loadSessionState(home, { repoKey: target.ledgerKey, sessionId }), fileKey).sentOffset);
-    }
-    return most;
+    return Math.max(0, ...ledgersOf(home, sessionId).map((state) => fileState(state, fileKey).sentOffset));
 }
+/** What each target of the session was sent. */
+const ledgersOf = (home, sessionId) => (loadTargetRecord(home, sessionId)?.targets ?? []).map(({ ledgerKey }) => loadSessionState(home, { repoKey: ledgerKey, sessionId }));
 const CODEX_SKIP_REASON = {
     header: BACKFILL.codexHeaderUnreadable,
     "no-parent": BACKFILL.codexNoParent,
@@ -609,7 +667,7 @@ const CODEX_SKIP_REASON = {
  * this call. A rollout that is not a root is never uploaded under its own id: a child goes with its parent (the parent's close sends
  * it first, `findSubagentTranscriptsChecked`), and one that cannot be told or matched is skipped with its reason.
  */
-function codexAdmission(run, path, closeParent) {
+function codexAdmission(run, path, closeParent, refusalOf) {
     const what = classifyCodexRollout(path, run.codexIndex());
     if (what.kind === "root")
         return null;
@@ -630,6 +688,7 @@ function codexAdmission(run, path, closeParent) {
         path,
         sentBefore: sentAcrossTargets(run.ctx.home, parentId, fileKey),
         closeParent: (parentPath) => closeParent(parentPath, parentId),
+        refusal: (parentPath) => (parentPath === undefined ? refusalOf(path, what.childId) : refusalOf(parentPath, parentId)),
     });
     return { kind: "deferred" };
 }
@@ -643,9 +702,13 @@ function codexAdmission(run, path, closeParent) {
 function codexChildResult(run, child, parentClose) {
     const home = run.ctx.home;
     // Before what was sent: a part may have gone, and the rest not.
-    if (parentClose?.kind === "failed" || parentClose?.kind === "held")
+    if (parentClose?.kind === "failed" || parentClose?.kind === "held" || (parentClose !== undefined && isNoNow(parentClose)))
         return parentClose;
     const sent = sentAcrossTargets(home, child.parentId, child.fileKey);
+    // ⛔ Before the file is measured, which unpacks it.
+    const refused = sent > 0 ? child.refusal() : null;
+    if (refused !== null && isNoNow(refused))
+        return sent > child.sentBefore ? { kind: "uploaded" } : refused;
     const part = sent > 0 && recordsAfter(child.path, sent);
     if (!part && sent > child.sentBefore)
         return { kind: "uploaded" };
@@ -668,6 +731,8 @@ function codexChildResult(run, child, parentClose) {
     run.learned.set(child.childId, { parent: child.parentId, skip: verdict });
     return { kind: "skipped", reason: CODEX_CHILD_SKIP_REASON[verdict] };
 }
+/** Somebody turned it off or erased it since the yes. */
+const isNoNow = (result) => result.kind === "skipped" && (result.reason === BACKFILL.turnedOff || result.reason === BACKFILL.erased);
 /** Is there more to send after `sent`? Not a last line that was never finished and is longer than a request may be: it never goes. Nor a file that is gone. */
 function recordsAfter(path, sent) {
     const size = fileSize(path) ?? 0;
@@ -706,11 +771,19 @@ async function closeCodexParents(run) {
         if (parent === undefined)
             continue;
         judged.add(child.parentId);
-        const listing = findSubagentTranscriptsChecked(home, env, parent.rollout);
-        const owed = new Set(run.children.filter((c) => c.parentId === child.parentId).map((c) => c.fileKey));
-        if (listing.listFailed || !listing.found.some((stream) => owed.has(stream.fileKey)))
+        // ⛔ AGAIN, BEFORE THE DISCOVERY, WHICH UNPACKS AND READS THEM: other sessions went since these were met, and somebody can have said no.
+        const refused = child.refusal(parent.rollout) ?? run.children.flatMap((c) => (c.parentId === child.parentId ? (c.refusal() ?? []) : [])).find(isNoNow);
+        if (refused !== undefined) {
+            closed.set(child.parentId, refused);
             continue;
-        closed.set(child.parentId, await child.closeParent(parent.rollout));
+        }
+        await withUnpacked(home, async () => {
+            const listing = findSubagentTranscriptsChecked(home, env, parent.rollout);
+            const owed = new Set(run.children.filter((c) => c.parentId === child.parentId).map((c) => c.fileKey));
+            if (listing.listFailed || !listing.found.some((stream) => owed.has(stream.fileKey)))
+                return;
+            closed.set(child.parentId, await child.closeParent(parent.rollout));
+        });
     }
     return closed;
 }
@@ -739,21 +812,42 @@ async function closeOnce(run, input) {
     const outcome = await run.close(input);
     return outcome.kind === "refused" ? run.close(input) : outcome;
 }
-async function uploadOne(run, candidate) {
-    const { ctx } = run;
-    const found = statFile(candidate.path);
+/** When it was last written to. ⛔ By the names in its folder alone: nothing is unpacked before every question about the session is answered. */
+const quietSince = (path) => {
+    try {
+        const stat = lstatSync(path, { throwIfNoEntry: false });
+        return stat?.isFile() === true ? stat.mtimeMs : stat === undefined ? (packedCopyOf(path)?.mtimeMs ?? null) : null;
+    }
+    catch {
+        // A folder that can't be looked into any more. It costs this session, and not the ones after it.
+        return null;
+    }
+};
+/** The session's file, unpacked where Codex packed it, or why it can't be sent. */
+function readableFile(home, path) {
+    const found = statFile(path);
     if (found === null)
         return { kind: "skipped", reason: BACKFILL.fileGone };
+    if (found.packed !== undefined)
+        return { kind: "failed", reason: BACKFILL.couldntBeRead };
     // The plan leaves these out; the file may have grown since, so the run still holds the line.
-    if (found.size > MAX_SESSION_BYTES)
-        return { kind: "skipped", reason: BACKFILL.overSize };
+    return isOverSize(home, found) ? { kind: "skipped", reason: BACKFILL.overSize } : found;
+}
+const isResult = (answer) => "kind" in answer;
+/** The questions about a session that need no look into it, as things are now. */
+function askAgain({ ctx }, candidate) {
+    const quiet = quietSince(candidate.path);
+    if (quiet === null)
+        return { kind: "skipped", reason: BACKFILL.fileGone };
     if (!admitsTranscript(ctx.home, ctx.env, candidate.path)) {
         return { kind: "skipped", reason: BACKFILL.outsideAgentFolder };
     }
     if (candidate.sessionId === null)
         return { kind: "failed", reason: BACKFILL.unrecognisedFileName };
+    if (isErased(ctx.home, candidate.sessionId))
+        return { kind: "skipped", reason: BACKFILL.erased };
     // ⛔ The plan's test for this file too: a Codex sub-agent's candidate comes here again with its parent's, which the plan may have left out.
-    if (candidate.firstReflogSec !== undefined && olderThanClone(found.mtimeMs, candidate.firstReflogSec))
+    if (candidate.firstReflogSec !== undefined && olderThanClone(quiet, candidate.firstReflogSec))
         return { kind: "skipped", reason: BACKFILL.olderThanClone };
     const keys = unlessSilent(() => resolveProjectKeys(candidate.clone, true));
     if (keys === "silent")
@@ -764,14 +858,18 @@ async function uploadOne(run, candidate) {
     // since then must stop the rest of this repo, not just the ones not yet offered.
     if (!isCaptureAllowed(ctx.home, keys, () => candidate.slug))
         return { kind: "skipped", reason: BACKFILL.turnedOff };
-    // Exception 2: a Codex sub-agent travels under its parent's session, never its own.
-    if (candidate.agent === "codex-cli") {
-        const codex = codexAdmission(run, candidate.path, (path, sessionId) => uploadOne(run, { ...candidate, path, sessionId }));
-        if (codex !== null)
-            return codex;
-    }
+    return { keys, sessionId: candidate.sessionId };
+}
+/** May this session be read for its repository, as things are now? Every test the offer made, and the two that wait for the yes. */
+export function admitSession(run, candidate) {
+    const asked = askAgain(run, candidate);
+    if (isResult(asked))
+        return asked;
+    const found = readableFile(run.ctx.home, candidate.path);
+    if ("kind" in found)
+        return found;
     // Exception 1. A session of Claude Code or Pi says where it started inside its own transcript; Codex's index already did.
-    if (candidate.agent === "claude-code" || candidate.agent === "pi") {
+    if (candidate.byCommit !== true && (candidate.agent === "claude-code" || candidate.agent === "pi")) {
         const recorded = run.readCwd(candidate.path);
         if (recorded.kind === "unreadable")
             return { kind: "skipped", reason: BACKFILL.couldntBeRead };
@@ -783,6 +881,24 @@ async function uploadOne(run, candidate) {
         if (!matches)
             return { kind: "skipped", reason: BACKFILL.folderDiffers };
     }
+    return { kind: "admitted", found, ...asked };
+}
+export const uploadOne = (run, candidate) => withUnpacked(run.ctx.home, () => uploadInRepo(run, candidate));
+async function uploadInRepo(run, candidate) {
+    const { ctx } = run;
+    const admitted = admitSession(run, candidate);
+    if (admitted.kind !== "admitted")
+        return admitted;
+    const { found, keys, sessionId } = admitted;
+    // Exception 2: a Codex sub-agent travels under its parent's session, never its own.
+    if (candidate.agent === "codex-cli") {
+        const codex = codexAdmission(run, candidate.path, (path, parentId) => uploadOne(run, { ...candidate, path, sessionId: parentId }), (path, id) => {
+            const asked = askAgain(run, { ...candidate, path, sessionId: id });
+            return isResult(asked) ? asked : null;
+        });
+        if (codex !== null)
+            return codex;
+    }
     // ⛔ EVERY BACKFILL UPLOAD GOES THROUGH THE ONE RESOLVER, UNDER THE SESSION'S ONE WRITER LOCK (C18 #3). This path used to call
     // `closeSession` with `keys.worktree` directly: no lock (it could interleave with a live hook on the same session) and no sticky
     // ledger (a session the hook already adopted another work tree's ledger for would start a second ledger and re-send from 0). The
@@ -792,13 +908,13 @@ async function uploadOne(run, candidate) {
     // ledger is written. It returns none when the strict slug failed (git timed out: the old fallback answered `local:<hash>`, a WRONG
     // repository identity that a later hook would then adopt along with its ledger) or when the root was deferred (a fresh ledger at
     // `keys.worktree` is the double send that deferral exists to prevent). The next run, with git answering, uploads it properly.
-    run.closed.add(candidate.sessionId);
+    run.closed.add(sessionId);
     const releases = [];
     try {
         // `turnEndCwd` is the folder the OFFER verified this session belongs to (the agent's own index, or the first `cwd` the transcript
         // records): the evidence that put it in this repo's offer, handed to the resolver so a transcript with no `cwd` of its own still
         // resolves. It cannot name a repo the offer did not (the candidate is this repo's) and it is no fallback identity.
-        const resolved = await resolveSessionTargets({ home: ctx.home, env: ctx.env, nowMs: ctx.now().getTime(), turnEndCwd: candidate.dir }, candidate.sessionId, candidate.path, { keys, slugOf: onceStrictRepoSlug(keys.worktree) }, releases, { replay: replayConfigOf(run) });
+        const resolved = await resolveSessionTargets({ home: ctx.home, env: ctx.env, nowMs: ctx.now().getTime(), turnEndCwd: candidate.dir }, sessionId, candidate.path, { keys, slugOf: onceStrictRepoSlug(keys.worktree) }, releases, { replay: replayConfigOf(run) });
         if (resolved.kind === "busy")
             return { kind: "skipped", reason: BACKFILL.parentBusy };
         if (resolved.kind === "replay-stopped")
@@ -811,7 +927,7 @@ async function uploadOne(run, candidate) {
         if (own === undefined)
             return { kind: "failed", reason: BACKFILL.noRepoIdentity };
         const spec = closeSpecOf(own, resolved.scan, resolved);
-        const { seal, open } = closesWith(ctx, found, candidate.path, candidate.sessionId, [spec.projectKey]);
+        const { seal, open } = closesWith(ctx, found, candidate.path, sessionId, [spec.projectKey]);
         const outcome = await closeOnce(run, {
             home: ctx.home,
             env: ctx.env,
@@ -823,16 +939,17 @@ async function uploadOne(run, candidate) {
             projectKey: spec.projectKey,
             redactionRoots: spec.redactionRoots,
             repoSlug: spec.repoSlug,
-            sessionId: candidate.sessionId,
+            sessionId,
             transcriptPath: candidate.path,
             eof: found.size,
             seal,
             allowNeverCaptured: true,
+            ...(run.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: run.requestTimeoutMs }),
             worktrees: spec.worktrees,
             ...(spec.isolation === undefined ? {} : { isolation: spec.isolation }),
             heartbeat,
         });
-        return classify(outcome, open ? candidate.sessionId : undefined);
+        return classify(outcome, open ? sessionId : undefined);
     }
     finally {
         for (const release of releases) {
@@ -851,21 +968,29 @@ async function uploadOne(run, candidate) {
  * multi-repo session uploads once per granted repo with each repo's own redaction scope. ⛔ The first read of this transcript
  * happens HERE, after the yes and after the consent check, one session at a time.
  */
-async function uploadParent(run, candidate) {
-    const { ctx } = run;
-    const found = statFile(candidate.path);
-    if (found === null)
+export const uploadParent = (run, candidate) => withUnpacked(run.ctx.home, () => uploadFromOutside(run, candidate));
+/** `askAgain`, for a session from outside of any repository. */
+function refusalOutside({ ctx }, candidate) {
+    if (quietSince(candidate.path) === null)
         return { kind: "skipped", reason: BACKFILL.fileGone };
-    if (found.size > MAX_SESSION_BYTES)
-        return { kind: "skipped", reason: BACKFILL.overSize };
+    if (isErased(ctx.home, candidate.sessionId))
+        return { kind: "skipped", reason: BACKFILL.erased };
     if (!admitsTranscript(ctx.home, ctx.env, candidate.path))
         return { kind: "skipped", reason: BACKFILL.outsideAgentFolder };
     // ⛔ NOTHING IS READ without some consent on the machine (`vibecommit off` everywhere since the offer leaves nothing to find).
-    if (!hasAnyConsent(ctx.home))
-        return { kind: "skipped", reason: BACKFILL.turnedOff };
+    return hasAnyConsent(ctx.home) ? null : { kind: "skipped", reason: BACKFILL.turnedOff };
+}
+async function uploadFromOutside(run, candidate) {
+    const { ctx } = run;
+    const refused = refusalOutside(run, candidate);
+    if (refused !== null)
+        return refused;
+    const found = readableFile(ctx.home, candidate.path);
+    if ("kind" in found)
+        return found;
     // Exception 2, as in `uploadOne`.
     if (candidate.agent === "codex-cli") {
-        const codex = codexAdmission(run, candidate.path, (path, sessionId) => uploadParent(run, { ...candidate, path, sessionId }));
+        const codex = codexAdmission(run, candidate.path, (path, sessionId) => uploadParent(run, { ...candidate, path, sessionId }), (path, sessionId) => refusalOutside(run, { ...candidate, path, sessionId }));
         if (codex !== null)
             return codex;
     }
@@ -925,6 +1050,7 @@ async function uploadParent(run, candidate) {
                 eof: spec.sizeCap === undefined ? found.size : Math.min(found.size, spec.sizeCap.main ?? 0),
                 seal,
                 allowNeverCaptured: true,
+                ...(run.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: run.requestTimeoutMs }),
                 worktrees: spec.worktrees,
                 subagentsAtStart,
                 ...(spec.sizeCap === undefined ? {} : { sizeCap: spec.sizeCap }),
@@ -1110,10 +1236,20 @@ export async function runBackfill(ctx, deps = {}) {
     }
 }
 async function upload(ctx, plan, connection, deps, signal) {
+    const run = startRun(ctx, connection, deps);
+    try {
+        return await uploadGroups(ctx, plan, run, deps, signal);
+    }
+    finally {
+        saveCodexThreadNotes(ctx.home, run.learned);
+    }
+}
+export function startRun(ctx, connection, deps = {}) {
     // The Codex children's skip reasons are this run's own discoveries, never an earlier run's in the same process.
     forgetCodexFoldSkips();
-    const run = {
+    return {
         ctx,
+        ...(connection.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: connection.requestTimeoutMs }),
         url: connection.url,
         credential: connection.credential,
         close: deps.closeSession ?? closeSession,
@@ -1126,12 +1262,15 @@ async function upload(ctx, plan, connection, deps, signal) {
         closed: new Set(),
         learned: new Map(),
     };
-    try {
-        return await uploadGroups(ctx, plan, run, deps, signal);
-    }
-    finally {
-        saveCodexThreadNotes(ctx.home, run.learned);
-    }
+}
+/** The Codex sub-agents a run met, once every session has had its turn. Their notes are saved with it. */
+export async function finishCodexChildren(run) {
+    const parentCloses = await closeCodexParents(run);
+    const results = [];
+    for (const child of run.children)
+        results.push(await withUnpacked(run.ctx.home, () => codexChildResult(run, child, parentCloses.get(child.parentId))));
+    saveCodexThreadNotes(run.ctx.home, run.learned);
+    return results;
 }
 async function uploadGroups(ctx, plan, run, deps, signal) {
     const parent = plan.parent ?? [];
@@ -1244,7 +1383,7 @@ async function uploadGroups(ctx, plan, run, deps, signal) {
         const tally = newTally();
         const parentCloses = await closeCodexParents(run);
         for (const child of run.children) {
-            const result = codexChildResult(run, child, parentCloses.get(child.parentId));
+            const result = await withUnpacked(ctx.home, () => codexChildResult(run, child, parentCloses.get(child.parentId)));
             if (result.kind === "uploaded")
                 tally.uploaded += 1;
             else if (result.kind === "skipped")
@@ -1361,6 +1500,8 @@ export async function backfill(ctx, argv = [], deps = {}) {
         writeLines(ctx.stdout, renderVerbHelp(helpVerb));
         return EXIT.ok;
     }
+    if (modeAt(ctx.home) === "local")
+        return await (await import("./read_old_sessions.js")).backfillHere(ctx);
     // T22 (CLI UX PR-B): `--no-color` is the global flag. capture 0.17.5 (item 8, P6): every OTHER argument is refused by main()'s shared
     // check before this verb runs (cli.ts checkArgs, args.ts FLAG_TABLE.backfill = [] and POSITIONALS.backfill = "refuse"), so the refusal this
     // verb used to print could not be reached from any command line; it and its two strings are gone (test/args-check.test.ts walks the tokens).

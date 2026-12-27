@@ -9,6 +9,7 @@
  */
 import { COMMANDS, CREDENTIAL, REJECTED } from "../copy/index.js";
 import { metaFor } from "../credential_meta.js";
+import { cloudFile } from "../mode.js";
 import { secretFileOf } from "../paths.js";
 import { terminalSafe } from "../printable.js";
 import { renderErrorBlock, truncatePath } from "../term.js";
@@ -76,7 +77,7 @@ export function credentialProblemBlock(load, authCommand = COMMANDS.auth) {
                         what: CREDENTIAL.insecureFileWhat,
                         why: [...why, CREDENTIAL.insecureFileWhy],
                         fixLabel: CREDENTIAL.insecureFileFix,
-                        fixes: [COMMANDS.chmodCredentials],
+                        fixes: [load.path.endsWith(cloudFile("credentials.json")) ? COMMANDS.chmodCloudCredentials : COMMANDS.chmodCredentials],
                     };
                 // D-1: the queue's own `chmod`. Its label says "run the command again", not "reconnect": not every renderer is connect.
                 case "pending-revoke":
@@ -116,7 +117,7 @@ function unreadableBlock(load, authCommand, shown) {
             const refused = { kind: "bad", code, what: CREDENTIAL.unreadableWhat, why: [file, CREDENTIAL.readRefusedWhy] };
             switch (secretFileOf(load.path)) {
                 case "credentials":
-                    return { ...refused, fixLabel: CREDENTIAL.readRefusedFix, fixes: [COMMANDS.chmodCredentials] };
+                    return { ...refused, fixLabel: CREDENTIAL.readRefusedFix, fixes: [load.path.endsWith(cloudFile("credentials.json")) ? COMMANDS.chmodCloudCredentials : COMMANDS.chmodCredentials] };
                 case "pending-revoke":
                     return { ...refused, fixLabel: CREDENTIAL.readRefusedFix, fixes: [COMMANDS.chmodPendingRevoke] };
                 case null:

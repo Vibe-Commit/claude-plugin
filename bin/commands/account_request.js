@@ -7,8 +7,7 @@ import { channelCommand, signInCommandFor } from "../install.js";
 import { askAccount } from "../oauth/account.js";
 import { mcpUrl } from "../oauth/discovery.js";
 import { HTTP_TIMEOUT_MS } from "../oauth/signin.js";
-import { renderErrorBlock } from "../term.js";
-import { writeLines } from "./context.js";
+import { writeFailure, writeLines } from "./context.js";
 /** It never throws: a command that only asks, and one that has already changed something, both go on with what they know. */
 export async function requestAccount(ctx, deps, route, body, also) {
     const endpoint = mcpUrl(ctx.env);
@@ -25,7 +24,7 @@ export async function requestAccount(ctx, deps, route, body, also) {
 /** A failure block on stderr. Each fix is a command, printed as this install runs it. */
 export function failAccount(ctx, exit, code, what, why, fixLabel, fixes = []) {
     const commands = fixes.map((fix) => channelCommand(ctx.env, ctx.selfPath, fix));
-    writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code, what, why: why === null ? [] : [why], ...(fixLabel === undefined ? {} : { fixLabel, fixes: commands }) }, ctx.colour));
+    writeFailure(ctx, { kind: "bad", code, what, why: why === null ? [] : [why], ...(fixLabel === undefined ? {} : { fixLabel, fixes: commands }) });
     return exit;
 }
 /**

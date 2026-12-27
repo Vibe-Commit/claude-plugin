@@ -47,6 +47,7 @@
 import { chmodSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
+import { modeAt } from "./mode.js";
 import { grantedFolders } from "./folder_grants.js";
 import { grantsAccountPath, grantsPath, projectsPath, rootDir } from "./paths.js";
 import { stripTrailing } from "./text_tail.js";
@@ -137,6 +138,10 @@ export function normalizeOwner(owner) {
 /** `local:` slugs name a path, not a repo: no grant can match one, and their consent stays per clone. */
 export function isLocalSlug(slug) {
     return slug.startsWith("local:");
+}
+/** Can commits be recorded under this name? In the cloud a repository with no remote has no name anybody else knows. On this computer it has one like any other. */
+export function namesARepository(home, slug) {
+    return slug !== "" && (!isLocalSlug(slug) || modeAt(home) === "local");
 }
 /** The owner part of a slug: everything before the last `/`. `""` when there is none. */
 export function ownerOfSlug(slug) {

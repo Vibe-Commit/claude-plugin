@@ -9,11 +9,12 @@
  *   `b`   the commit came before this delta's first record: it precedes the span
  *   ``    no position, a position past the span, or a delta that resynced from byte 0 (the file was replaced, so the position names a different file)
  *
- * The header is a comma list parallel to `x-commits`, sent only on a delivery whose agent is Cursor (the sender rule), omitted when every slot is empty,
+ * The header is a comma list parallel to `x-commits`, sent only for an agent whose records carry no times (Cursor) and for a commit that has no time, omitted when every slot is empty,
  * and dropped on a lean request. A record is a line, and a record the redactor withholds is replaced by a line of the same length, so counting the RAW
  * transcript's lines counts the lines that went on the wire, withheld ones included (`redactLine`'s contract).
  */
 import { closeSync, openSync, readSync } from "node:fs";
+import { onDisk } from "./packed_sessions.js";
 export const COMMITS_POS_HEADER = "x-commits-pos";
 /** The number of complete lines (newline-terminated records) in `[from, to)` of a file, or `null` when it cannot be read. Never throws. */
 export function countRecords(path, from, to) {
@@ -21,7 +22,7 @@ export function countRecords(path, from, to) {
         return null;
     let fd = null;
     try {
-        fd = openSync(path, "r");
+        fd = openSync(onDisk(path), "r");
         const chunk = Buffer.alloc(64 * 1024);
         let at = from;
         let lines = 0;
@@ -70,9 +71,11 @@ export function positionSlot(pos, span, resynced, count) {
  */
 export function commitPositionSlots(observed, agent, span, resynced, transcriptPath) {
     const positions = observed.observedPos;
-    if (agent !== "cursor" || positions === undefined || positions.length !== observed.shas.length)
+    if (positions === undefined || positions.length !== observed.shas.length)
         return null;
-    const slots = positions.map((pos) => positionSlot(pos, span, resynced, (from, to) => countRecords(transcriptPath, from, to)));
+    // Another agent's commit goes by its time. One that has only a place comes from local mode's copy of the session (`history_first.ts`).
+    const placed = agent === "cursor" ? positions : positions.map((pos, i) => ((observed.observedAts?.[i] ?? null) === null ? pos : null));
+    const slots = placed.map((pos) => positionSlot(pos, span, resynced, (from, to) => countRecords(transcriptPath, from, to)));
     return slots.some((slot) => slot !== "") ? slots.join(",") : null;
 }
 //# sourceMappingURL=commit_pos.js.map

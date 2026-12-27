@@ -25,6 +25,7 @@ import { applyLineKeys, dropLineKeyEverywhere } from "./line_keys.js";
 import { withMachineLock, withMachineLockOrProceed } from "./machine_lock.js";
 import { grantsEpochsPath, localRevocationPath } from "./paths.js";
 import { credentialFingerprint } from "./post.js";
+import { modeAt } from "./mode.js";
 import { slugConsent } from "./slug_consent.js";
 import { boundIdentity } from "./upload_account.js";
 /** How long a revocation waits for the lock before it goes on without it (turning a repository off must never fail). */
@@ -154,6 +155,9 @@ export function applyGrantsReply(home, identity, reply, asked) {
         if (reply.lineKeys !== undefined) {
             applyLineKeys(home, identity, reply.lineKeys, asked, { owners: reply.owners, repos: reply.repos, excluded: reply.excluded });
         }
+        // What this computer records for itself, nobody else has a say in.
+        if (modeAt(home) === "local")
+            return;
         const grants = readGrants(home);
         // Before this machine's first sync the account has not heard of what it named: a snapshot's omission says nothing yet.
         const confirmed = grants.kind === "ok" && grants.grants.synced_at !== null;

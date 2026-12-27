@@ -89,7 +89,9 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { gitEnv, withoutFilters } from "./git_env.js";
+import { startsNothingThatConnects } from "./mode.js";
 import { spawnTimeoutMs } from "./spawn_budget.js";
 /**
  * Per-spawn CEILINGS — the most any one call may take when no hook budget is
@@ -172,8 +174,8 @@ export const REPO = /^[A-Za-z0-9._-]+$/;
  * remote whose path is not `owner/repo` and therefore cannot be named without
  * guessing (`parseRemoteSlug` refuses rather than guesses — `CR-019d`).
  */
-export function resolveRepoSlug(toplevel, strict = false) {
-    const remote = gitRemoteUrl(toplevel, strict);
+export function resolveRepoSlug(toplevel, strict = false, ceilingMs = GIT_TIMEOUT_MS) {
+    const remote = gitRemoteUrl(toplevel, strict, ceilingMs);
     const slug = remote === null ? null : parseRemoteSlug(remote);
     return slug ?? localSlug(toplevel);
 }
@@ -201,6 +203,7 @@ export function strictRepoSlug(toplevel) {
             encoding: "utf8",
             stdio: ["ignore", "pipe", "ignore"],
             timeout,
+            env: gitEnv(),
         }).trim();
         url = out === "" ? null : out;
     }
@@ -240,9 +243,9 @@ export function onceStrictRepoSlug(toplevel) {
  * `X-Repo-Slug` header), so both share this one resolution: a second call could disagree with the first, and would cost
  * a second spawn against the hook's budget.
  */
-export function onceRepoSlug(toplevel) {
+export function onceRepoSlug(toplevel, ceilingMs = GIT_TIMEOUT_MS) {
     let slug;
-    return () => (slug ??= resolveRepoSlug(toplevel));
+    return () => (slug ??= resolveRepoSlug(toplevel, false, ceilingMs));
 }
 /**
  * The remote slug of the clone whose git COMMON DIR is `commonDir` — a consent key from `projects.json` — or null.
@@ -254,6 +257,15 @@ export function onceRepoSlug(toplevel) {
 export function remoteSlugOfCommonDir(commonDir) {
     const remote = gitRemoteUrl(commonDir);
     return remote === null ? null : parseRemoteSlug(remote);
+}
+/**
+ * The names of a clone that has no remote, as the caller knows. Such a name is made from the work tree's path, so each of its work trees has one of its own. Beside its git folder
+ * lies only an ordinary clone's: a bare repository has added ones, and a submodule's is written down in its settings.
+ */
+export function unnamedSlugsOf(commonDir) {
+    const added = (gitProbe(commonDir, ["worktree", "list", "--porcelain"]) ?? "").split("\n").flatMap((line) => (line.startsWith("worktree ") ? [line.slice(9)] : []));
+    const set = (gitProbe(commonDir, ["config", "--get", "core.worktree"]) ?? "").trim();
+    return [...new Set([dirname(commonDir), ...added, ...(set === "" ? [] : [resolve(commonDir, set)])])].map(localSlug);
 }
 /** Git said nothing: it took too long, didn't start, or ended other than with the two codes it says no with. Only a `strict` question throws it. */
 export class GitSilent extends Error {
@@ -284,8 +296,8 @@ export function unlessSilent(ask) {
  * would be a command-injection sink through `execSync`. Same discipline as
  * `project.ts`'s `gitToplevel`, for the same reason.
  */
-export function gitRemoteUrl(dir, strict = false) {
-    const timeout = spawnTimeoutMs(GIT_TIMEOUT_MS);
+export function gitRemoteUrl(dir, strict = false, ceilingMs = GIT_TIMEOUT_MS) {
+    const timeout = spawnTimeoutMs(ceilingMs);
     if (timeout === null)
         return saidNo(null, strict);
     try {
@@ -293,6 +305,7 @@ export function gitRemoteUrl(dir, strict = false) {
             encoding: "utf8",
             stdio: ["ignore", "pipe", "ignore"],
             timeout,
+            env: gitEnv(),
         });
         const url = out.trim();
         return url === "" ? null : url;
@@ -319,8 +332,8 @@ export function gitRemoteUrl(dir, strict = false) {
  * are byte-identical afterwards — `test/why.test.ts` is the oracle for that,
  * and the move changes no behaviour: this is the same function.
  */
-export function gitProbe(dir, args, env, strict = false) {
-    const timeout = spawnTimeoutMs(GIT_TIMEOUT_MS);
+export function gitProbe(dir, args, env, strict = false, settings = [], ceilingMs = GIT_TIMEOUT_MS) {
+    const timeout = spawnTimeoutMs(ceilingMs);
     if (timeout === null)
         return saidNo(null, strict);
     try {
@@ -330,12 +343,24 @@ export function gitProbe(dir, args, env, strict = false) {
             timeout,
             // A bound that is a bound: a git that ignores SIGTERM must not hold the caller (a user's `git commit`) past it.
             killSignal: "SIGKILL",
-            ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
+            env: gitEnv(env, settings),
         });
     }
     catch (error) {
         return saidNo(error, strict);
     }
+}
+/** The settings' names of the filters a repository has, as `withoutFilters` takes them. ⛔ Null: git didn't say, and then there can be some. With 1 it says that there are none. */
+function filtersOf(root) {
+    const ask = ["config", "-z", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"];
+    return gitProbe(root, ask) ?? (gitStatus(root, ask) === 1 ? "" : null);
+}
+/** What a file in the work tree changes against HEAD, as `git diff -U0` prints it. Null: git couldn't say. */
+export function diffOfFile(root, path) {
+    const filters = startsNothingThatConnects() ? filtersOf(root) : "";
+    if (filters === null)
+        return null;
+    return gitProbe(root, ["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U0", "HEAD", "--", path], undefined, false, withoutFilters(filters));
 }
 /** `gitProbe`, asked strictly. */
 export const strictProbe = (dir, args) => gitProbe(dir, args, undefined, true);
@@ -368,7 +393,7 @@ export function gitStatus(dir, args) {
     if (timeout === null)
         return null;
     try {
-        execFileSync("git", ["-C", dir, ...args], { stdio: ["ignore", "ignore", "ignore"], timeout });
+        execFileSync("git", ["-C", dir, ...args], { stdio: ["ignore", "ignore", "ignore"], timeout, env: gitEnv() });
         return 0;
     }
     catch (error) {
@@ -523,6 +548,7 @@ function patchIdOfDiff(dir, diff) {
             encoding: "utf8",
             stdio: ["pipe", "pipe", "ignore"],
             timeout,
+            env: gitEnv(),
         });
     }
     catch {
@@ -560,8 +586,8 @@ const SHA = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/;
  * THIS caller, which passes the literal `HEAD`, so the test below is defence
  * against a future caller and against a git we do not understand, not a live path.
  */
-export function headRef(dir) {
-    const out = gitProbe(dir, ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]);
+export function headRef(dir, ceilingMs = GIT_TIMEOUT_MS) {
+    const out = gitProbe(dir, ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"], undefined, false, [], ceilingMs);
     if (out === null)
         return null;
     const lines = out.trim().split("\n");
@@ -660,6 +686,12 @@ export function parseRemoteSlug(remoteUrl, onAliasFailure) {
         return null;
     if (!REPO.test(repo) || repo === "." || repo === "..")
         return null;
+    // ⛔ Local mode doesn't start `ssh`, not even to ask what an alias stands for: a person's ssh settings can start other programs. So nobody knows whether this
+    // is GitHub under another name, and the repository keeps the name it is cloned by, marked as this computer's own.
+    if (startsNothingThatConnects() && parts.ssh && !GITHUB_HOSTS.has(parts.host.toLowerCase())) {
+        const own = `local:${parts.host.toLowerCase()}/${owner}/${repo}`;
+        return HOSTNAME.test(parts.host) && own.length <= SLUG_MAX ? own : null;
+    }
     // Hostnames are case-insensitive; `GitHub.com` is the same host.
     const host = resolveSshAlias(parts, onAliasFailure).toLowerCase();
     // A host we would not hand to `ssh` is a host we will not put on the wire

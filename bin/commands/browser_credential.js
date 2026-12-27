@@ -32,6 +32,7 @@ import { hostname as osHostname } from "node:os";
 import { headlessReason } from "../device_mode.js";
 import { authCommandFor, channelCommand, connectCommandFor, resolveOnPath } from "../install.js";
 import { AUTH, COMMANDS, CREDENTIAL, DEVICE, SIGNIN } from "../copy/index.js";
+import { LOCAL } from "../copy/local.js";
 import { GITHUB_SIGNIN } from "../copy/sign_in.js";
 import { credentialFolderWritable, loadCredential } from "../credential.js";
 import { EXIT } from "../exit.js";
@@ -153,6 +154,10 @@ export async function signInBeat(ctx, options) {
     if (outcome.kind === "superseded") {
         writeLines(ctx.stdout, ["", ...wrap(SIGNIN.superseded, 2)]);
         return EXIT.ok;
+    }
+    if (outcome.kind === "mode-changed") {
+        writeLines(ctx.stderr, ["", ...wrap(LOCAL.switchedMeanwhile, 2)]);
+        return EXIT.failure;
     }
     writeLines(ctx.stderr, ["", ...signInFailure(ctx, options.retry, outcome, options.savedChoices === true, options.connectHost ?? null, options.onConnectPath === true, options.afterWrites ?? null, options.typedFixes ?? null)]);
     return EXIT.failure;

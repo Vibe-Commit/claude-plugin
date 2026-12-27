@@ -249,6 +249,10 @@ export const MAX_DELTA_RAW_BYTES = 8 * 1024 * 1024;
  * `src/transport/server.ts:115`, a 413); 960 KiB leaves the rest for the framing the body does not include.
  */
 export const MAX_DELTA_FRAME_BYTES = 960 * 1024;
+const CLOUD_LIMITS = { rawBytes: MAX_DELTA_RAW_BYTES, frameBytes: MAX_DELTA_FRAME_BYTES };
+/** The local package takes a request of up to 72 MiB, and one record of up to 64 MiB. */
+const LOCAL_LIMITS = { rawBytes: MAX_DELTA_RAW_BYTES, frameBytes: 72 * 1024 * 1024, recordBytes: 64 * 1024 * 1024 };
+export const deltaLimits = (local) => (local ? LOCAL_LIMITS : CLOUD_LIMITS);
 /**
  * Cut the next delta from `from`: everything to `eof` when it fits, else up to the last record boundary inside `maxRaw`.
  *

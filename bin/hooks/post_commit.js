@@ -83,6 +83,11 @@ export function runPostCommit(ctx) {
     }
     return EXIT.ok;
 }
+/**
+ * How long git may take for a question without whose answer the commit gets no link. Longer than anywhere else: this runs inside the person's own `git commit`, and
+ * a git that needs this long for one of them has just needed as long for the commit. None of them connects anywhere or reads a file of the repository.
+ */
+const GIT_WAIT_MS = 30_000;
 export function observe(ctx) {
     // ⛔ BOTH KEYS, AND ONLY ONE OF THE SIX USES BELOW MOVES (`D184 §1`). The
     // consent gate keys on the git COMMON DIR; the session bucket, the `repoKey`
@@ -92,9 +97,9 @@ export function observe(ctx) {
     // has to be deliberate.
     //
     // ⚠ +1 spawn on git's own process, accepted on the record (`D184 §6`): this
-    // hook arms no spawn budget (`:30-33`), so the probe takes its own 5s ceiling
+    // hook arms no spawn budget (`:30-33`), so the probe takes the ceiling given here
     // and the watchdog `TODOS[87]` defeats does not exist on this path.
-    const keys = resolveProjectKeys(ctx.cwd);
+    const keys = resolveProjectKeys(ctx.cwd, false, GIT_WAIT_MS);
     if (keys === null)
         return false;
     const toplevel = keys.worktree;
@@ -107,7 +112,7 @@ export function observe(ctx) {
     // silence is this file's whole contract — while transcript capture worked
     // fine. That asymmetry is invisible to any cell that grants and checks through
     // one helper (`D184 §9`).
-    const slugOf = onceRepoSlug(toplevel);
+    const slugOf = onceRepoSlug(toplevel, GIT_WAIT_MS);
     if (!isCaptureAllowed(ctx.home, keys, slugOf))
         return false;
     // ⭐ THE OBSERVATION STEP (D18): every consented commit, before the ladder can return, in its own try. See the header.
@@ -161,11 +166,13 @@ export function observe(ctx) {
     if (attributed.kind === "none")
         return false;
     const active = attributed.session;
-    const head = headRef(toplevel);
+    const head = headRef(toplevel, GIT_WAIT_MS);
     // No HEAD means a repository with no commits, which cannot be the state
     // immediately after one — so this is a git we could not read, not a case.
-    if (head === null)
+    if (head === null) {
+        recordDropped(ctx.home, toplevel, "head_unread", 1, ctx.nowMs);
         return false;
+    }
     // ⛔ THE COLD RUNG GOES TO THE SIDECAR, NOT THE SPOOL (`CR-195`/D208).
     // `capSpool` counts every taken line toward the truncation, so a non-wire line
     // in `.spool.jsonl` is discarded by the next 2xx — the very post that could not
@@ -267,7 +274,7 @@ function committedAt(dir) {
  * it is rather than papered over with `-m`, which would emit the diff against
  * every parent and multiply the list.
  */
-export function changedFiles(dir, home) {
+export function changedFiles(dir, home, sha = "HEAD") {
     // ⛔ A PARTIAL CLONE SENDS NO PATHS FROM HERE (D4, the observation step's rule): `diff-tree` there may fetch trees over the network, inside the user's `git commit`. The question is the
     // observation step's own (git's config, no network). A git that cannot answer is treated as partial: failing closed costs one line's paths, never a fetch. The skip is counted.
     // A normal clone's list, and so its spool line, is exactly what it always was.
@@ -281,7 +288,7 @@ export function changedFiles(dir, home) {
     // an Edit's `file_path` once this list reaches the server (E8). A path may begin or end with a space, so nothing is trimmed.
     // `--root`: the first commit of a repository is a commit like any other.
     // `GIT_NO_LAZY_FETCH=1`, as the observation step runs git: a tree the clone does not have is an error here, never a fetch.
-    const out = gitProbe(dir, ["diff-tree", "-z", "--root", "--no-commit-id", "--name-only", "-r", "HEAD"], { GIT_NO_LAZY_FETCH: "1" });
+    const out = gitProbe(dir, ["diff-tree", "-z", "--root", "--no-commit-id", "--name-only", "-r", sha], { GIT_NO_LAZY_FETCH: "1" });
     if (out === null)
         return [];
     return out.split("\0").filter((l) => l !== "");

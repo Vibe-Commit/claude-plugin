@@ -45,12 +45,15 @@ import { dialectIsolates, findSubagentTranscriptsChecked, loadTargetRecord, reso
 import { hookFired, repliesEnded, runsThisCommand } from "../unhooked.js";
 import { agentHookVerdicts, installAgentHooks } from "../agent_install.js";
 import { staysPut } from "../history_tools.js";
+import { noteHookClones } from "../hook_clones.js";
 import { authCommandFor, channelCommand, classifyInstall, connectCommandFor, installChannel, installPostCommitHook } from "../install.js";
 import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { replayDecision } from "../policy.js";
 import { fileState, loadSessionState } from "../state.js";
 import { deliver, credentialFingerprint, ingestUrl, isHeldDelivery, } from "../post.js";
 import { resolveProjectKeys } from "../project.js";
+import { modeAt } from "../mode.js";
+import { isStillLocals } from "../typed_prompts.js";
 import { meetsNodeFloor, NODE_FLOOR_TEXT } from "../runtime.js";
 import { credentialsPath } from "../paths.js";
 import { terminalSafe } from "../printable.js";
@@ -111,6 +114,8 @@ export async function connect(ctx, options = {}, deps = {}) {
         }, ctx.colour));
         return EXIT.failure;
     }
+    if (options.mode !== undefined || modeAt(ctx.home) === "local")
+        return await (await import("./connect_local.js")).connectInMode(ctx, options, deps);
     // prc1 S8 (P6's ruling): ONE preflight at the top of connect's flow, before any grant write and before any browser or device open. The state
     // directory always; the queue only when this run can mint (no credential that loads, a faulty or unreadable file, or --sign-in). A
     // healthy credential is not checked here: a 401 is known only after the probe, and browserCredential checks the queue itself.
@@ -275,6 +280,16 @@ async function connectLocal(ctx, keys, options, deps, named) {
  * picker runs with the names as its whole choice.
  */
 async function connectNamed(ctx, tokens, options, deps) {
+    const read = await readNames(ctx, tokens, options);
+    if (read.kind === "exit")
+        return read.code;
+    if (read.kind === "clone")
+        return await connectLocal(ctx, read.keys, options, deps, true);
+    return await (await import("./connect_picker.js")).connectPicker(ctx, options, deps, read.here, read.keys, read.named);
+}
+/** The names given on the command line, each checked, and the repository the command runs in. */
+export async function readNames(ctx, tokens, options) {
+    const refused = (code) => ({ kind: "exit", code });
     const { checkName, fixTarget } = await import("../picker.js");
     const verb = "connect"; // an identifier, not a literal, at the writer: `copy-inline-literals` follows argument positions
     const named = [];
@@ -295,11 +310,11 @@ async function connectNamed(ctx, tokens, options, deps) {
                 fixLabel: target === null ? ARGS.fixLabel : ARGS.fixLabelCorrected,
                 fixes: [channelCommand(ctx.env, ctx.selfPath, fix)],
             }, ctx.colour));
-            return EXIT.usage;
+            return refused(EXIT.usage);
         }
         named.push({ token, kind: check.kind, key: check.key });
     }
-    if (options.typed === true) {
+    if (options.typed === true && tokens.length > 0) {
         writeLines(ctx.stderr, renderErrorBlock({
             kind: "bad",
             code: "CONNECT_ARGS_CONFLICT",
@@ -308,7 +323,7 @@ async function connectNamed(ctx, tokens, options, deps) {
             fixLabel: CONNECT.argsConflictFix,
             fixes: [namedCommand(ctx, tokens, options)],
         }, ctx.colour));
-        return EXIT.usage;
+        return refused(EXIT.usage);
     }
     const keys = resolveProjectKeys(ctx.cwd);
     let here = null;
@@ -321,16 +336,16 @@ async function connectNamed(ctx, tokens, options, deps) {
         if (here !== null)
             named.push({ token: here.slug, kind: "repo", key: normalizeSlug(here.slug) });
         else if (atHome(ctx))
-            return refuseHere(ctx, CONNECT.hereIsHome);
+            return refused(refuseHere(ctx, CONNECT.hereIsHome));
         else if (keys === null)
             named.push({ token: folderName(realpathSync(ctx.cwd), ctx.home), kind: "folder", key: realpathSync(ctx.cwd) });
         // One clone by its folder is a flow of its own, with nothing to add other names to.
         else if (tokens.length > 1)
-            return refuseHere(ctx, CONNECT.hereGoesAlone);
+            return refused(refuseHere(ctx, CONNECT.hereGoesAlone));
         else
-            return await connectLocal(ctx, keys, options, deps, true);
+            return { kind: "clone", keys };
     }
-    return await (await import("./connect_picker.js")).connectPicker(ctx, options, deps, here, keys, named);
+    return { kind: "names", named, here, keys };
 }
 /** `connect .`: the folder the command runs in. The only path `connect` takes, for a folder that has no `owner/repo` to name. */
 export const HERE = ".";
@@ -905,6 +920,9 @@ async function testCaptureCut(ctx, keys, found, deadline) {
  * ⛔ Asked before `testCaptureCut`, which saves the session's targets: the idle worker would then send a skipped session by itself, and never close it.
  */
 function testCaptureOf(ctx, keys, found) {
+    // Recorded in local mode: it goes only after a yes, or when somebody goes on with it, and then with its commits.
+    if (isStillLocals(ctx.home, ctx.env, { sessionId: found.sessionId, repoKey: keys.worktree, transcript: found.path, size: found.size }))
+        return "skip";
     const ledgerKeys = [keys.worktree, ...(loadTargetRecord(ctx.home, found.sessionId)?.targets ?? []).map((target) => target.ledgerKey)];
     if (hookFired(ctx.home, found.sessionId, ledgerKeys))
         return "send";
@@ -1336,6 +1354,9 @@ export function pinTestTranscript(ctx, projectKey) {
     const located = locate(ctx.home, ctx.env, projectKey, { now: nowMs, maxAgeMs: Number.POSITIVE_INFINITY });
     if (located === null)
         return { hasLocator: true, located: null, fresh: null, agent, age: null };
+    // Recorded in local mode: it isn't sent as a check (`testCaptureOf`), so nothing says that it is.
+    if (isStillLocals(ctx.home, ctx.env, { sessionId: located.sessionId, repoKey: projectKey, transcript: located.path, size: located.size }))
+        return { hasLocator: false, located: null, fresh: null, agent, age: null };
     const fresh = nowMs - located.mtimeMs <= TEST_CAPTURE_RECENT_MS ? located : null;
     return { hasLocator: true, located, fresh, agent, age: relativeAge(located.mtimeMs, nowMs) };
 }
@@ -1345,6 +1366,7 @@ export function pinTestTranscript(ctx, projectKey) {
  */
 export function installOneCommitHook(ctx, projectKey) {
     const outcome = installPostCommitHook(projectKey, ctx.selfPath);
+    noteHookClones(ctx.home, [projectKey]);
     if (outcome.kind === "hooks-path" || outcome.kind === "failed") {
         const repo = truncatePath(projectKey, 52);
         void repo;
@@ -1372,7 +1394,9 @@ export function installOneCommitHook(ctx, projectKey) {
     // The per-clone sentence is the channel's own: the plugin installs no git hooks, so only it names a command to run elsewhere.
     const perClone = installChannel(ctx.env, ctx.selfPath).kind === "plugin"
         ? COMMIT_HOOK.perClonePlugin(connectCommandFor(ctx.env, ctx.selfPath))
-        : COMMIT_HOOK.perCloneNpm;
+        : modeAt(ctx.home) === "local"
+            ? COMMIT_HOOK.perCloneLocal
+            : COMMIT_HOOK.perCloneNpm;
     return { report: { clones: 1, chained: outcome.kind === "chained" ? 1 : 0 }, blocks: [], notes: wrap(perClone, 2) };
 }
 /**

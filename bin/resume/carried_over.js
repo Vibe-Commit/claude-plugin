@@ -26,6 +26,7 @@
  */
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import { piFactsOf, piHeld } from "../agents/pi_held.js";
+import { onDisk } from "../packed_sessions.js";
 import { piSessionOf } from "../paths.js";
 import { linesFrom, linesWith, parsedLine } from "../session_lines.js";
 import { END_NEEDLE, readEnd, readStart, START_NEEDLE } from "./marker.js";
@@ -172,7 +173,7 @@ const lostStart = new Map();
 export function carriedOver(home, path, sent, retold = false) {
     let fd;
     try {
-        fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+        fd = openSync(onDisk(path), constants.O_RDONLY | constants.O_NONBLOCK);
     }
     catch (error) {
         if (error.code === "ENOENT")

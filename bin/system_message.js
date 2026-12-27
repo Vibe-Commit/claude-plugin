@@ -17,6 +17,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { COMMANDS, SYSTEM_MESSAGE } from "./copy/index.js";
+import { LOCAL } from "./copy/local.js";
 import { endDateText } from "./credential_meta.js";
 import { cloneMarkerPath, machineDayNoticePath, machineEpochNoticePath, sessionNoticePath, } from "./paths.js";
 import { NODE_FLOOR_TEXT } from "./runtime.js";
@@ -89,6 +90,10 @@ export function noticeText(state, nodeVersion, authCommand = DEFAULT_AUTH_COMMAN
             return SYSTEM_MESSAGE.ownCommitHook;
         case "grants_unreadable":
             return SYSTEM_MESSAGE.grantsUnreadable;
+        case "mode_file":
+            return LOCAL.noticeModeFile;
+        case "local_waiting":
+            return LOCAL.noticeWaiting;
         case "account_grants_unnamed":
             {
                 // No count, no message: "grants 0 repositories" is not a thing to say. The caller treats an empty text as "write nothing".
@@ -110,7 +115,7 @@ export function noticeText(state, nodeVersion, authCommand = DEFAULT_AUTH_COMMAN
 export function noticeClaimPath(ctx, state) {
     // State 9 is about the MACHINE's file, so it is once per (machine, day): a repo or session key would repeat it
     // in every checkout, and "once ever" would go quiet for a file that is still broken tomorrow.
-    if (state === "grants_unreadable" || state === "reading_ending")
+    if (state === "grants_unreadable" || state === "reading_ending" || state === "mode_file" || state === "local_waiting")
         return machineDayNoticePath(ctx.home, utcDay(ctx.now()), state);
     // State 10 is about the ACCOUNT's grants, so it is once per (machine, account epoch): spoken again only when the grants changed.
     // No epoch means no claim, and no claim is silence — never a shared key.

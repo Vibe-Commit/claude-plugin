@@ -44,6 +44,8 @@ import { isAnotherPiFile, keepFromPi } from "../agents/pi_held.js";
 import { overwriteSecretsInSpan } from "../secrets/overwrite.js";
 import { authCommandFor, connectCommandFor, signInCommandFor } from "../install.js";
 import { installForWorkerTarget, installOnce, sessionStartPayload } from "./session_start.js";
+import { modeAt, modeFileUnusable } from "../mode.js";
+import { onDisk } from "../packed_sessions.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, stickyBudget } from "../post.js";
 import { BACKOFF_MAX_MS, FOLDER_REPOSITORY_FORBIDDEN, REPOSITORY_EXCLUDED, backoffMs, markSkipped, replayDecision } from "../policy.js";
 import { capOf, dialectIsolates, evidenceSpecFor, findSubagentTranscripts, findSubagentTranscriptsChecked, isolationOf, loadTargetRecord, pastCursorOf, redactionScopeFor, stopTarget, } from "../session_targets.js";
@@ -52,7 +54,7 @@ import { fileState, loadSessionState, saveSessionState, withFileState } from "..
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor, } from "../agents/registry.js";
 import { antigravityHookInput } from "../agents/antigravity.js";
 import { UNKNOWN_AGENT_ID } from "../agents/types.js";
-import { FIRING_VERSION, MAX_FIRING_SUB_FILES, capRoots, recordFiring, liveAtOf, liveStampKeys, stampLive } from "../firing.js";
+import { MAX_FIRING_SUB_FILES, capRoots, recordFiring, liveAtOf, liveStampKeys, stampLive } from "../firing.js";
 import { uploadIdentity } from "../upload_account.js";
 import { readUploaderStatus } from "../uploader_status.js";
 import { uploaderAlive } from "./fire_lock.js";
@@ -416,6 +418,14 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     }, state);
     if (!meetsNodeFloor(ctx.nodeVersion))
         return notice("unsupported_runtime");
+    /** What keeps this computer from saving anything in local mode. In the cloud there is no such thing, and nothing is read for it. */
+    const savesNothing = async () => {
+        if (modeFileUnusable(ctx.home))
+            return notice("mode_file");
+        if (modeAt(ctx.home) !== "local")
+            return null;
+        return (await import("../local_package.js")).packageFault(ctx.home) === null ? null : notice("local_waiting");
+    };
     // ⛔ THE EVENT IS RESOLVED HERE, AHEAD OF THE GATE (0.7.0, eng review D3 · A) — it used to be resolved after
     // the transcript confinement check, inside the path that reads and sends the file. `SessionStart` must never
     // reach that path: it branches off to its own handler, which installs git hooks and says so, opens no
@@ -431,7 +441,9 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
         }
     }
     if (event === "SessionStart") {
-        return sessionStartPayload({
+        if (modeFileUnusable(ctx.home))
+            return await savesNothing();
+        const said = await sessionStartPayload({
             agentId: ctx.agentId,
             env: ctx.env,
             home: ctx.home,
@@ -441,6 +453,7 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
             // The one bounded GET is limited by what is left of this hook's own wall clock as well as by its 1,000 ms.
             budgetLeftMs: () => budgetMs - (Date.now() - hookStartedAt),
         });
+        return said ?? (hasAnyConsent(ctx.home) ? await savesNothing() : null);
     }
     // --- WHAT DOES THIS SESSION BELONG TO? (any-folder capture, R1 · R2 · R5) ---
     //
@@ -459,7 +472,7 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     const keys = resolveProjectKeys(input.cwd);
     const slugOf = keys === null ? null : onceRepoSlug(keys.worktree);
     if (!hasAnyConsent(ctx.home))
-        return null;
+        return modeFileUnusable(ctx.home) ? await savesNothing() : null;
     // The turn-end repo's OWN consent, decided exactly where the old gate decided it, before anything touches the transcript. It
     // no longer ends the hook (another repo the session named may be granted); it decides the two things that were always tied
     // to it. ⛔ THIS IS THE SAME `isCaptureAllowed` (one admission decision, and a slug thunk that spawns only when asked).
@@ -500,6 +513,8 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
         // Absent or unusable: write nothing and spawn nothing. The notice's old condition was `resolution.targets.length > 0`, which the hook no longer
         // computes; it is now "the turn-end repo is allowed, or the session's own record already names a target". A parent-folder session with no record
         // stays silent on its first turn, which is the quiet direction.
+        if (modeFileUnusable(ctx.home))
+            return await savesNothing();
         const named = turnEndAllowed || (loadTargetRecord(ctx.home, input.sessionId)?.targets.length ?? 0) > 0;
         return named ? notice("not_connected") : null;
     }
@@ -524,7 +539,6 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
     // `slug` only when step 3 got a REAL one, never the `local:` fallback: what the worker passes the resolver becomes a target's sticky identity.
     const turnEndSlug = keys !== null && slugOf !== null ? slugOf() : null;
     const firing = {
-        v: FIRING_VERSION,
         at: firedAt,
         sid: input.sessionId,
         event: input.eventName,
@@ -553,7 +567,10 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
         stampLive(ctx.home, { repoKey: key, sessionId: input.sessionId }, firedAt, stampAgent === UNKNOWN_AGENT_ID ? undefined : stampAgent);
     // --- NOTICES come from the worker's status file (plan §3.7): the hook cannot see this firing's outcome, only earlier ones. ---
     const status = readUploaderStatus(ctx.home, identity);
+    const waiting = await savesNothing();
     const payload = (() => {
+        if (waiting !== null)
+            return waiting;
         // `fatal`: a hook that stays silent about a revoked credential captures nothing forever. QUIET DURING ROTATION (`11A`): only about the credential this
         // hook is about to use; if `auth` has replaced the one the worker was rejected with, there is nothing to tell the user.
         if (status?.rejected !== undefined && status.rejected.fingerprint === credentialFingerprint(load.credential)) {
@@ -782,6 +799,21 @@ export function modeFromPrior(home, key, asOf) {
         return asOf.at - recorded <= SESSION_LIVE_WINDOW_MS ? "first-turn" : "stale-own";
     return pendingModeFor(home, key, asOf.at);
 }
+const sourcesOf = ({ ledgerKey, worktrees }) => [ledgerKey, ...worktrees.filter((worktree) => worktree !== ledgerKey)];
+/** `asOf`: the hook that is replayed. Without one the hook is running now. */
+function promoteIn(home, key, transcript, asOf) {
+    // A replay judges the session's liveness as the HOOK saw it before it stamped (`firing.prior`), not by the state file the worker
+    // may have since written: stamping first would flip `stale-own` to `first-turn` and keep a lingering-id line (P2 point 4).
+    const pendingMode = asOf !== undefined ? modeFromPrior(home, key, asOf) : pendingModeFor(home, key);
+    // The skew guard stays on `Date.now()`: on `firing.at`, a prompt written after the firing would read as `future` and keep any line.
+    const bound = promotionBound(home, key, transcript, Date.now());
+    promotePending(home, key, "this-session-is-running", bound, pendingMode, asOf?.at);
+}
+/** A hook whose target gets nothing now still says whose commits these are. */
+export function promoteFor(home, { sessionId, transcriptPath }, target, asOf) {
+    for (const repoKey of sourcesOf(target))
+        promoteIn(home, { repoKey, sessionId }, transcriptPath, asOf);
+}
 /**
  * Deliver ONE target of ONE session: what `hookBody` used to do inline for its single repo, now per target.
  *
@@ -845,7 +877,7 @@ async function deliverTarget(opts) {
         : baseIsolation;
     const sessionId = input.sessionId;
     const ledgerKey = target.ledgerKey;
-    const sourceKeys = [ledgerKey, ...target.worktrees.filter((worktree) => worktree !== ledgerKey)];
+    const sourceKeys = sourcesOf(target);
     // ⛔ PROMOTE FIRST (`CR-195`/D208), for every work tree whose spool this target reads. A commit made during this session's
     // FIRST turn was recorded uncorroborated, because `Stop` fires at the end of a turn and no state file existed when
     // `post-commit` ran. The corroboration is THIS CALL SITE: `sessionId` is the session whose hook is executing.
@@ -857,14 +889,8 @@ async function deliverTarget(opts) {
         // U4: a NO-OP firing (already delivered, or a duplicate) promotes nothing: its pending lines are judged by the firing that carries them.
         // The idle drain's step for a session WITH a firing log carries `pin` and promotes as that firing's replay would have: only the lines observed at or
         // before it. Its step for a session with NO log (legacy) is main's, unpinned, as it always was.
-        if (!replayNoop) {
-            // A replay judges the session's liveness as the HOOK saw it before it stamped (`firing.prior`), not by the state file the worker
-            // may have since written: stamping first would flip `stale-own` to `first-turn` and keep a lingering-id line (P2 point 4).
-            const pendingMode = asOf !== undefined ? modeFromPrior(ctx.home, spoolKey, asOf) : opts.pin !== undefined ? modeFromPrior(ctx.home, spoolKey, opts.pin) : pendingModeFor(ctx.home, spoolKey);
-            // The skew guard stays on `Date.now()`: on `firing.at`, a prompt written after the firing would read as `future` and keep any line.
-            const bound = promotionBound(ctx.home, spoolKey, input.transcriptPath, Date.now());
-            promotePending(ctx.home, spoolKey, "this-session-is-running", bound, pendingMode, asOf?.at ?? opts.pin?.at);
-        }
+        if (!replayNoop)
+            promoteIn(ctx.home, spoolKey, input.transcriptPath, asOf ?? opts.pin);
         if (event === "Stop" || isSessionEnd) {
             pruneOrphanPending(ctx.home, projectKey, Date.now());
             const prunedInferred = pruneExpiredInferred(ctx.home, projectKey, Date.now());
@@ -1445,7 +1471,7 @@ function announcedSubagentFiles(ctx, input) {
 /** Size in bytes, or null if it cannot be read. */
 export function fileSize(path) {
     try {
-        return statSync(path).size;
+        return statSync(onDisk(path)).size;
     }
     catch {
         return null;
@@ -1518,7 +1544,7 @@ streamKey) {
             return null;
         if (over.until !== undefined && from < to && to > over.until)
             return null;
-        fd = openSync(path, "r");
+        fd = openSync(onDisk(path), "r");
         const rules = rulesForTranscript(home, env, path);
         // Antigravity's results are judged by the calls before them, which can stand in an earlier span: that part is read again, and left out of what is returned.
         const start = rules.callsByPosition === true ? lastCallsBefore(fd, from) : from;
@@ -1594,7 +1620,7 @@ function lastCallsBefore(fd, from) {
  */
 export function recordCutter(path) {
     const withFile = (use) => {
-        const fd = openSync(path, "r");
+        const fd = openSync(onDisk(path), "r");
         try {
             return use(fd);
         }

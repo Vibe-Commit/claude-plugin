@@ -77,7 +77,7 @@ export const HELP = {
         resume: "Go on with a recorded session in Claude Code, Codex, Cursor, Antigravity or Pi, on any computer you are signed in on. With no conversation it lists the recent ones of this repository to pick from. Run by an agent, or with no terminal, it takes the newest one that isn't running and prints the command that opens it.",
         // FB4 (review finding 7, plan 4.3): the approved text. The coverage is the whole repository, so no window is named (4.16).
         report: "Show this repository's capture coverage.",
-        erase: "Erase a recorded session: its text and its title. In a terminal it asks first and deletes at once. Run by an agent, or with no terminal, it hides the session at once and deletes it 24 hours later, and until then it can be cancelled. The copy of the session on this computer is not touched.",
+        erase: "Erase a recorded session: its text and its title. In a terminal it asks first and deletes at once. Run by an agent, or with no terminal, it hides the session at once and deletes it 24 hours later, and until then it can be cancelled. Your agent's own transcript file is not touched.",
         machines: "List the machines and agents signed in to your account: what each can do, when it signed in and with which key. `revoke` ends a sign-in and blocks its SSH key. `allow` lets that key sign in again.",
         integrations: "Connect GitHub Copilot or CodeRabbit to repositories so it can read the record while it reviews a pull request. With no arguments it lists the connections and when each last read. `connect` makes the token and sets the bot up, `check` says whether Copilot's setup is all there, and `disconnect` ends the token at once and then cleans up.",
         // `TODOS[146]`. Typed by a person or a script AFTER a one-shot run, so it is in the list.
@@ -94,7 +94,7 @@ export const HELP = {
      */
     verbs: {
         connect: {
-            usage: "vibecommit connect [owner/repo | owner/ | .]... [--agents <list>] [--github <account>] [--device] [--sign-in] [--no-backfill] [--typed]",
+            usage: "vibecommit connect [owner/repo | owner/ | .]... [--agents <list>] [--github <account>] [--device] [--sign-in] [--no-backfill] [--typed] [--local | --cloud] [--read-old-sessions] [--upload-history <repositories>]",
             options: [
                 ["--agents", "The agents that get VibeCommit's history tools: claude-code, codex, cursor, antigravity, pi, or several with commas. They can read every session you can read."],
                 ["--github", "The GitHub account to sign in as. A machine signed in as another one switches to it."],
@@ -105,13 +105,17 @@ export const HELP = {
                 // 0.17.1 D3 (P7's words, on Alexander's veto list): the beat runs AFTER the grants and hooks are written, not before connecting.
                 ["--sign-in", "Make this machine's sign-in again, after your choices are saved."],
                 ["--typed", "Use the typed prompt even on a terminal, for a screen reader."],
+                ["--local", "Record only on this computer from now on, with no account. It needs @vibe-commit/local and deletes the cloud sign-in here."],
+                ["--read-old-sessions", "In local mode, also read the sessions that are still on this computer from before, in the background, with no question."],
+                ["--cloud", "Record to your VibeCommit account again, on a computer that is in local mode."],
+                ["--upload-history", "With --cloud: upload what was recorded in local mode in these repositories, with no question. Several with commas."],
             ],
             exits: [
                 // 0.17.5 (P7 FINAL): every connect run starts with the verb-start retry, so the row makes no claim about changes.
                 ["0", "Done, or stopped at q, Esc, an empty typed answer, or a No."],
                 ["1", "Failed, cancelled with Ctrl+C, a replacement credential was declined, or an agent named with --agents did not get the tools."],
                 ["2", "Bad arguments, or --device without a terminal."],
-                ["3", "No credential could be saved, this machine's credential is not accepted, or the sign-in still waits for approval on GitHub."],
+                ["3", "No credential could be saved, this machine's credential is not accepted, or the sign-in still waits for approval on GitHub. In local mode: an older copy of VibeCommit keeps it from recording."],
             ],
         },
         auth: {
@@ -163,10 +167,14 @@ export const HELP = {
         },
         // T15 (CLI UX PR-B), D-OFFHELP: the shared screen. Row wording is DRAFT; the usage line and the one-name rule are the plan's.
         off: {
-            usage: "vibecommit off [owner/repo | owner/]",
-            options: [],
+            usage: "vibecommit off [owner/repo | owner/ | --local --delete [--cancel]]",
+            options: [
+                ["--local", "With --delete: what was recorded on this computer in local mode."],
+                ["--delete", "With --local: delete all of it, and take the hooks out. Run by an agent, it waits 24 hours."],
+                ["--cancel", "With those two: take it back while it waits."],
+            ],
             // DRAFT copy (CLI UX PR-B, T15): 4.15's "takes exactly one name", said where the options would be; the usage line shows the name is optional inside a repo.
-            noOptions: "None. Its one argument is a repository, as owner/repo, or a whole owner, as owner/. Inside a repo it can be left out.",
+            note: "Its one argument is a repository, as owner/repo, or a whole owner, as owner/. Inside a repo it can be left out.",
             exits: [
                 ["0", "Stopped, or nothing to do."], // DRAFT copy (CLI UX PR-B, T15): the row wording.
                 ["1", "Failed."], // DRAFT copy (CLI UX PR-B, T15): the row wording.
@@ -174,9 +182,12 @@ export const HELP = {
             ],
         },
         erase: {
-            usage: "vibecommit erase [--cancel] <conversation>",
+            usage: "vibecommit erase [--cancel] [--local] <conversation>",
             note: "The conversation is an ID, from your agent's answer.",
-            options: [["--cancel", "Cancel an erase that is still waiting. The session can be read again."]],
+            options: [
+                ["--cancel", "Cancel an erase that is still waiting. The session can be read again."],
+                ["--local", "Erase what was recorded in local mode on this computer, also after a switch to an account."],
+            ],
             exits: [
                 ["0", "Erased, hidden until it is deleted, cancelled, or declined at the question."],
                 ["1", "Failed, or the session is not yours to erase."],
@@ -211,10 +222,11 @@ export const HELP = {
         },
         // DRAFT copy (PR-a, plan section 2.6 and D8).
         read: {
-            usage: "vibecommit read <conversation> [--turns a-b] [--view compact|prompts]",
+            usage: "vibecommit read <conversation> [--turns a-b] [--view compact|prompts] [--local]",
             options: [
                 ["--turns", "Only these turns, as a number or a range, like 12-15. Default: every turn."],
                 ["--view", "compact (default): each prompt, its tool calls and the final answer. prompts: the prompts only."],
+                ["--local", "Read what was recorded in local mode on this computer, also after a switch to an account."],
             ],
             exits: [
                 ["0", "The file was written."],
@@ -234,8 +246,11 @@ export const HELP = {
             ],
         },
         why: {
-            usage: "vibecommit why <file>:<line>[-<end>] [--json]",
-            options: [["--json", "Print one JSON document instead of text."]],
+            usage: "vibecommit why <file>:<line>[-<end>] [--json] [--local]",
+            options: [
+                ["--json", "Print one JSON document instead of text."],
+                ["--local", "Ask what was recorded in local mode on this computer, also after a switch to an account."],
+            ],
             exits: [
                 ["0", "Answered."],
                 ["1", "Failed."],
@@ -999,6 +1014,8 @@ export const COMMIT_HOOK = {
     // first upload both go through `installOnce`, which refuses a foreign hook and a redirected hooks dir, so the sentence names both.
     // The plugin installs no git hooks (`installOnce` returns early there), so its line names the command to run in the other clone.
     perCloneNpm: "A later granted clone gets its commit hook from SessionStart or its first upload, unless it has a hook of its own or a core.hooksPath.",
+    /** In local mode nothing is uploaded. */
+    perCloneLocal: "A later granted clone gets its commit hook when an agent works there, unless it has a hook of its own or a core.hooksPath.",
     perClonePlugin: (connect) => `The plugin adds no git hooks by itself: run \`${connect}\` in another clone to record its commits there.`,
     hooksPathWhat: "Commit capture could NOT be installed for this clone.",
     hooksPathWhy: (configured) => `This repository sets \`core.hooksPath\` to ${configured}, so git ignores \`.git/hooks\` entirely and a hook installed there would never run. Transcript capture is unaffected; only commit observation is.`,
@@ -1344,6 +1361,10 @@ export const BACKFILL = {
     noReflogNote: (count, path) => count === 1
         ? `1 session in a clone with no reflog isn't uploaded: ${path}`
         : `${count} sessions in a clone with no reflog aren't uploaded: ${path}`,
+    /** A session's folder says which repository it belongs to. A work tree that was deleted after its work is the usual case. */
+    folderGoneNote: (count) => count === 1
+        ? "1 session isn't uploaded: the folder it ran in no longer exists, so its repository can't be told."
+        : `${count} sessions aren't uploaded: the folders they ran in no longer exist, so their repositories can't be told.`,
     /** Sessions git gave no answer about: nobody knows if they are in a repository that was chosen, so the line doesn't say they are waiting. */
     gitSilentNote: (count, backfill) => `${count === 1 ? "1 session wasn't checked" : `${count} sessions weren't checked`}, because git didn't answer. Run \`${backfill}\` again to upload what is left.`,
     /** What this program keeps about a Pi session can't be read, so nothing of the session is sent. */
@@ -1395,6 +1416,8 @@ export const BACKFILL = {
         : `VibeCommit can't tell whether the last answer in ${count} sessions is finished, so their last turns aren't listed yet. If a session goes on, the next \`${backfill}\` adds it. If not, run its line in the folder where the session ran:`,
     /** The file vanished between the offer and its upload: a skip, not a refusal by the server. */
     fileGone: "the file is gone",
+    /** `vibecommit erase`: nothing of it comes back. */
+    erased: "erased by you",
     /** `vibecommit off` (or a grant removed) while the run was going: the rest of that repo is not sent. */
     turnedOff: "turned off while this ran",
     outsideAgentFolder: "not in the agent's session folder",
@@ -1923,6 +1946,7 @@ export const READ = {
     resuming: (pages) => `Continuing a read that stopped early: ${pages} pages of turns already read.`,
     savedStale: "The conversation changed below where the read stopped, so it starts over.",
     savedOnStop: "Stopped. The pages read so far are kept: run the same command to continue.",
+    noTurnYet: "This session has no finished turn yet. You can read it after its next prompt, or when it ends.",
     // Failures.
     usageWhat: "`read` needs a conversation.",
     usageWhy: "Give the conversation value a find_conversations result names.",
@@ -2296,6 +2320,8 @@ export const FINALIZE = {
     badSessionId: "That is not a session id (letters, digits, dot, dash and underscore only).",
     noRecentSession: "No session in this repository has delivered anything in the last 24 hours.",
     noRecentSessionFix: "Name a session:",
+    staysLocal: (id) => `Session ${id} wasn't uploaded or closed, because it has a part from local mode and nobody has typed a new prompt in it since the switch to the cloud.`,
+    staysLocalFix: "To upload all of it and close it anyway",
     severalRecent: "More than one session in this repository is recent.",
     severalRecentFix: "Name one:",
     // DRAFT copy (CLI UX PR-B): the several-sessions block when stdout is not a terminal (round prb1 #1, ENG-31). Not in the plan's screens.
@@ -2334,6 +2360,7 @@ export const FINALIZE = {
     ambiguousSessionWhy: "finalize closes one transcript and does not choose between them. Nothing was closed.",
     stillWriting: "That session's transcript changed a moment ago.",
     stillWritingFix: "Wait for the session to finish, or if it is over, run:",
+    erased: (id) => `${id} was erased on this computer, so nothing of it is recorded.`,
     closed: (id) => `Closed session ${id}: its last turn is recorded, so commits made in it can now be recorded.`,
     // 0.17.5 (P7 FINAL): "Nothing changed." was false after the verb-start retry. Keeps "Session <id> had nothing left open" (study harness).
     alreadyClosed: (id) => `Session ${id} had nothing left open, so there was nothing to close.`,
@@ -3024,6 +3051,8 @@ export const COMMANDS = {
      */
     whyShape: "vibecommit why <file>:<line>",
     chmodCredentials: "chmod 600 ~/.vibecommit/credentials.json",
+    /** The same file on a computer that has been in local mode (`paths.ts`, `cloudFile`). */
+    chmodCloudCredentials: "chmod 600 ~/.vibecommit/cloud-credentials.json",
     /** 0.17.3 (D-1, P7 FINAL): the insecure pending-revoke record's own fix. */
     chmodPendingRevoke: "chmod 600 ~/.vibecommit/pending-revoke.json",
     /** The folder's remedy, for `CREDENTIAL_FILE_INSECURE` when the folder is the one with the wrong mode. */

@@ -31,19 +31,23 @@
  *
  * ## ⛔ Static imports are the worker's own. `index.ts` loads this file with a dynamic `import()` that fails closed to exit 0.
  */
+import { existsSync } from "node:fs";
 import { writeFileAtomic } from "../atomic_write.js";
-import { outboxStamp, purgeExpired, purgeObservedExpired } from "../commit_outbox.js";
+import { outboxStamp, purgeCloudQueue, purgeExpired, purgeObservedExpired } from "../commit_outbox.js";
+import { isErased } from "../erased_list.js";
 import { loadCredential } from "../credential.js";
 import { refreshAccountGrants } from "../hooks/session_grants.js";
 import { pruneWanted, wantedNow } from "../line_keys.js";
+import { clearLeftUnpacked } from "../packed_sessions.js";
 import { commitUploadStep, sendableEntries } from "../commit_upload.js";
 import { drainIdleStep } from "../drain.js";
 import { firingSessions, firingStamp, readCursor, readFirings } from "../firing.js";
 import { unboundedPaceMs } from "../hooks/entry.js";
 import { claimUploader, UPLOADER_BEAT_MS } from "../hooks/fire_lock.js";
 import { uploadIdentity } from "../upload_account.js";
-import { uploaderStatusPath } from "../paths.js";
+import { rootDir, uploaderStatusPath } from "../paths.js";
 import { BACKOFF_FIRST_MS, BACKOFF_MAX_MS, backoffMs } from "../policy.js";
+import { isStoppedForDelete, looksAtLocal, modeAt, modeChanged, readMode } from "../mode.js";
 import { ingestUrl } from "../post.js";
 import { scaledMs, setTimerScaleFromEnv } from "../timer_scale.js";
 import { replayStep, REQUEST_TIMEOUT_MS } from "../replay.js";
@@ -98,7 +102,7 @@ function madeRequests(step) {
 }
 /** Does `stem` still owe a firing of this identity? A read, no lock. */
 function owes(cfg, stem) {
-    return readFirings(cfg.home, stem, readCursor(cfg.home, stem).offset).firings.some((r) => r.firing.id === cfg.identity);
+    return readFirings(cfg.home, stem, readCursor(cfg.home, stem).offset).firings.some((r) => r.firing.id === cfg.identity && !isErased(cfg.home, r.firing.sid));
 }
 export async function runUploadWorker(opts) {
     const now = opts.now ?? Date.now;
@@ -123,6 +127,9 @@ export async function runUploadWorker(opts) {
     // Local expiry for EVERY identity runs when a worker starts: an account nobody signs in to again does not keep its records past 14 days.
     purgeExpired(opts.home, startedAt);
     purgeObservedExpired(opts.home, startedAt);
+    if (modeAt(opts.home) === "local" && !looksAtLocal(opts.home))
+        purgeCloudQueue(opts.home, startedAt);
+    clearLeftUnpacked(opts.home);
     let lastProgressAt = startedAt;
     const counts = {};
     const outcomes = [];
@@ -213,6 +220,16 @@ export async function runUploadWorker(opts) {
             while (exit === null) {
                 if (lockLost) {
                     exit = "lock-lost";
+                    break;
+                }
+                // What this worker serves belongs to the mode it started in. The other mode's next hook starts a worker of its own.
+                if (modeChanged(opts.home) || isStoppedForDelete(opts.home)) {
+                    exit = "mode-changed";
+                    break;
+                }
+                // A package that is gone doesn't come back by itself, as a network does. The next hook starts another worker.
+                if (failures.size + repoFailures.size + drainFailures > 0 && modeAt(opts.home) === "local" && (await import("../local_package.js")).packageGone(opts.home)) {
+                    exit = "no-progress";
                     break;
                 }
                 if (now() - startedAt >= totalMs) {
@@ -491,8 +508,14 @@ export async function runUploadWorker(opts) {
 }
 /** The process entry for `__upload-worker`: real clock, real env. Never throws, never prints, always exits 0. */
 export async function runUploadWorkerMain(env, home, selfPath = process.argv[1] ?? "") {
+    // Everything recorded here was deleted between the hook that started this and now.
+    if (modeAt(home) === "local" && !existsSync(rootDir(home)))
+        return 0;
     try {
         setTimerScaleFromEnv(env);
+        // A computer that was in local mode: its history may still be on the way.
+        if (modeAt(home) === "cloud" && readMode(home).kind === "ok")
+            (await import("./upload_history.js")).startMove({ home, env, selfPath });
         await runUploadWorker({ home, env, nodeVersion: process.versions.node, selfPath });
     }
     catch {

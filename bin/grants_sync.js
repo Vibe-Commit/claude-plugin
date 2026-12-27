@@ -37,6 +37,7 @@
 import { EMPTY_GRANTS, GrantsUnreadableError, isLocalSlug, normalizeOwner, normalizeSlug, readAccountState, readGrants, updateGrants, writeAccountState, } from "./consent.js";
 import { applyGrantsReply, applyIfCurrent, keysAllowedNow, openTicket } from "./grants_apply.js";
 import { allowedSlugs } from "./slug_consent.js";
+import { startsNothingThatConnects } from "./mode.js";
 import { clearKeysWanted, parseLineKeys, readLineKeys, wantedNow } from "./line_keys.js";
 import { isRecordedCredential } from "./upload_account.js";
 import { isPrintableName } from "./printable.js";
@@ -52,11 +53,11 @@ export const SYNC_MAX_BYTES = 64 * 1024;
 /** What a CLI verb (`connect`, `status`, `off`) passes as `maxBodyBytes`: a verb is not a hook, so eng-2 D2's 64 KiB rule does not bind it. */
 export const GRANTS_VERB_BODY_BYTES = 1024 * 1024;
 const MAX_KEY_REPOS = 16;
-/** The slugs actually asked about: normalised, not local, de-duplicated, at most 16. */
+/** The slugs actually asked about: normalised, none without a remote unless this computer answers for itself, de-duplicated, at most 16. */
 export function keyReposOf(list) {
     if (list === undefined)
         return [];
-    return [...new Set(list.map(normalizeSlug).filter((s) => s !== "" && !isLocalSlug(s)))].slice(0, MAX_KEY_REPOS);
+    return [...new Set(list.map(normalizeSlug).filter((s) => s !== "" && (!isLocalSlug(s) || startsNothingThatConnects())))].slice(0, MAX_KEY_REPOS);
 }
 function grantsUrl(ingestUrl, path) {
     return new URL(path, ingestUrl).toString();

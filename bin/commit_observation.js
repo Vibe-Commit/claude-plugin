@@ -21,9 +21,10 @@ import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { DIALECTS } from "./agents/registry.js";
 import { appendObservation, noteObservationSkipped, noteObservedSha, OUTBOX_TTL_MS } from "./commit_outbox.js";
-import { isLocalSlug, normalizeSlug, readAccountState, writeAccountState } from "./consent.js";
+import { namesARepository, normalizeSlug, readAccountState, writeAccountState } from "./consent.js";
 import { loadCredential } from "./credential.js";
 import { rebaseInProgress } from "./git.js";
+import { gitEnv } from "./git_env.js";
 import { lineKeyFor, noteKeyWanted } from "./line_keys.js";
 import { withMachineLock } from "./machine_lock.js";
 import { checkoutKeyOf, keyBytes, NORMALISATION_VERSION, tagsOfPatch } from "./line_tags.js";
@@ -33,6 +34,7 @@ import { ingestUrl } from "./post.js";
 import { boundIdentity } from "./upload_account.js";
 /** The whole step, spawns included. */
 export const STEP_BUDGET_MS = 1000;
+const EARLIER_BUDGET_MS = 20_000;
 export const MAX_DIFF_BYTES = 4 * 1024 * 1024;
 export const MAX_SIGNIFICANT_LINES = 5000;
 /** The server's own bounds on one observation (contract D2). */
@@ -50,8 +52,8 @@ const MAX_SESSIONS = 32;
  * would make `git config` read that one file alone, and a non-C locale would make its key patterns miss a remote whose name is not valid text; so the probe runs without `GIT_CONFIG` and with
  * `LC_ALL=C`.
  */
-function gitEnv(configProbe) {
-    const env = { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" };
+function probeEnv(configProbe) {
+    const env = { ...gitEnv({ GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" }) };
     if (configProbe) {
         delete env.GIT_CONFIG;
         env.LC_ALL = "C";
@@ -69,7 +71,7 @@ function runGit(dir, args, limits) {
             killSignal: "SIGKILL",
             maxBuffer: limits.maxBytes,
             stdio: ["ignore", "pipe", "ignore"],
-            env: gitEnv(limits.configProbe === true),
+            env: probeEnv(limits.configProbe === true),
         });
         const code = done.error?.code;
         if (code === "ETIMEDOUT")
@@ -179,8 +181,8 @@ function prepare(deps, deadlineAt, clock) {
     if (slug === null)
         return null;
     const repo = normalizeSlug(slug);
-    // A clone with no remote has no destination: there is nobody to route the observation to.
-    if (repo === "" || isLocalSlug(repo))
+    // In the cloud a clone with no remote has no destination: there is nobody to route the observation to.
+    if (!namesARepository(deps.home, repo))
         return null;
     return { identity, repo };
 }
@@ -191,11 +193,11 @@ export function observeCommit(deps) {
     try {
         const clock = deps.clock ?? Date.now;
         const startedAt = clock();
-        const limits = { deadlineAt: startedAt + STEP_BUDGET_MS, clock, maxBytes: MAX_DIFF_BYTES };
+        const limits = { deadlineAt: startedAt + (deps.earlier === undefined ? STEP_BUDGET_MS : EARLIER_BUDGET_MS), clock, maxBytes: MAX_DIFF_BYTES };
         const prepared = prepare(deps, limits.deadlineAt, clock);
         if (prepared === null)
             return null;
-        const head = runGit(deps.toplevel, ["log", "-1", "--no-show-signature", "--format=%H%x00%P%x00%cI", "HEAD"], limits);
+        const head = runGit(deps.toplevel, ["log", "-1", "--no-show-signature", "--format=%H%x00%P%x00%cI", deps.earlier ?? "HEAD"], limits);
         if (head.kind !== "ok")
             return null; // no HEAD, or git would not answer: nothing to say about a commit we cannot name
         const [sha = "", parentField = "", committedAt = ""] = head.out.toString("utf8").trim().split("\0");
@@ -205,7 +207,7 @@ export function observeCommit(deps) {
         if (parents.some((p) => !FULL_SHA.test(p)))
             return null;
         // ⛔ A COMMIT MADE BY A REBASE IS NOT OBSERVED: each replayed commit would be a record of its own, and `post-rewrite` carries the pairs of the whole rewrite. Counted.
-        if (rebaseInProgress(deps.toplevel, (dir, args) => {
+        if (deps.earlier === undefined && rebaseInProgress(deps.toplevel, (dir, args) => {
             const r = runGit(dir, args, limits);
             return r.kind === "ok" ? r.out.toString("utf8") : null;
         })) {
@@ -297,7 +299,7 @@ export function observeCommit(deps) {
             ...(stored === null || (checkout === undefined && files === undefined) ? {} : { key: { v: stored.v, scope: stored.scope } }),
             ...(files === undefined ? {} : { files, nv: NORMALISATION_VERSION }),
             ...(skip === undefined ? {} : { skip }),
-            sessions: sessionsOfEnv(deps.env),
+            sessions: deps.earlier === undefined ? sessionsOfEnv(deps.env) : [],
         };
         const bounded = boundRecord(record);
         if (!appendObservation(deps.home, prepared.identity, bounded, nowMs))

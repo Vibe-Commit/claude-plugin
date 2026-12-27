@@ -110,6 +110,7 @@ export function eraseIn(doc) {
         turns: count(doc.turns),
         alsoIn: count(doc.also_in_sessions),
         teamCopy: copy !== null && typeof copy === "object" ? { name: text(copy.org_name) } : null,
+        session: text(doc.session_id),
     };
 }
 export const erasesIn = (value) => docs(value).flatMap((doc) => eraseIn(doc) ?? []);

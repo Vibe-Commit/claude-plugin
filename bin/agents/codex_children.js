@@ -26,7 +26,8 @@
  * so a folded turn carries both; a child that keeps writing after its parent's turn sealed leaves those later records unattributed.
  */
 import { lstatSync } from "node:fs";
-import { codexTranscriptRoot, isCodexFoldId, isInside, isTranscriptFile, readCodexLineOne } from "../paths.js";
+import { couldntUnpack, onDisk, startOfPacked } from "../packed_sessions.js";
+import { codexLineOneIn, codexTranscriptRoot, isCodexFoldId, isInside, isTranscriptFile, readCodexLineOne } from "../paths.js";
 import { codexThreadIdOf, readCodexIndex } from "./codex_cli.js";
 /**
  * First lines already read in this process, keyed by path and the file's size and mtime, so a changed file is read again. A hook
@@ -37,6 +38,7 @@ const lineOnes = new Map();
 const LINE_ONE_MEMO_MAX = 4_096;
 function lineOneOf(path) {
     let key;
+    let packed = false;
     try {
         const stat = lstatSync(path);
         if (!stat.isFile())
@@ -44,12 +46,15 @@ function lineOneOf(path) {
         key = `${path}\0${stat.size}\0${stat.mtimeMs}`;
     }
     catch {
-        return { kind: "unreadable", why: "io" };
+        packed = true;
+        key = `${path}\0packed`;
     }
     const known = lineOnes.get(key);
     if (known !== undefined)
         return known;
-    const read = readCodexLineOne(path);
+    // Packed, after the yes: a repository can have hundreds of these, so each is asked for its first line and not unpacked for it.
+    const start = packed ? startOfPacked(path) : null;
+    const read = start !== null && start.includes(0x0a) ? codexLineOneIn(start) : readCodexLineOne(onDisk(path));
     if (read.kind !== "unreadable") {
         if (lineOnes.size >= LINE_ONE_MEMO_MAX)
             lineOnes.clear();
@@ -143,8 +148,11 @@ export function findCodexChildren(home, env, rootPath, mode = "children") {
             if (line.kind !== "child" || line.parentId !== rootId)
                 continue;
         }
+        // ⛔ Unknown, not gone: its parent's session must not be closed without it. One that is damaged is gone.
+        if (mode === "children" && couldntUnpack(row.rollout))
+            return { found: [], listFailed: true };
         try {
-            const stat = lstatSync(row.rollout);
+            const stat = lstatSync(mode === "children" ? onDisk(row.rollout) : row.rollout);
             if (!stat.isFile() || stat.size === 0)
                 continue;
             found.push({ path: row.rollout, fileKey: `agent-${childId}`, size: stat.size, mtimeMs: stat.mtimeMs, createdSec: row.createdSec });
