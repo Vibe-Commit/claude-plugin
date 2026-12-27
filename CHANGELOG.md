@@ -2,6 +2,22 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.24]
+
+### Changed
+
+- **The bundled client is capture 0.30.1. It repairs ways in which a session from local mode could be uploaded although you hadn't said yes.**
+  This matters only if you use local mode or have used it. What each of them was, and what still can happen, is in
+  [the client's README](https://www.npmjs.com/package/@vibe-commit/capture), under "(0.30.1)".
+- Going on with a session in another agent, with `resume_session`, no longer uploads what local mode recorded of it after a no.
+- `vibecommit backfill` leaves out the sessions you deleted with `vibecommit off --local --delete`, and says how many. This doesn't cover what
+  you deleted with 0.30.0.
+- A clock that was ahead for a while no longer makes a prompt from local mode look like a new one, as long as local mode has a record of it.
+- Some sessions now wait for a new prompt before the rest of them is uploaded, because VibeCommit can't tell whether a part of them is from
+  local mode. `vibecommit status` counts them.
+- `vibecommit why` says more clearly when the turn a commit was made in isn't recorded yet.
+- If the npm package is installed on the same computer, update it too. These repairs hold only once both are updated.
+
 ## [1.1.23]
 
 ### Changed
