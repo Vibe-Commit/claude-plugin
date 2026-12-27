@@ -2,6 +2,23 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.23]
+
+### Changed
+
+- **The bundled client is capture 0.30.0. VibeCommit can now record on your own computer only, with no account.** It needs the npm packages:
+  `npm install -g @vibe-commit/capture @vibe-commit/local`, then `vibecommit connect --local`. If you use an account, that stays so until you
+  run that command. More is on [the page about Local](https://vibecommit.ai/docs/local).
+- If you use local mode, update this plugin too, and then restart Claude Code: while VibeCommit finds a copy that is too old for local mode,
+  nothing is recorded.
+- `vibecommit backfill` reads sessions that Codex has packed (`.jsonl.zst`). Before, it left them out.
+- `vibecommit backfill` says how many sessions it leaves out because their folder is gone.
+- `vibecommit off` and a change of accounts stop an upload that is running. A piece that is on its way can still arrive, and what arrived stays.
+- What a stopped `vibecommit backfill` left goes only with the account it was left under. After a change of accounts, `backfill` offers it again.
+- With the npm package, the commit hook gives each of its questions to git up to 30 seconds. It gave up after 5 before, and the commit had no
+  link. When git is that slow, the commit takes longer too.
+- If the npm package is installed on the same computer, update it too.
+
 ## [1.1.22]
 
 ### Changed
