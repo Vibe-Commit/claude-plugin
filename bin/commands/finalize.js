@@ -51,9 +51,9 @@ import { EXIT } from "../exit.js";
 import { onceRepoSlug, onceStrictRepoSlug } from "../git.js";
 import { confinementRoots, fileSize, sendTimeoutMs, wait } from "../hooks/entry.js";
 import { terminalSafe } from "../printable.js";
-import { wasLocals } from "../locals_first.js";
+import { isDeletedFromLocal, isFromLocal } from "../locals_first.js";
 import { switchesToCloud, wasLocalOnce } from "../mode.js";
-import { promptsIn, timesOf, typedFrom } from "../typed_prompts.js";
+import { promptsIn, recordedTo, timesOf, typedFrom } from "../typed_prompts.js";
 import { STALE_MARGIN_MS, claimSessionWriter } from "../hooks/fire_lock.js";
 import { firingSessions, readFirings } from "../firing.js";
 import { recordedAccount, uploadIdentity } from "../upload_account.js";
@@ -270,10 +270,10 @@ function stateFolderBlock(folder) {
             return { ...base, why: [FINALIZE.stateFolderNotAFolderWhy], fixLabel: CREDENTIAL.notAFileFix };
     }
 }
-export async function finalize(ctx, argv) {
+export async function finalize(ctx, argv, other) {
     const releases = [];
     try {
-        return await finalizeBody(ctx, argv, releases);
+        return await finalizeBody(ctx, argv, releases, other);
     }
     finally {
         for (const release of releases) {
@@ -286,7 +286,7 @@ export async function finalize(ctx, argv) {
         }
     }
 }
-async function finalizeBody(ctx, argv, releases) {
+async function finalizeBody(ctx, argv, releases, other) {
     // `TODOS[184]`. Check-first, before `parseArgs`/anything else — the ONE change this ticket makes to
     // `finalize`. Reads and writes nothing; every other line below (`parseArgs`, session resolution, the
     // seal call, the drain loop, every exit code and receipt string) is byte-identical to 0.4.4 for any
@@ -544,7 +544,7 @@ async function finalizeBody(ctx, argv, releases) {
     // ── Which session. ──
     let sessionId;
     // By its ID or from the list. One that this command picks by itself, nobody named.
-    let isNamed = args.session !== null;
+    let isNamed = args.session !== null && other === undefined;
     let transcriptPath;
     let eof;
     // Before the reading that sets how far each file may go (`CloseSessionInput.subagentsAtStart`).
@@ -591,17 +591,32 @@ async function finalizeBody(ctx, argv, releases) {
                 isNamed = true;
             }
             else if (recent.length > 1) {
+                const { staysHere } = await import("../history_first.js");
+                const [repoKey, slug] = [projectKey, slugOf()];
+                const stays = recent.filter(({ id }) => {
+                    try {
+                        const transcript = findTranscript(ctx.home, ctx.env, id);
+                        return transcript !== null && staysHere({ home: ctx.home, env: ctx.env, url, credential: load.credential, sessionId: id, transcript, agent: agentForTranscript(ctx.home, ctx.env, transcript), targets: [{ kind: "repo", ledgerKey: repoKey, slug }] });
+                    }
+                    catch {
+                        // Nobody can say. Its command would not find it either.
+                        return false;
+                    }
+                });
+                const named = recent.filter((one) => !stays.includes(one));
                 // Several and no terminal (or `--latest`, which never lists): the same block, with a runnable line per candidate (DX-18) for the
                 // plain verb. `--latest` keeps its placeholder, as it always has.
                 writeLines(ctx.stderr, renderErrorBlock({
                     kind: "bad",
                     code: "FINALIZE_SEVERAL_RECENT",
                     what: outputPiped ? FINALIZE.outputNotTerminalWhat : FINALIZE.severalRecent,
-                    why: [...(outputPiped ? [FINALIZE.outputNotTerminalWhy] : []), ...recent.map((r) => FINALIZE.recentRow(r.id, Math.round((nowMs - r.at) / 60000)))],
-                    fixLabel: FINALIZE.severalRecentFix,
-                    fixes: args.latest
-                        ? [channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSessionAny)]
-                        : recent.map((r) => channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSession(r.id))),
+                    why: [...(outputPiped ? [FINALIZE.outputNotTerminalWhy] : []), ...named.map((r) => FINALIZE.recentRow(r.id, Math.round((nowMs - r.at) / 60000))), ...(stays.length > 0 ? [FINALIZE.severalStayLocal(stays.length)] : [])],
+                    ...(named.length === 0 ? {} : { fixLabel: FINALIZE.severalRecentFix }),
+                    fixes: named.length === 0
+                        ? []
+                        : args.latest
+                            ? [channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSessionAny)]
+                            : named.map((r) => channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSession(r.id))),
                 }, ctx.colour));
                 return EXIT.usage;
             }
@@ -636,6 +651,7 @@ async function finalizeBody(ctx, argv, releases) {
             if (anyFolder.kind !== "ready") {
                 if (!isNamed && waitsInLocal(ctx, sessionId)) {
                     staysLocalBlock(ctx, sessionId);
+                    other?.staysLocal();
                     return EXIT.failure;
                 }
                 writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "FINALIZE_UNKNOWN_SESSION", what: FINALIZE.unknownSession(sessionId), why: [] }, ctx.colour));
@@ -723,6 +739,11 @@ async function finalizeBody(ctx, argv, releases) {
     // Where the first target that is held keeps its notes.
     let notes = null;
     // A session from local mode takes its first part from there, with its commits.
+    if (!isNamed && isDeletedFromLocal(ctx.home, sessionId) && waitsInLocal(ctx, sessionId)) {
+        staysLocalBlock(ctx, sessionId);
+        other?.staysLocal();
+        return EXIT.failure;
+    }
     if (wasLocalOnce(ctx.home)) {
         const { localPartFirst } = await import("../history_first.js");
         const first = await localPartFirst({
@@ -738,6 +759,7 @@ async function finalizeBody(ctx, argv, releases) {
             specs = first.kind === "some" ? specs.filter(({ projectKey }) => !waits.has(projectKey) && !refused.has(projectKey)) : [];
         if (waits.size > 0) {
             staysLocalBlock(ctx, sessionId);
+            other?.staysLocal();
             if (specs.length + outcomes.length === 0)
                 return EXIT.failure;
         }
@@ -873,13 +895,14 @@ function waitsInLocal({ home, env }, sessionId) {
     try {
         const path = findTranscript(home, env, sessionId);
         if (path === null)
-            return wasLocals(home, sessionId);
-        const { typed, before } = promptsIn(path, 0, fileSize(path) ?? 0, typedFrom(home, path, switchesToCloud(home).at(-1) ?? Infinity), timesOf(home, env, path));
-        return !typed && (before || wasLocals(home, sessionId));
+            return isFromLocal(home, sessionId);
+        const size = fileSize(path) ?? 0;
+        const { typed, before } = promptsIn(path, 0, size, typedFrom(home, path, switchesToCloud(home).at(-1) ?? Infinity), timesOf(home, env, path), recordedTo(home, sessionId, size), Date.now());
+        return !typed && (before || isFromLocal(home, sessionId));
     }
     catch {
         // Several files carry its ID.
-        return wasLocals(home, sessionId);
+        return isFromLocal(home, sessionId);
     }
 }
 /**

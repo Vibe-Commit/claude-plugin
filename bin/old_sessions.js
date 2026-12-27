@@ -6,10 +6,12 @@
  *
  * `status`, `why` and the guard load this file. It loads the reading itself only when a question needs a session now.
  */
-import { appendFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { claimPath, isRunning, lockHolder, lockIsHeld } from "./hooks/fire_lock.js";
+import { looksAtLocal, switchesToCloud } from "./mode.js";
+import { onDisk } from "./packed_sessions.js";
 import { stateDir } from "./paths.js";
 const at = (home, name) => join(stateDir(home), "old-sessions", name);
 /** Longer than the largest session's file takes from one sign of life to the next. */
@@ -81,6 +83,19 @@ export function askFor(home, ids) {
 /** Somebody waits for an answer: no more than this is read for it, in bytes and in time. */
 const FIRST_BYTES = 12 * 1024 * 1024;
 const FIRST_MS = 8_000;
+/**
+ * Asked after the way back (`why --local`): did somebody go on with the session since? Then it isn't read. ⛔ It would be read to its end, and what was typed since
+ * would count as typed in local mode (`recordedTo`), so the session would wait.
+ */
+function goesOnInCloud(home, path) {
+    try {
+        return looksAtLocal(home) && statSync(onDisk(path)).mtimeMs >= (switchesToCloud(home).at(-1) ?? Infinity);
+    }
+    catch {
+        // It can't be read either.
+        return false;
+    }
+}
 /** The sessions an answer said it needs (`x-read-first`). False when the question needn't be asked again. */
 export async function readFirst(home, env, header) {
     let ids;
@@ -94,7 +109,7 @@ export async function readFirst(home, env, header) {
         return false;
     const wanted = new Set(ids.filter((id) => typeof id === "string"));
     const { repos, parents } = readList(home);
-    const listed = [...repos, ...parents].filter(({ sessionId }) => sessionId !== null && wanted.has(sessionId));
+    const listed = [...repos, ...parents].filter(({ sessionId, path }) => sessionId !== null && wanted.has(sessionId) && !goesOnInCloud(home, path));
     if (listed.length === 0)
         return false;
     const small = listed.reduce((bytes, { size }) => bytes + size, 0) <= FIRST_BYTES;

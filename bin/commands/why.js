@@ -231,7 +231,7 @@ function parseAsk(v) {
     const text = textOrNull(v.text);
     if (text === undefined)
         return bad();
-    return { turn: v.turn, status: v.status, text };
+    return { turn: v.turn, status: v.status, text, beforeCommitTurn: v.before_commit_turn === true };
 }
 function parseEntry(v) {
     if (!isRecord(v) || !isText(v.sha) || !isText(v.found_via) || !isText(v.cite))
@@ -427,8 +427,11 @@ function targetText(path, target) {
 }
 function entryLines(ctx, e) {
     const out = labelled(short(e.sha), terminalSafe(e.foundVia), BODY, ENTRY);
-    if (e.conversation.label !== null)
+    if (e.conversation.label !== null) {
         out.push(...wrapHard(terminalSafe(e.conversation.label), ENTRY));
+        if (e.commitTurnPending)
+            out.push(...wrap(WHY.onlyTheTitle, ENTRY));
+    }
     else
         out.push(...wrap(WHY.untitled, ENTRY));
     const meta = [];
@@ -437,8 +440,10 @@ function entryLines(ctx, e) {
     meta.push(terminalSafe(e.conversation.agent));
     if (e.turns !== null)
         meta.push(WHY.turns(terminalSafe(e.turns)));
-    if (e.commitTurnPending)
-        meta.push(WHY.committingTurnPending);
+    if (e.commitTurnPending) {
+        if (e.conversation.label === null)
+            meta.push(WHY.committingTurnPending);
+    }
     else if (e.commitTurn !== null)
         meta.push(WHY.committedIn(String(e.commitTurn)));
     out.push(...wrapHard(meta.join(" · "), ENTRY));
@@ -450,6 +455,8 @@ function entryLines(ctx, e) {
             pr.push(terminalSafe(e.pullRequest.label));
         out.push(...wrapHard(pr.join(" · "), ENTRY));
     }
+    if (e.commitTurnPending && e.asks.some((ask) => ask.beforeCommitTurn))
+        out.push(...wrap(WHY.askedBefore, ENTRY));
     for (const ask of e.asks) {
         const label = WHY.turnLabel(String(ask.turn));
         const body = ask.status === "served" && ask.text !== null

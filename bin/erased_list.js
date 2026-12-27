@@ -3,6 +3,9 @@
  * hand, so what was erased stays erased whichever way it could come back: a retry, an import, an upload after a move, a session that is still running.
  *
  * ⛔ A list that is there and can't be read is not an empty one. Nothing is sent then.
+ *
+ * Beside it is a second one of the same form (`deletedPath`): the sessions whose records from local mode were deleted all together (`delete_local.ts`). Those can
+ * still be recorded, and somebody can go on with them. Only what offers or uploads sessions by itself asks for it (`isDeletedFromLocal`).
  */
 import { chmodSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -10,9 +13,10 @@ import { writeFileAtomic } from "./atomic_write.js";
 import { claimPath } from "./hooks/fire_lock.js";
 import { machineDir } from "./mode.js";
 export const erasedPath = (home) => join(machineDir(home), "erased-sessions");
-export function readErased(home) {
+export const deletedPath = (home) => join(machineDir(home), "deleted-local-sessions");
+export function readErased(home, path = erasedPath(home)) {
     try {
-        return new Set(readFileSync(erasedPath(home), "utf8").split("\n").filter((id) => id !== ""));
+        return new Set(readFileSync(path, "utf8").split("\n").filter((id) => id !== ""));
     }
     catch (error) {
         return error.code === "ENOENT" ? new Set() : "unreadable";
@@ -28,9 +32,9 @@ const LOCK_STALE_MS = 15_000;
 const LOCK_WAIT_MS = 2_000;
 const LOCK_STEP_MS = 10;
 /** ⛔ One lock beside the list, for both modes: they have folders of their own and this list together. Without it the list stays as it is, and the caller says so. */
-function withListLock(home, change) {
+function withListLock(path, change) {
     for (const until = Date.now() + LOCK_WAIT_MS;; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_STEP_MS)) {
-        const claim = claimPath(`${erasedPath(home)}.lock`, LOCK_STALE_MS);
+        const claim = claimPath(`${path}.lock`, LOCK_STALE_MS);
         if (claim !== null) {
             try {
                 return change();
@@ -44,7 +48,7 @@ function withListLock(home, change) {
     }
 }
 /** False when the list could not be changed: then the erase itself must not be asked for either. */
-export function changeErased(home, change) {
+export function changeErased(home, change, path = erasedPath(home)) {
     const add = (change.add ?? []).filter((id) => ID.test(id));
     const remove = new Set(change.remove ?? []);
     if (add.length === 0 && remove.size === 0)
@@ -56,15 +60,15 @@ export function changeErased(home, change) {
     catch {
         return false;
     }
-    return withListLock(home, () => {
-        const before = readErased(home);
+    return withListLock(path, () => {
+        const before = readErased(home, path);
         if (before === "unreadable")
             return false;
         const after = new Set([...[...before].filter((id) => !remove.has(id)), ...add]);
         if (after.size === before.size && [...after].every((id) => before.has(id)))
             return true;
         try {
-            writeFileAtomic(erasedPath(home), [...after].map((id) => `${id}\n`).join(""), 0o600);
+            writeFileAtomic(path, [...after].map((id) => `${id}\n`).join(""), 0o600);
             return true;
         }
         catch {

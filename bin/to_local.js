@@ -10,7 +10,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { hideOutbox } from "./commit_outbox.js";
 import { raiseLines } from "./firing.js";
-import { cloudFile, isFileAt, machineDir, modeNow, SIGN_IN_FILES } from "./mode.js";
+import { cloudFile, isFileAt, machineDir, modeNow, readMode, SIGN_IN_FILES } from "./mode.js";
 import { changeMode, PERMISSIONS, DELETE_SIGN_IN, HOOK_WAITS_MS, whatIsLeft } from "./mode_switch.js";
 import { endWorkers, endWorkersNow } from "./our_workers.js";
 /** The step is done, and nothing else in the file changes. */
@@ -50,6 +50,32 @@ function deleteSignIn(home) {
     }
     return gone;
 }
+/** 0.30.0 noted nothing about it. Is a first switch that it began still not finished? Then they wait since that one began. */
+const owedSinceOf = ({ outboxOwedMs, unfinished, toCloudMs = [], toLocalMs = [] }) => outboxOwedMs ?? (unfinished === DELETE_SIGN_IN && toCloudMs.length === 0 ? toLocalMs[0] : undefined);
+/**
+ * Move the commits that waited at the first switch to local mode (`hideOutbox`), if that is still to be done: `state` can have been closed from then on until after
+ * the way back. The switch does it, and after that each upload worker when it starts. Never throws.
+ *
+ * `atOnce`: this is the first switch, right when it begins. Nothing can be local mode's yet, so all of them go, also one that a clock dated later.
+ */
+export function moveOwedOutbox(home, atOnce = false) {
+    try {
+        const read = readMode(home);
+        const owedMs = read.kind === "ok" ? owedSinceOf(read.file) : undefined;
+        if (owedMs === undefined)
+            return;
+        const isDone = hideOutbox(home, atOnce ? Infinity : owedMs);
+        changeMode(home, (now) => {
+            if (now === null || owedSinceOf(now) !== owedMs)
+                return null;
+            const { outboxOwedMs: noted, ...file } = now;
+            return isDone ? (noted === undefined ? null : file) : noted === undefined ? { ...file, outboxOwedMs: owedMs } : null;
+        });
+    }
+    catch {
+        // The next one tries again.
+    }
+}
 /** So long can a worker take from its start until it holds its lock: before that nobody sees it. */
 const STARTS_MS = 1_000;
 const cloudState = (home) => join(machineDir(home), "state");
@@ -60,22 +86,30 @@ const cloudState = (home) => join(machineDir(home), "state");
  * ⛔ The cloud's workers are ended before the permissions are gone. A client from before local mode doesn't see the mode file: its worker would find nothing allowed
  * any more and throw away what waits, and it can live long enough to be there after the way back. What waits is also made unreadable for such a one. Both once
  * more when the sign-in is gone, because a hook of the old client may just have started a worker. Without a sign-in no other one starts.
+ *
+ * ⛔ No switch to the cloud was later than this one. One that says so was noted by a clock that was ahead, and from that moment on it would make every hook from
+ * this time in local mode one from the cloud's, and what it saw would be sent.
  */
 export async function switchToLocal(home, place) {
+    let isFirst = false;
     // Somebody asked for the records of an earlier time in local mode to be deleted. A switch doesn't take that back.
     changeMode(home, (now) => {
         const at = Date.now();
+        const toCloudMs = now?.toCloudMs?.map((one) => (one > at ? at - 1 : one));
+        // Only at the first switch: later ones find an older client's there (`hideOutbox`).
+        isFirst = now?.outboxOwedMs === undefined && (toCloudMs === undefined || toCloudMs.length === 0);
+        const outboxOwedMs = isFirst ? at : now?.outboxOwedMs;
         // One stays noted for as long as a hook from that time in local mode can wait.
-        const ended = (since) => now?.toCloudMs?.find((back) => back > since) ?? at;
+        const ended = (since) => toCloudMs?.find((back) => back > since) ?? at;
         const toLocalMs = [...(now?.toLocalMs ?? []).filter((since) => at - ended(since) < HOOK_WAITS_MS), at];
-        return { mode: "local", ...place, ...(now?.deleteDueMs === undefined ? {} : { deleteDueMs: now.deleteDueMs }), ...(now?.toCloudMs === undefined ? {} : { toCloudMs: now.toCloudMs }), toLocalMs, unfinished: DELETE_SIGN_IN };
+        return { mode: "local", ...place, ...(now?.deleteDueMs === undefined ? {} : { deleteDueMs: now.deleteDueMs }), ...(toCloudMs === undefined ? {} : { toCloudMs }), ...(outboxOwedMs === undefined ? {} : { outboxOwedMs }), toLocalMs, unfinished: DELETE_SIGN_IN };
     });
     const isOver = () => modeNow(home) !== "local";
     await endWorkers(cloudState(home));
     if (isOver())
         return null;
     raiseLines(cloudState(home));
-    hideOutbox(home);
+    moveOwedOutbox(home, isFirst);
     const isSignedOut = deleteSignIn(home);
     await new Promise((resolve) => setTimeout(resolve, STARTS_MS));
     if (isOver())
@@ -84,7 +118,7 @@ export async function switchToLocal(home, place) {
     if (isOver())
         return null;
     raiseLines(cloudState(home));
-    hideOutbox(home);
+    moveOwedOutbox(home);
     const isGone = deleteThese(home, PERMISSIONS) && isSignedOut;
     if (isGone)
         signInIsGone(home);
@@ -104,9 +138,7 @@ export function finishSwitch(home) {
         const stopOlderOnes = () => {
             endWorkersNow(cloudState(home));
             raiseLines(cloudState(home));
-            // ⛔ Commits that an older client noted since are local mode's. They stay where nobody sends them, and go by their 14 days.
-            if (left === "halfway")
-                hideOutbox(home);
+            moveOwedOutbox(home);
         };
         stopOlderOnes();
         const isSignedOut = deleteSignIn(home);

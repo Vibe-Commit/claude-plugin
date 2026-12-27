@@ -5,6 +5,8 @@
  * Only for the one session that was picked, only where its file is on this computer, and only once that file has been quiet for some seconds: closing a
  * session in the middle of a turn records the rest of that turn as another one. When it can't be done the caller says that the last turn is missing.
  *
+ * ⛔ What may be from local mode stays here (`history_first.ts`): somebody wants to go on with the session, and nobody asked for an upload.
+ *
  * It is closed from whatever folder the command runs in. The records of Claude Code, Codex and Pi say where they ran, and `finalize` places them by that.
  * Those of Cursor and Antigravity don't, so such a session is closed only when it is known to have worked in one work tree, and from there.
  *
@@ -31,7 +33,7 @@ export function quietFor(ctx, id) {
 /**
  * Close the session's last turn. The answer is whether that was TRIED, not whether it worked: a session of several repositories can be closed in one and
  * not in another, and what the record says when it is read again is what counts. `limitMs`: how long to wait for it; a close that takes longer goes on by
- * itself, and is not waited for.
+ * itself, and is not waited for. `"local"`: something of it was kept back, because it may be from local mode.
  */
 export async function closeLastTurn(ctx, id, limitMs, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))) {
     const quiet = quietFor(ctx, id);
@@ -50,11 +52,12 @@ export async function closeLastTurn(ctx, id, limitMs, sleep = (ms) => new Promis
     if (cwd === null)
         return false;
     const nowhere = () => new Writable({ write: (_chunk, _encoding, done) => done() });
-    const done = finalize({ ...ctx, cwd, colour: false, stdinIsTty: false, stdout: nowhere(), stderr: nowhere(), ask: () => Promise.reject(new Error("nobody is asked")) }, ["--session", id]).then(() => undefined, () => undefined);
+    let isLocal = false;
+    const done = finalize({ ...ctx, cwd, colour: false, stdinIsTty: false, stdout: nowhere(), stderr: nowhere(), ask: () => Promise.reject(new Error("nobody is asked")) }, ["--session", id], { staysLocal: () => void (isLocal = true) }).then(() => undefined, () => undefined);
     let timer;
     const late = new Promise((resolve) => (timer = setTimeout(resolve, limitMs)));
     await Promise.race([done, late]);
     clearTimeout(timer);
-    return true;
+    return isLocal ? "local" : true;
 }
 //# sourceMappingURL=close_picked.js.map

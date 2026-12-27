@@ -59,11 +59,12 @@ export function startReading(ctx) {
     child.on("error", () => undefined);
     child.unref();
 }
-/** How many earlier sessions are left to read, and what to say about the ones that can't be. `again`: some were read before, and their commits can be looked for once more. */
+/** How many earlier sessions are left to read, how many of them were run outside a repository, and what to say about the ones that can't be. `again`: some were read before, and their commits can be looked for once more. */
 export function leftToRead(ctx, scan) {
     const plan = planBackfill(ctx, scan);
     return {
         count: plan.total,
+        outside: (plan.parent ?? []).length,
         again: (plan.sent ?? []).length + (plan.outside ?? []).length > 0,
         notes: [
             ...(plan.cursorSessions > 0 ? [LOCAL.cursorOld] : []),

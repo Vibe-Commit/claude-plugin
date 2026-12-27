@@ -158,13 +158,14 @@ export function createBridge(deps) {
             if (name === RESUME_TOOL && answer.kind === "result" && isObject(sent) && sent.cursor === undefined && sessionShown(answer.result)?.closed === false) {
                 // The session's newest turn is still open, so it is on no page. It is closed first, once, where the session ran, and never the session that asks.
                 const session = sessionShown(answer.result)?.session_id;
-                if (typeof session === "string" && session !== sessionId && session !== sent[CALLER_SESSION_ARG] && (await deps.closeLastTurn(session))) {
+                const tried = typeof session === "string" && session !== sessionId && session !== sent[CALLER_SESSION_ARG] && (await deps.closeLastTurn(session));
+                if (tried !== false) {
                     const again = await call();
                     if (again.kind === "result" && again.result.isError !== true)
                         answer = again;
                 }
                 if (sessionShown(answer.result)?.closed === false)
-                    note = MCP.lastTurnMissing;
+                    note = tried === "local" ? MCP.lastTurnLocal : MCP.lastTurnMissing;
             }
             // The protocol's rule for a cancelled request: no answer at all.
             if (cancel.signal.aborted)

@@ -58,9 +58,9 @@ import { fileSize, recordCutter } from "../hooks/entry.js";
 import { fileState, loadSessionState, sealIsCurrent, sentStreams } from "../state.js";
 import { HISTORY } from "../copy/history.js";
 import { LOCAL } from "../copy/local.js";
-import { isLocals } from "../locals_first.js";
+import { isDeletedFromLocal, isLocals } from "../locals_first.js";
 import { isSettled, readDone } from "../history_state.js";
-import { isErased, readErased } from "../erased_list.js";
+import { deletedPath, isErased, readErased } from "../erased_list.js";
 import { modeAt, readMode } from "../mode.js";
 import { onDisk, withUnpacked } from "../packed_sessions.js";
 import { terminalSafe } from "../printable.js";
@@ -174,6 +174,8 @@ export function planBackfill(ctx, scanFn = scanMachine) {
     // One that local mode recorded goes with the links of its commits (`upload_history.ts`). From here it would go without, and they couldn't follow.
     const heldHere = new Set();
     const isHeld = (sessionId) => !local && wasLocal && isLocals(ctx.home, sessionId) && heldHere.add(sessionId) !== undefined;
+    const deletedHere = new Set();
+    const isDeletedHere = (sessionId) => sessionId !== null && isDeletedFromLocal(ctx.home, sessionId) && deletedHere.add(sessionId) !== undefined;
     const isGone = (sessionId) => erased === "unreadable" || (sessionId !== null && (erased.has(sessionId) || isHeld(sessionId)));
     const sentWhole = [];
     for (const repo of local ? [...scanned.repos, ...(scanned.withoutRemote ?? [])] : scanned.repos) {
@@ -226,6 +228,8 @@ export function planBackfill(ctx, scanFn = scanMachine) {
                 overSize += 1;
                 continue;
             }
+            if (isDeletedHere(sessionId))
+                continue;
             candidates.push({ ...candidateOf(member, repo.slug, sessionId, found), firstReflogSec });
         }
         if (candidates.length === 0)
@@ -236,7 +240,7 @@ export function planBackfill(ctx, scanFn = scanMachine) {
         total += candidates.length;
     }
     const outside = [];
-    const parent = planParentSessions(ctx, scanned, notes, isTaken, isGone, outside);
+    const parent = planParentSessions(ctx, scanned, notes, isTaken, isGone, isDeletedHere, outside);
     total += parent.length;
     return {
         repos,
@@ -249,6 +253,7 @@ export function planBackfill(ctx, scanFn = scanMachine) {
         folderGone: countFolderGone(ctx.home, scanned.withoutFolder ?? [], isGone),
         ...(local ? { sent: sentWhole, outside } : {}),
         ...(heldHere.size === 0 ? {} : { heldHere: { count: countNotMoved(ctx.home, heldHere), command: channelCommand(ctx.env, ctx.selfPath ?? "", LOCAL.toCloudCommand) } }),
+        ...(deletedHere.size === 0 ? {} : { deletedHere: deletedHere.size }),
         noReflog: [...noReflog.entries()].map(([path, sessions]) => ({ path, sessions })).sort((a, b) => (a.path < b.path ? -1 : 1)),
     };
 }
@@ -274,7 +279,7 @@ function countFolderGone(home, members, isGone) {
  * record says it is settled with every target's ledger at its end is done; one that touched nothing chosen is re-checked each run
  * (cheap, and a later grant may change the answer), which the offer says plainly.
  */
-function planParentSessions(ctx, scanned, notes, isTaken, isGone, 
+function planParentSessions(ctx, scanned, notes, isTaken, isGone, isDeletedHere, 
 /** Filled with the ones that are done. */
 doneOnes) {
     const nowMs = (ctx.now ?? (() => new Date()))().getTime();
@@ -297,6 +302,8 @@ doneOnes) {
             if (member.agent === "codex-cli" && codexChildSettled(ctx.home, notes, sessionId, found))
                 continue;
             const done = parentDone(ctx.home, ctx.env, sessionId, member.session.path, found, nowMs - found.mtimeMs >= SESSION_LIVE_WINDOW_MS);
+            if (!done && isDeletedHere(sessionId))
+                continue;
             (done ? doneOnes : out).push({
                 agent: member.agent,
                 sessionId,
@@ -464,6 +471,10 @@ function notOfferedLines(plan, colour, home) {
     }
     if (plan.heldHere !== undefined && plan.heldHere.count > 0)
         lines.push(...wrap(HISTORY.heldHere(plan.heldHere.count, plan.heldHere.command), ROW_INDENT));
+    if (plan.deletedHere !== undefined) {
+        const words = readErased(home, deletedPath(home)) === "unreadable" ? HISTORY.deletedListUnreadable : HISTORY.deletedHere;
+        lines.push(...wrap(words(plan.deletedHere), ROW_INDENT));
+    }
     if ((plan.folderGone ?? 0) > 0)
         lines.push(...wrap(BACKFILL.folderGoneNote(plan.folderGone), ROW_INDENT));
     return lines.map((line) => paint(colour, "muted", line));
@@ -731,8 +742,8 @@ function codexChildResult(run, child, parentClose) {
     run.learned.set(child.childId, { parent: child.parentId, skip: verdict });
     return { kind: "skipped", reason: CODEX_CHILD_SKIP_REASON[verdict] };
 }
-/** Somebody turned it off or erased it since the yes. */
-const isNoNow = (result) => result.kind === "skipped" && (result.reason === BACKFILL.turnedOff || result.reason === BACKFILL.erased);
+/** Somebody turned it off, erased it or deleted it since the yes. */
+const isNoNow = (result) => result.kind === "skipped" && [BACKFILL.turnedOff, BACKFILL.erased, BACKFILL.deletedHere].some((reason) => reason === result.reason);
 /** Is there more to send after `sent`? Not a last line that was never finished and is longer than a request may be: it never goes. Nor a file that is gone. */
 function recordsAfter(path, sent) {
     const size = fileSize(path) ?? 0;
@@ -846,6 +857,8 @@ function askAgain({ ctx }, candidate) {
         return { kind: "failed", reason: BACKFILL.unrecognisedFileName };
     if (isErased(ctx.home, candidate.sessionId))
         return { kind: "skipped", reason: BACKFILL.erased };
+    if (isDeletedFromLocal(ctx.home, candidate.sessionId))
+        return { kind: "skipped", reason: BACKFILL.deletedHere };
     // ⛔ The plan's test for this file too: a Codex sub-agent's candidate comes here again with its parent's, which the plan may have left out.
     if (candidate.firstReflogSec !== undefined && olderThanClone(quiet, candidate.firstReflogSec))
         return { kind: "skipped", reason: BACKFILL.olderThanClone };
@@ -975,6 +988,8 @@ function refusalOutside({ ctx }, candidate) {
         return { kind: "skipped", reason: BACKFILL.fileGone };
     if (isErased(ctx.home, candidate.sessionId))
         return { kind: "skipped", reason: BACKFILL.erased };
+    if (isDeletedFromLocal(ctx.home, candidate.sessionId))
+        return { kind: "skipped", reason: BACKFILL.deletedHere };
     if (!admitsTranscript(ctx.home, ctx.env, candidate.path))
         return { kind: "skipped", reason: BACKFILL.outsideAgentFolder };
     // ⛔ NOTHING IS READ without some consent on the machine (`vibecommit off` everywhere since the offer leaves nothing to find).

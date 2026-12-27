@@ -2,7 +2,7 @@
 import { COMMANDS, shortDate } from "../copy/index.js";
 import { LOCAL } from "../copy/local.js";
 import { channelCommand } from "../install.js";
-import { modeAt } from "../mode.js";
+import { looksAtLocal, modeAt } from "../mode.js";
 import { readingNow } from "../old_sessions.js";
 import { terminalSafe } from "../printable.js";
 import { resolveProjectKeys } from "../project.js";
@@ -31,6 +31,7 @@ export function localAnswerLines(ctx, page, later = []) {
     const none = (...why) => rows(local.none).filter((one) => why.includes(String(one.why)) && !later.includes(String(one.sha))).map((one) => short(one.sha)).join(", ");
     // The package knows the sessions it was told about. Only this side knows whether somebody is reading, and that there are sessions it hasn't heard of yet.
     const reading = readingNow(ctx.home);
+    const readOn = looksAtLocal(ctx.home) ? null : channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill);
     const stopped = reading !== null && !reading.running && reading.done < reading.of;
     const oldest = typeof local.oldest_ms === "number" ? shortDate(local.oldest_ms, ctx.now().getTime()) : null;
     // One row for each commit of a squashed branch.
@@ -47,10 +48,10 @@ export function localAnswerLines(ctx, page, later = []) {
         [none("two_sessions"), LOCAL.twoSessions],
         reading?.running === true
             ? [none("still_reading", "no_session"), (shas) => LOCAL.stillReading(shas, reading.done, reading.of)]
-            : [stopped ? none("still_reading", "no_session") : none("still_reading"), (shas) => LOCAL.notAllRead(shas, channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill))],
+            : [stopped ? none("still_reading", "no_session") : none("still_reading"), (shas) => LOCAL.notAllRead(shas, readOn)],
         [Array.isArray(local.no_edit_found) ? local.no_edit_found.map(short).join(", ") : "", LOCAL.noEditFound],
     ];
-    const unread = reading === null && none("no_session", "older_than_oldest") !== "" ? [LOCAL.neverRead(channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill))] : [];
+    const unread = reading === null && none("no_session", "older_than_oldest") !== "" ? [LOCAL.neverRead(readOn)] : [];
     const lines = [
         ...[...copies].map(([sha, { of, sources }]) => LOCAL.sameChange(sha, sources, of)),
         ...said.flatMap(([shas, words]) => (shas === "" ? [] : [words(shas)])),

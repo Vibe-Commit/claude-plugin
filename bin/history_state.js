@@ -153,8 +153,8 @@ export function mayWait(home, id) {
         write(home, waitName(id), { since: now });
     return now - Math.min(own ?? now, troubleSince(home) ?? now) < PATIENCE_MS;
 }
-/** How many copies there are to upload, and whether every one was tried. */
-export const saveCounted = (home, of, finished) => write(home, "counted.json", { of, finished });
+/** How many copies there are to upload, whether every one was tried, and whether the move waits for one that was used a short while ago. */
+export const saveCounted = (home, of, finished, waits = false) => write(home, "counted.json", { of, finished, ...(waits ? { waits } : {}) });
 const isMoving = (home) => {
     const holder = lockHolder(at(home, "lock"));
     return holder !== null && isRunning(holder) && lockIsHeld(at(home, "lock"), STALE_MS);
@@ -173,9 +173,9 @@ export function historyView(home) {
     const planned = new Map(plan?.sessions.map((one) => [copyName(one), one.end]));
     // A session that went twice counts once, as it was the last time.
     const done = [...new Map(readDone(home).filter((one) => one.account === plan?.identity && one.kind !== "known" && isUpto(one, planned.get(copyName(one)) ?? Infinity) && planned.has(copyName(one))).map((one) => [copyName(one), one])).values()];
-    const { of = 0, finished = false } = readJson(at(home, "counted.json")) ?? {};
+    const { of = 0, finished = false, waits = false } = readJson(at(home, "counted.json")) ?? {};
     const count = (kind) => done.filter((one) => one.kind === kind).length;
-    return { moved: count("moved"), there: count("there"), left: count("left"), of: Math.max(of, done.length), running: isMoving(home), finished };
+    return { moved: count("moved"), there: count("there"), left: count("left"), of: Math.max(of, done.length), running: isMoving(home), finished, waits };
 }
 /** Is there something left to move, with nobody at it? Cheap: the upload worker asks at every start. */
 export const moveWaits = (home) => readPlan(home) !== null && moveIsOpen(home) && !isMoving(home);

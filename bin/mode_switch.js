@@ -76,15 +76,20 @@ export const HOOK_WAITS_MS = 14 * 24 * 60 * 60 * 1000;
  * long as a hook from before the next can wait.
  *
  * ⛔ No switch to local mode was later than this one. One that says so was noted by a clock that was ahead, and from that moment on it would make every hook one
- * from local mode, for which nothing is sent (`wasLocalAt`).
+ * from local mode, for which nothing is sent (`wasLocalAt`). The commits that are still to be moved aren't moved any more then: nobody can say which of them came
+ * before local mode.
  */
 export function switchToCloud(home) {
     changeMode(home, (now) => {
         if (now?.mode === "cloud")
             return null;
-        const { unfinished: _over, toCloudMs = [], toLocalMs, ...file } = now ?? {};
+        const { unfinished: _over, toCloudMs = [], toLocalMs, outboxOwedMs = Infinity, ...file } = now ?? {};
         const at = Date.now();
-        return { ...file, mode: "cloud", ...(toLocalMs === undefined ? {} : { toLocalMs: toLocalMs.map((one) => Math.min(one, at)) }), toCloudMs: [...toCloudMs.filter((_, i) => at - (toCloudMs[i + 1] ?? at) < HOOK_WAITS_MS), at] };
+        const locals = toLocalMs?.map((one) => Math.min(one, at));
+        // It was in local mode until now, so no switch to the cloud was later than the last one to local mode. 0.30.0 noted that without a look at the clock (`switchToLocal`).
+        const last = locals?.at(-1) ?? at;
+        const before = toCloudMs.map((one) => (one > last ? last - 1 : one));
+        return { ...file, mode: "cloud", ...(outboxOwedMs > at ? {} : { outboxOwedMs }), ...(locals === undefined ? {} : { toLocalMs: locals }), toCloudMs: [...before.filter((_, i) => at - (before[i + 1] ?? at) < HOOK_WAITS_MS), at] };
     });
 }
 //# sourceMappingURL=mode_switch.js.map

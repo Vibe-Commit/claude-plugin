@@ -29,9 +29,24 @@ export const HISTORY = {
     notRead: "The history recorded in local mode can't be read right now, so nothing of it was uploaded.",
     unreadable: (count) => `${sessions(count)} from local mode can't be read, so ${count === 1 ? "it isn't" : "they aren't"} uploaded. ${count === 1 ? "It stays" : "They stay"} on this computer.`,
     heldHere: (count, command) => `${sessions(count)} from local mode ${count === 1 ? "isn't" : "aren't"} listed here. To upload ${count === 1 ? "it" : "them"} with the links of ${count === 1 ? "its" : "their"} commits: ${command}`,
+    /** ⛔ No command: somebody deleted that, and an agent would run it. */
+    deletedHere: (count) => `${sessions(count)} from local mode ${count === 1 ? "isn't" : "aren't"} listed, because what local mode recorded of ${count === 1 ? "it" : "them"} was deleted or is about to be.`,
+    /** Nobody knows then which ones were deleted, so none is offered. */
+    deletedListUnreadable: (count) => `${sessions(count)} ${count === 1 ? "isn't" : "aren't"} listed, because ~/.vibecommit/deleted-local-sessions can't be read. That file says which sessions were deleted from local mode.`,
     onlyCloud: "`--upload-history` belongs to the cloud. Use it with `--cloud`.",
+    /** ⛔ No command in it: `backfill` would take every earlier session along, and an agent that runs it isn't asked. A prompt is a person's. `after`: the clock has to get there first. */
+    held: (count, after) => {
+        const prompt = `type a new prompt in it${after === null ? "" : ` after ${after}`}.`;
+        return count === 1
+            ? `1 session isn't fully uploaded: part of it may be from local mode. To upload it anyway, ${prompt}`
+            : `${count} sessions aren't fully uploaded: parts of them may be from local mode. To upload one anyway, ${prompt}`;
+    },
+    /** That is more than a day away. */
+    heldLong: (toLocal, toCloud) => `This computer's clock says that the switch to the cloud is still to come. If the clock is wrong, set it right. If it's right, run \`${toLocal}\` and then \`${toCloud}\`. You sign in and choose your repositories again. After that, a new prompt is enough.`,
     label: "history",
     running: (done, of) => (of === 0 ? "starting to upload" : `${done} of ${sessions(of)} from local mode uploaded, still going`),
+    /** Its last turn is closed with the upload, so nobody may be in the middle of it. */
+    waits: "The next session was used in local mode a short while ago. Its upload waits until 30 minutes after that.",
     stopped: (done, of, command) => `${done} of ${sessions(of)} from local mode are uploaded, and nothing is uploading the rest. To go on: ${command}`,
     moved: (count) => `${sessions(count)} from local mode uploaded`,
     there: (count) => `${sessions(count)} ${count === 1 ? "is" : "are"} in your account already and ${count === 1 ? "stays as it is" : "stay as they are"} there. Commit links that only VibeCommit Local found aren't added to ${count === 1 ? "it" : "them"}.`,
