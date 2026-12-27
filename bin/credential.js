@@ -39,6 +39,7 @@ import { dirname } from "node:path";
 import { inspect } from "node:util";
 import { writeFileAtomic } from "./atomic_write.js";
 import { headerSafe } from "./header_safety.js";
+import { modeChanged } from "./mode.js";
 import { credentialsPath, rootDir } from "./paths.js";
 /**
  * Retyped from `INGEST_CREDENTIAL_TOKEN_PREFIX` in the closed-source server.
@@ -326,6 +327,8 @@ export function saveCredential(home, credential) {
     if (!secret.startsWith(INGEST_TOKEN_PREFIX)) {
         throw new Error(`refusing to persist a credential that is not an ingest credential: expected a ${INGEST_TOKEN_PREFIX}… token`);
     }
+    if (modeChanged(home))
+        throw new Error("this computer was switched to another mode, so the credential was not saved");
     const path = credentialsPath(home);
     mkdirSync(rootDir(home), { recursive: true, mode: 0o700 });
     chmodSync(rootDir(home), 0o700);

@@ -24,7 +24,7 @@
  * against 132 ms for `hooks/entry.js`, at load 50-89). `test/load-path.test.ts` fails the build if a value import of an
  * interactive verb is put back on a hook path.
  */
-import { writeSync } from "node:fs";
+import { existsSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { Writable } from "node:stream";
 import { DIALECTS, resolveAgentId } from "./agents/registry.js";
@@ -49,7 +49,17 @@ import { defaultTempRoots } from "./temp_roots.js";
 import { ARGS, AUTH, COMMANDS, HELP, INTERNAL, USAGE } from "./copy/index.js";
 import { INGEST_TOKEN_PREFIX } from "./credential.js";
 import { EXIT } from "./exit.js";
+import { writeFailure, writeLines } from "./commands/context.js";
+import { offLocalDelete, waitingLines } from "./commands/off_local.js";
+import { HISTORY } from "./copy/history.js";
+import { LOCAL } from "./copy/local.js";
 import { authCommandFor, channelCommand, installChannel } from "./install.js";
+import { historyPath } from "./local_package.js";
+import { deleteDue, looksAtLocal, modeAt, modeFileUnusable } from "./mode.js";
+import { spawnUploader } from "./uploader_wake.js";
+import { uploaderView } from "./uploader_view.js";
+import { deleteOldSignIn } from "./old_sign_in.js";
+import { whatWasLeft } from "./to_local.js";
 import { renderJsonError } from "./json.js";
 import { readAncestry } from "./process_ancestry.js";
 import { readPiped, readStdin } from "./stdin.js";
@@ -295,6 +305,14 @@ async function main(argv) {
     if (!isVerb(verb))
         return unknownCommand(verb, argv);
     const ctx = interactiveContext(argv);
+    const left = whatWasLeft();
+    if (left !== null)
+        writeLines(ctx.stderr, wrap(left === "halfway" ? LOCAL.switchFinished : LOCAL.cloudWasBack, 2));
+    const stopped = argv.includes("--help") || argv.includes("-h") ? null : stoppedByMode(ctx, verb, argv);
+    if (stopped !== null)
+        return stopped;
+    if ((verb === "connect" || verb === "auth") && !argv.includes("--help") && !argv.includes("-h"))
+        writeLines(ctx.stderr, deleteOldSignIn(ctx.home));
     // Slice 2 (S4, R3-11): a credential `g` made and did not keep is revoked by the NEXT verb that runs — once, at its start, silent,
     // needing no credential, inside one 3 s bound across every row. Not for `--help`, not for `scan` (network-free by contract,
     // README), not for a `--stdin`, piped or no-terminal `auth` (below), and never from a hook (this is the verb path; hooks branch off at the bottom of this file).
@@ -324,6 +342,28 @@ async function main(argv) {
     }
     return code;
 }
+const NEED_AN_ACCOUNT = ["auth", "machines", "integrations"];
+/** The exit of a command that can't run in this computer's mode, once it has said so. Null: it can. */
+function stoppedByMode(ctx, verb, argv) {
+    // The two commands that put it right say themselves what this computer does from now on.
+    const saysWhich = verb === "connect" && (argv.includes("--local") || argv.includes("--cloud"));
+    if (modeFileUnusable(ctx.home) && !saysWhich) {
+        const json = argv.includes("--json") ? (JSON_VERBS.find((one) => one === verb) ?? null) : null;
+        writeFailure(ctx, { kind: "bad", code: "MODE_FILE_UNUSABLE", what: LOCAL.modeFileWhat, why: [LOCAL.modeFileWhy], fixLabel: LOCAL.modeFileFix, fixes: LOCAL.modeFixes.map((command) => channelCommand(ctx.env, ctx.selfPath, command)) }, json);
+        return EXIT.failure;
+    }
+    const due = deleteDue(ctx.home);
+    // From the cloud's mode too: local mode would begin with records that somebody asked to delete.
+    const toLocal = verb === "connect" && argv.includes("--local") && !argv.includes("--help") && !argv.includes("-h");
+    if (due !== null && (modeAt(ctx.home) === "local" || toLocal) && !["off", "status", "scan"].includes(verb) && !argv.includes("--cloud")) {
+        writeLines(ctx.stderr, waitingLines(ctx, due));
+        return EXIT.failure;
+    }
+    if (modeAt(ctx.home) !== "local" || !NEED_AN_ACCOUNT.includes(verb))
+        return null;
+    ctx.stderr.write(`${wrap(LOCAL.noAccount(verb, channelCommand(ctx.env, ctx.selfPath, LOCAL.toCloudCommand)), 2).join("\n")}\n`);
+    return EXIT.failure;
+}
 /** The real browser beat for `auth` and `connect`: the real network and the real clock, plus `--device`. */
 const realBrowser = (ctx, retry, options) => browserCredential(ctx, retry, {}, options);
 /** `--agents` as the registry's ids. The shared check has refused a name that is none of them. */
@@ -332,6 +372,15 @@ function agentsOf(value) {
     return named === null || "unknown" in named ? null : DIALECTS.map(({ id }) => id).filter((id) => named.ids.includes(id));
 }
 async function runVerb(verb, argv, ctx) {
+    if (looksAtLocal(ctx.home) && !argv.includes("--help") && !argv.includes("-h")) {
+        if (!existsSync(historyPath(ctx.home))) {
+            writeLines(ctx.stdout, wrap(HISTORY.nothingHere, 2));
+            return EXIT.empty;
+        }
+        const { behind, commits } = uploaderView(ctx.home, ctx.env, ctx.now().getTime());
+        if (behind.sessions + commits.waiting > 0)
+            spawnUploader(ctx.selfPath, ctx.home, ctx.env, ["--local"]);
+    }
     switch (verb) {
         case "auth":
             // `CR-216/U2`. Both readers are injected here rather than reached for
@@ -358,14 +407,29 @@ async function runVerb(verb, argv, ctx) {
             // route is unreachable from the install path.
             // `TODOS[184]`: `help` added — `connect` has no `argv` param, so its `--help`/`-h` check reads this
             // option field, computed the same way `signIn` already is.
+            if (argv.includes("--local") && argv.includes("--cloud") && !argv.includes("--help") && !argv.includes("-h")) {
+                ctx.stderr.write(`${wrap(LOCAL.notBoth, 2).join("\n")}\n`);
+                return EXIT.usage;
+            }
+            if (argv.includes("--read-old-sessions") && (argv.includes("--cloud") || (modeAt(ctx.home) !== "local" && !argv.includes("--local"))) && !argv.includes("--help") && !argv.includes("-h")) {
+                ctx.stderr.write(`${wrap(LOCAL.onlyLocal(channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill)), 2).join("\n")}\n`);
+                return EXIT.usage;
+            }
+            if (flagValue(argv, "--upload-history") !== null && !argv.includes("--cloud") && !argv.includes("--help") && !argv.includes("-h")) {
+                ctx.stderr.write(`${wrap(HISTORY.onlyCloud, 2).join("\n")}\n`);
+                return EXIT.usage;
+            }
             return await connect(ctx, {
                 signIn: argv.includes("--sign-in"),
                 // `CR-234d`: sign in by code.
                 device: argv.includes("--device"),
                 // `D28`: the typed prompt even on a terminal — the checklist's way out for a screen reader.
                 typed: argv.includes("--typed"),
+                ...(argv.includes("--local") ? { mode: "local" } : argv.includes("--cloud") ? { mode: "cloud" } : {}),
                 // T7 (4.9, B3): `--no-backfill` skips the offer and the test capture.
                 noBackfill: argv.includes("--no-backfill"),
+                readOldSessions: argv.includes("--read-old-sessions"),
+                uploadHistory: flagValue(argv, "--upload-history")?.split(",").map((name) => name.trim()).filter((name) => name !== "") ?? null,
                 help: argv.includes("--help") || argv.includes("-h"),
                 // CR-PRB T12 (4.11): the bare arguments are names (`owner/repo`, `owner/`); `connect` checks each one before it reads anything.
                 names: bareTokens("connect", argv.slice(1)),
@@ -395,6 +459,8 @@ async function runVerb(verb, argv, ctx) {
             // `TODOS[184]`: `off` now takes its trailing argv, so a stray argument (including `--help`
             // landing here by accident) can no longer silently revoke consent.
             // Slice 2 (S4): the turn-off is local first; with a credential it is then queued for the account and synced once.
+            if (["--local", "--delete", "--cancel"].some((flag) => argv.includes(flag)) && !argv.includes("--help") && !argv.includes("-h"))
+                return await offLocalDelete(ctx, argv.slice(1), { ancestry: readAncestry });
             return await offVerb(ctx, argv.slice(1), { fetch: globalThis.fetch });
         case "erase":
             return await erase(ctx, argv.slice(1), { fetch: globalThis.fetch, ancestry: readAncestry });

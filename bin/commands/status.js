@@ -27,6 +27,7 @@
 import { revokeRepoLocally } from "../grants_apply.js";
 import { realpathSync } from "node:fs";
 import { ARGS, COMMANDS, FINALIZE, OFF, STATUS, URLS, relativeAge } from "../copy/index.js";
+import { LOCAL } from "../copy/local.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { shownToken } from "../args.js";
 import { authCommandFor, channelCommand } from "../install.js";
@@ -52,8 +53,13 @@ import { captureBasis, machineCapture } from "../machine_state.js";
 import { accountStatusLines, revokeThisMachine } from "./status_account.js";
 import { accountRowsFor, machineStatus } from "./status_machine.js";
 import { writeFailure, writeLines } from "./context.js";
+import { historyView } from "../history_state.js";
+import { modeAt, readMode } from "../mode.js";
+import { historyLines } from "./upload_history.js";
+import { localView } from "./status_local.js";
 import { stoppedSyncReason } from "./sync_reason.js";
 import { agentConfigWarnLines, agentOwnWayLines, hookStateLines, setupUnfinished, setupUnfinishedJson, setupUnfinishedLines } from "./status_hooks.js";
+import { oldSignInLines } from "../old_sign_in.js";
 import { setupState } from "../setup_state.js";
 import { syncForVerb } from "../grants_verb.js";
 /** §10.3 indents the gutter rows four columns under the state line. */
@@ -69,8 +75,13 @@ export async function statusVerb(ctx, argv, deps) {
     const sync = await syncForVerb(ctx, argv.includes("--json"), deps);
     // T51b (A74): where this repository's captures go, from the server's shared predicate. Prose only: `--json` stays as it was.
     const json = argv.includes("--json");
+    // Local mode has no account and no destination to ask about: the package says how it is instead.
+    if (modeAt(ctx.home) === "local")
+        return status(ctx, argv, sync, null, [], await localView(ctx));
     const [route, account] = json ? [null, []] : await Promise.all([routeForStatus(ctx, deps), accountStatusLines(ctx, deps)]);
-    return status(ctx, argv, sync, route, account);
+    // A computer that was in local mode: how far its history is.
+    const history = json || readMode(ctx.home).kind !== "ok" ? [] : await historyLines(ctx, historyView(ctx.home));
+    return status(ctx, argv, sync, route, [...account, ...history]);
 }
 /**
  * One bounded read of `GET /ingest/v1/capture/route` for the repo `status` is run in. `null` (no line at all) when there is nothing
@@ -106,7 +117,9 @@ async function routeForStatus(ctx, deps) {
 }
 export function status(ctx, argv = [], sync = { kind: "skipped" }, route = null, 
 /** `accountStatusLines`: printed as they are, on either screen. */
-account = []) {
+account = [], 
+/** What local mode has to say, in the place of the dashboard's row. Null in the cloud. */
+local = null) {
     // `TODOS[184]`. Check-first, before any git/credential/consent resolution — same ordering principle
     // every other verb's `--help` check uses. Reads and writes nothing.
     if (argv.includes("--help") || argv.includes("-h")) {
@@ -122,7 +135,7 @@ account = []) {
     const keys = resolveProjectKeys(ctx.cwd);
     // 0.7.0, D6 · 2A: from a folder that is not a work tree `status` answers for the MACHINE, instead of "Not a git repository".
     if (keys === null)
-        return machineStatus(ctx, argv, sync, undefined, account);
+        return machineStatus(ctx, argv, sync, undefined, account, local);
     const projectKey = keys.worktree;
     // ⛔ CONSENT STATE, on the common dir. A worktree of a consented clone must
     // report ON here, because the hook that runs there is now admitted — a
@@ -216,13 +229,14 @@ account = []) {
         leanHeldTotal === 0 &&
         stuck.liveStuck.bytes === 0 &&
         stuck.heldIdle.bytes === 0 &&
-        resumeDamaged === 0
+        resumeDamaged === 0 &&
+        local?.fault == null
         ? "ok"
         : "warn";
     // Slice 2 (S4): not on here, but the last synced account state grants it. One answer for the text row and the `--json` basis.
     const accountOnly = !on && grantedOnAccountOnly(ctx.home, resolveRepoSlug(projectKey));
     const lines = [
-        `  ${paint(ctx.colour, kind, glyph(ctx.colour, kind))} ${paint(ctx.colour, "strong", unfinished ? STATUS.setupUnfinishedHeading : on ? STATUS.onForRepo : STATUS.offForRepo)}`,
+        `  ${paint(ctx.colour, kind, glyph(ctx.colour, kind))} ${paint(ctx.colour, "strong", local?.fault === "deleting" ? LOCAL.deleteHeading : unfinished ? STATUS.setupUnfinishedHeading : on ? STATUS.onForRepo : STATUS.offForRepo)}`,
         ...(unfinished ? setupUnfinishedLines(ctx) : []),
         labelled(ROW_INDENT, STATUS.repoLabel, repoValue(ctx, projectKey)),
         ...(on
@@ -241,12 +255,12 @@ account = []) {
     // files rather than a lookup (`lastSendForRepo`).
     const lastSend = lastSendForRepo(ctx.home, projectKey);
     if (lastSend !== null) {
-        lines.push(labelled(ROW_INDENT, STATUS.lastSuccessLabel, STATUS.lastSuccessValue(relativeAge(lastSend.at, ctx.now().getTime()))));
+        lines.push(labelled(ROW_INDENT, local === null ? STATUS.lastSuccessLabel : LOCAL.savedLabel, STATUS.lastSuccessValue(relativeAge(lastSend.at, ctx.now().getTime()))));
     }
     // U7 (plan §3.8): the background uploader, machine-wide, computed from firing logs against ledgers and the worker's lock, never from its own claim.
     const upload = uploaderView(ctx.home, ctx.env, ctx.now().getTime());
-    lines.push(...uploaderRows(upload, ctx.now().getTime(), ROW_INDENT));
-    lines.push(labelled(ROW_INDENT, STATUS.dashboardLabel, paint(ctx.colour, "accent", URLS.dashboard)));
+    lines.push(...uploaderRows(upload, ctx.now().getTime(), ROW_INDENT, local !== null));
+    lines.push(...(local === null ? [labelled(ROW_INDENT, STATUS.dashboardLabel, paint(ctx.colour, "accent", URLS.dashboard))] : local.rows));
     // F6: the account rows, after the repo's own rows, only when there is something to say.
     lines.push(...accountRowsFor(ctx, sync));
     // §13.3 — `--json` emits NOTHING BUT the JSON document on stdout, so the
@@ -281,7 +295,7 @@ account = []) {
             // U7 (plan §3.8). Always an object; `sessions_checked` is the denominator, so an empty scan cannot read as clean. ⛔ A contract change,
             // recorded in `json-read-verbs.test.ts`.
             uploader: uploaderJson(upload),
-            dashboard: URLS.dashboard,
+            ...(local === null ? { dashboard: URLS.dashboard } : { local: local.json }),
             // `CR-216/U3`. A SOURCE NAME, never the credential — `IngestCredential.source`
             // is documented safe to log for exactly this. `null` is "no credential",
             // which is a different answer from either source and must not collapse into
@@ -332,6 +346,7 @@ account = []) {
         });
         return on ? EXIT.ok : EXIT.notConnected;
     }
+    lines.push(...(local?.problem ?? []));
     if (load.kind !== "ok" && load.kind !== "absent") {
         writeLines(ctx.stdout, lines);
         writeLines(ctx.stderr, credentialProblem(load, ctx.colour, authCommand));
@@ -431,7 +446,7 @@ account = []) {
     lines.push(...agentConfigWarnLines(ctx));
     if (on)
         lines.push(...agentOwnWayLines(ctx));
-    lines.push(...account);
+    lines.push(...account, ...oldSignInLines(ctx));
     lines.push("", ...actionLines(ctx, on));
     writeLines(ctx.stdout, lines);
     return on ? EXIT.ok : EXIT.notConnected;
@@ -504,14 +519,16 @@ function basisKind(ctx, projectKey) {
  * nothing to turn off, and §10.3 only draws the on-state.
  */
 function actionLines(ctx, on) {
+    // In local mode there is no account to revoke anything at.
+    const revoke = modeAt(ctx.home) === "local" ? [] : [revokeThisMachine(ctx)];
     const pairs = on
         ? [
             [STATUS.turnOffLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.off)],
-            revokeThisMachine(ctx),
+            ...revoke,
         ]
         : [
-            [STATUS.fixCommandLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)],
-            revokeThisMachine(ctx),
+            [STATUS.fixCommandLabel, channelCommand(ctx.env, ctx.selfPath, modeAt(ctx.home) === "local" ? LOCAL.addHereCommand : COMMANDS.connect)],
+            ...revoke,
         ];
     const width = Math.max(...pairs.map(([label]) => label.length));
     return pairs.map(([label, value]) => {
@@ -742,9 +759,11 @@ async function offOwner(ctx, owner, deps) {
     const now = readGrants(ctx.home);
     const owed = now.kind === "ok" && now.grants.pending.some(({ kind, value }) => kind === "owner" && value === owner);
     const sync = tells ? await syncForVerb(ctx, false, deps) : null;
+    // Local mode has no account and no other computers.
+    const here = modeAt(ctx.home) === "local";
     const synced = sync?.kind === "ran" && sync.result.kind === "synced";
-    const lines = wrap(!wasOn && !owed ? OFF.nameNotOn(name) : synced ? OFF.doneSlugAccount(name) : wasOn ? OFF.doneSlug(name) : OFF.nameNotOn(name), 2);
-    if (sync !== null && !synced && owed)
+    const lines = wrap(!wasOn && !owed ? OFF.nameNotOn(name) : synced && !here ? OFF.doneSlugAccount(name) : wasOn ? OFF.doneSlug(name) : OFF.nameNotOn(name), 2);
+    if (!here && sync !== null && !synced && owed)
         lines.push(...notSentLines(ctx, sync));
     const capture = machineCapture(ctx.home);
     const still = capture.kind === "on" ? capture.repoEntries.flatMap(({ slug }) => (slug !== null && ownerOfSlug(normalizeSlug(slug)) === owner ? [normalizeSlug(slug)] : [])) : [];
@@ -791,6 +810,11 @@ export async function offVerb(ctx, argv, deps) {
     if (recorded)
         queueGrantOps(ctx.home, [{ op: "exclude", kind: "repo", value: slug }], ctx.now());
     const sync = await syncForVerb(ctx, false, deps);
+    // Local mode has no account and no other computers.
+    if (modeAt(ctx.home) === "local") {
+        writeLines(ctx.stdout, [...wrap(localWords(local), 2), ...wrap(OFF.note, 2), ...wayBackLines(ctx, slug)]);
+        return EXIT.ok;
+    }
     const synced = sync.kind === "ran" && sync.result.kind === "synced" ? sync.result : null;
     const lines = [];
     if (named && accountWasOff) {

@@ -24,7 +24,7 @@
  * thing testable by handing in an `env`, which a subprocess-based version could
  * only fake by building a directory of shims.
  */
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { envTokenSet } from "./credential.js";
 import { gitProbe } from "./git.js";
@@ -346,6 +346,29 @@ function writeHookIntoEmptySlot(hooksDir, hookName, script) {
             return { kind: "already", path: hookPath };
         return { kind: "failed", why: error instanceof Error ? error.message : "write failed" };
     }
+}
+/** Take our two hooks out of a clone, and put back the one that ours went in front of. A hook that isn't ours stays as it is. The ones of ours that couldn't be taken out. */
+export function removeCaptureHooks(clone) {
+    const hooksDir = resolveHooksDir(clone);
+    if (hooksDir === null)
+        return [];
+    const left = [];
+    for (const name of ["post-commit", "post-rewrite"]) {
+        const path = join(hooksDir, name);
+        if (readIfPresent(path)?.includes(HOOK_MARKER) !== true)
+            continue;
+        try {
+            if (existsSync(`${path}${CHAINED_SUFFIX}`))
+                renameSync(`${path}${CHAINED_SUFFIX}`, path);
+            else
+                rmSync(path);
+        }
+        catch {
+            // It stays, and does nothing: this clone isn't recorded any more.
+            left.push(path);
+        }
+    }
+    return left;
 }
 /** Write one hook into an empty slot, over ours, or in front of theirs. */
 function writeHook(hooksDir, hookName, script) {

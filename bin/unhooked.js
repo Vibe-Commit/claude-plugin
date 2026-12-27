@@ -10,6 +10,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { antigravityFinished } from "./agents/antigravity.js";
 import { DIALECTS, agentForTranscript, dialectFor } from "./agents/registry.js";
 import { liveAtOf } from "./firing.js";
+import { onDisk } from "./packed_sessions.js";
 import { sessionFileStem, sessionFiringsPath, sessionLivePath } from "./paths.js";
 import { linesWithBefore, parsedLine } from "./session_lines.js";
 import { findSubagentTranscriptsChecked } from "./session_targets.js";
@@ -52,7 +53,7 @@ function lastReplyEnded({ replyRunning }, path, size, subagent) {
         return false;
     let fd = null;
     try {
-        fd = openSync(path, "r");
+        fd = openSync(onDisk(path), "r");
         const last = Buffer.alloc(1);
         if (readSync(fd, last, 0, 1, size - 1) !== 1 || last[0] !== 0x0a)
             return false;

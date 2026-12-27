@@ -81,7 +81,7 @@ export const ERASE = {
     alsoIn: (count) => `${count} other ${count === 1 ? "session has" : "sessions have"} some of the same turns. They are erased there too.`,
     teamCopy: (org) => `A copy stays with ${org ?? "a team"}. Only its owners and admins can erase that one.`,
     whatStays: WHAT_STAYS,
-    localCopy: "The copy of the session on this computer is not touched.",
+    localCopy: "Your agent's own transcript file is not touched.",
     heading: "This session will be erased:",
     atOnce: `It is deleted at once. This can't be undone. From then on nobody can read its text or its title. ${WHAT_STAYS}`,
     afterADay: `It is hidden at once, so nobody can read its text or its title. It is deleted 24 hours later, and until then you can cancel. ${WHAT_STAYS}`,
@@ -99,6 +99,27 @@ export const ERASE = {
     stillOpen: (command) => `If the session is still open, what comes next in it is uploaded as usual. To stop that, run ${command} in its folder.`,
     cancelled: "The erase was cancelled. The session can be read again.",
     nothingWaiting: "No erase is waiting for this session.",
+};
+/** The same command in local mode, where it differs: nothing is on a server, and nothing of the session is recorded afterwards. */
+export const ERASE_HERE = {
+    ...ERASE,
+    notFoundWhat: "No session recorded on this computer has that ID.",
+    whatStays: "What git knows about its commits stays, without the session.",
+    localCopy: "The agent's own file of the session stays, and so does a copy you saved with `read` or `resume`.",
+    atOnce: "It is deleted at once. This can't be undone.",
+    afterADay: "It is hidden at once: nobody can read it here any more. It is deleted 24 hours later, and until then you can cancel.",
+    finishing: "The session is hidden. The rest of its deletion happens when VibeCommit next saves or reads something.",
+    hidden: (when) => `The session is hidden now. It is deleted when VibeCommit next saves or reads something after ${when}.`,
+    alreadyWaiting: (when) => `This session is hidden already. It is deleted when VibeCommit next saves or reads something after ${when}.`,
+    stillOpen: (_command) => "If the session is still open, nothing more of it is recorded.",
+    cancelled: "The erase was cancelled. The session can be read again, and is recorded as before.",
+    listWhat: "VibeCommit can't write to ~/.vibecommit/erased-sessions.",
+    listWhy: "Without that list the session could come back, so nothing was erased.",
+    stillListedWhat: "The erase was cancelled on this computer, but the session is still on the list in ~/.vibecommit/erased-sessions, which can't be changed right now.",
+    stillListedWhy: "What was recorded of it can be read. Nothing new of it is recorded or uploaded until it is off that list. VibeCommit takes it off by itself, the next time it reads what is on this computer.",
+    /** What only this computer's own record of its uploads can tell. */
+    cloudCopy: (toCloud) => `It was uploaded, in part or in full, before this computer switched to local mode. That copy is still in your VibeCommit account. To erase it, switch back with \`${toCloud}\` and erase it there.`,
+    cloudMaybe: (toCloud) => `This computer used VibeCommit's cloud before. If the session was uploaded then, that copy is still in your account. To erase it, switch back with \`${toCloud}\` and erase it there.`,
 };
 /** The account lines of `status`. */
 export const ACCOUNT_STATUS = {

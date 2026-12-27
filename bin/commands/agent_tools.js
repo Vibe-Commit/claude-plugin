@@ -7,6 +7,7 @@
  */
 import { DIALECTS, runningAgent } from "../agents/registry.js";
 import { COMMANDS, shortDate } from "../copy/index.js";
+import { LOCAL } from "../copy/local.js";
 import { AGENT_FLAG_NAMES, AGENT_NAMES, HISTORY_TOOLS } from "../copy/history_tools.js";
 import { addTools, entryIsDead, readTools, removeTools, startsMcp, staysPut, undoTools, writtenByConnect } from "../history_tools.js";
 import { EXIT } from "../exit.js";
@@ -136,11 +137,15 @@ export async function applyTools(ctx, run) {
             run.gained.push(id);
         if (change.kind === "needs-package")
             waiting.push(id);
-        if (run.named?.includes(id) === true && !["added", "already", "plugin", "removed"].includes(change.kind))
+        if (run.named?.includes(id) === true && !["added", "already", "plugin", "removed", "by-hand"].includes(change.kind))
             run.missed = true;
         row(id, stillOff ? HISTORY_TOOLS.stillOff : second && change.kind === "removed" ? HISTORY_TOOLS.byPlugin : wordFor(change, removing));
         if (change.kind === "failed")
             blocks.push("", ...failedBlock(ctx, id, change, removing));
+        if (change.kind === "by-hand") {
+            const what = (removing ? LOCAL.toolsOutByHand : LOCAL.toolsByHand)(AGENT_NAMES[id]);
+            blocks.push("", ...renderErrorBlock({ kind: "warn", what, why: [], fixLabel: HISTORY_TOOLS.runThis, fixes: [terminalSafe(change.byHand)] }, ctx.colour));
+        }
         if (change.kind === "folders-left") {
             for (const { folder, byHand } of change.left) {
                 const what = HISTORY_TOOLS.folderLeftWhat(AGENT_NAMES[id], terminalSafe(tildePath(folder, ctx.home)));
@@ -170,6 +175,8 @@ function wordFor(change, removing) {
             return HISTORY_TOOLS.needsPackage;
         case "absent":
             return HISTORY_TOOLS.absent;
+        case "by-hand":
+            return LOCAL.byHand;
         case "folders-left":
             return HISTORY_TOOLS.foldersLeft;
         case "failed":

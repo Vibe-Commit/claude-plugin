@@ -23,10 +23,15 @@ import { earlyCarry, lastRecordTimeMs, splitConsume } from "./commit_carry.js";
 import { COMMITS_POS_HEADER, commitPositionSlots } from "./commit_pos.js";
 import { UNKNOWN_AGENT_ID } from "./agents/types.js";
 import { noteGrantEpoch, recordRefused } from "./consent.js";
+import { isErased } from "./erased_list.js";
 import { headerSafe, sessionIdSafe } from "./header_safety.js";
+import { modeAt } from "./mode.js";
+import { waitsForLocal } from "./locals_first.js";
+import { standingNow } from "./session_targets.js";
+import { isRecordedCredential } from "./upload_account.js";
 import { recordInferredSkipped } from "./inferred_tally.js";
 import { COMMIT_FILES_HEADER, planTrailer } from "./commit_files.js";
-import { MAX_DELTA_FRAME_BYTES, MAX_DELTA_RAW_BYTES, BACKOFF_MAX_MS, REFUSAL_TRIES, REPOSITORY_EXCLUDED, backoffMs, classify, heldPast, isUnprovenRefusal, markDelivered, markHeld, markSkipped, nextRefusal, nextSpan, planChunk, refusalOf, refusalWaitMs, resolveCaps, splitPoint, } from "./policy.js";
+import { BACKOFF_MAX_MS, REFUSAL_TRIES, REPOSITORY_EXCLUDED, backoffMs, classify, deltaLimits, heldPast, isUnprovenRefusal, markDelivered, markHeld, markSkipped, nextRefusal, nextSpan, planChunk, refusalOf, refusalWaitMs, resolveCaps, splitPoint, } from "./policy.js";
 import { carriedOver, heldAfter } from "./resume/carried_over.js";
 import { claimPiFile } from "./agents/pi_held.js";
 import { readPiSession } from "./agents/pi_file.js";
@@ -436,6 +441,13 @@ async function readConversationId(res, signal) {
     const id = body.conversation_id;
     return typeof id === "string" && UUID_SHAPE.test(id) ? id.toLowerCase() : undefined;
 }
+/** `byte_offset` and `last_seq` of a 2xx body, or undefined. Never throws. */
+async function readPlace(res, signal) {
+    if (!res.ok)
+        return undefined;
+    const { byte_offset: offset, last_seq: seq, conversation_id: id } = ((await readCappedJson(res, signal)) ?? {});
+    return Number.isSafeInteger(offset) && Number.isSafeInteger(seq) ? { offset: offset, seq: seq, ...(typeof id === "string" && UUID_SHAPE.test(id) ? { conversation: id.toLowerCase() } : {}) } : undefined;
+}
 /**
  * `X-Commits-Retry` → the shas to keep, or `null` when the header is absent.
  * **NEVER THROWS** — the same hot-path property `readErrorDetail` keeps. Only
@@ -517,10 +529,12 @@ export async function send(url, headers, body, timeoutMs, options = {}) {
         // one, a stalled or reset body would throw to the `catch` below and turn a DELIVERED 2xx into
         // `unreachable` — `later`, offset held, span sent again.
         const conversationId = options.readConversationId === true ? await readConversationId(res, controller.signal) : undefined;
+        const place = options.readPlace === true ? await readPlace(res, controller.signal) : undefined;
         return {
             kind: "response",
             status: res.status,
             detail: await readErrorDetail(res, controller.signal),
+            ...(place === undefined ? {} : { place }),
             ...(conversationId === undefined ? {} : { conversationId }),
             // `null` when the server does not send it at all — see `captureId` above.
             captureId: res.headers.get("x-capture-id"),
@@ -776,7 +790,7 @@ now) {
         }
     }
     const caps = resolveCaps(ctx.env);
-    const limits = ctx.limits ?? { rawBytes: MAX_DELTA_RAW_BYTES, frameBytes: MAX_DELTA_FRAME_BYTES };
+    const limits = ctx.limits ?? deltaLimits(modeAt(ctx.home) === "local");
     // ⭐ PR 4a — ONE DELTA, NOT THE WHOLE SPAN TO EOF. Without a `cutter` this is the old single-span path, byte for byte.
     //
     // The delta is cut on a record boundary (the server drops a trailing partial line), at most `limits.rawBytes` raw, and
@@ -786,7 +800,8 @@ now) {
     //
     // A cut that is NOT at EOF is not the last delta (`isLast`), so it carries none of the session-level headers.
     if (cutter !== undefined && span.to > span.from) {
-        const plan = planChunk(cutter, span.from, span.to, limits.rawBytes);
+        const cut = planChunk(cutter, span.from, span.to, limits.rawBytes);
+        const plan = cut.kind === "oversize" && cut.to - span.from <= (limits.recordBytes ?? 0) ? { kind: "span", to: cut.to } : cut;
         // An unterminated record longer than the limit, still at EOF: it may be growing. Leave it for the next event.
         if (plan.kind === "wait")
             return { kind: "nothing-to-send", why: "unterminated" };
@@ -1270,6 +1285,11 @@ export function stickyBudget(mayContinue) {
     };
 }
 /**
+ * ⛔ Asked right before each request, because a long session goes in many: somebody can erase it, turn its repository off or sign in to another account between
+ * two of them. What is held stays owed.
+ */
+const stillAllowed = ({ home, sessionId, repoKey, repoSlug, credential, unasked }) => () => !isErased(home, sessionId) && isRecordedCredential(home, credential) && (unasked === true || standingNow(home, sessionId, repoKey, repoSlug ?? "") === "granted");
+/**
  * Send the undelivered span of one transcript file, in deltas — PR 4a.
  *
  * Without a `cutter` this is the single request it always was: everything from the offset to EOF, at most one attempt.
@@ -1287,12 +1307,20 @@ export function stickyBudget(mayContinue) {
  *
  * ⛔ A 2xx never changes a delta's outcome, and a hook reads no body (eng-2 D2): the only body read is `connect`'s opt-in.
  */
-export async function deliver(ctx, eof, readBody, cutter) {
+export async function deliver(given, eof, readBody, cutter) {
+    const still = stillAllowed(given);
+    const ctx = { ...given, maySend: () => still() && (given.maySend === undefined || given.maySend()) };
     // from the first line: what is prepared before an upload takes time too, and the wait after a refusal counts from the answer
     const clock = ctx.clock ?? Date.now;
     const startedAt = clock();
     const now = () => ctx.nowMs + clock() - startedAt;
     const key = { repoKey: ctx.repoKey, sessionId: ctx.sessionId };
+    // ⛔ Every way a session goes out ends here, so no command can bring back one that was erased on this computer.
+    if (isErased(ctx.home, ctx.sessionId))
+        return { kind: "nothing-to-send", why: "declined" };
+    // ⛔ And none from local mode goes before its part from there was dealt with. What is held stays owed.
+    if (waitsForLocal(ctx.home, key, ctx.fileKey, eof))
+        return { kind: "nothing-to-send", why: "declined" };
     // asked once for the whole call: the loaded part is written before the agent opens the session, so it does not move under it
     let over;
     try {

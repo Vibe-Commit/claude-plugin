@@ -8,6 +8,7 @@ import { COMMANDS } from "../copy/index.js";
 import { channelCommand } from "../install.js";
 export function connectRetryCommand(env, selfPath, tokens, options) {
     const flags = [
+        ...(options.mode === undefined ? [] : [`--${options.mode}`]),
         ...(options.github != null ? ["--github", options.github] : []),
         ...(options.signIn === true ? ["--sign-in"] : []),
         ...(options.device === true ? ["--device"] : []),

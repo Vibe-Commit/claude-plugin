@@ -53,6 +53,11 @@ export function queueAccount(home) {
     const recorded = readUploadAccount(home);
     return recorded === null ? null : recorded.queues[recorded.account] || null;
 }
+/** Has this machine's saved credential never been another account's? A record that can't be read doesn't say so. */
+export function hadOneAccount(home) {
+    const recorded = readUploadAccount(home);
+    return recorded === null || (Object.keys(recorded.queues).length === 1 && recorded.queues[recorded.account] === "");
+}
 /** The digest of "who this upload is for" on this machine. Every producer and every consumer of the queue asks this, never `identityDigest`. */
 export function uploadIdentity(home, input) {
     return identityDigest({ ...input, account: queueAccount(home) });

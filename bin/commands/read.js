@@ -37,11 +37,13 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { join } from "node:path";
 import { writeFileAtomic } from "../atomic_write.js";
 import { READ, SIGNIN, WHY } from "../copy/index.js";
+import { gitEnv } from "../git_env.js";
 import { EXIT } from "../exit.js";
 import { channelCommand, readSignInCommandFor } from "../install.js";
 import { mcpUrl } from "../oauth/discovery.js";
 import { readWithSession } from "../oauth/signin.js";
 import { terminalSafe } from "../printable.js";
+import { wrap } from "../term.js";
 import { sealKey } from "../seal_key.js";
 import { spawnTimeoutMs } from "../spawn_budget.js";
 import { renderVerbHelp } from "../verb_help.js";
@@ -175,6 +177,11 @@ function versionOf(doc) {
     if (captureId === null || capturedAt === null)
         return null;
     return { captureId, capturedAt, turnsTotal: int(v.turns_total) };
+}
+/** All there is of the session is a turn that is still open, so the answer names no version. Any other answer without one is unreadable. */
+function hasNoTurnYet(doc) {
+    const [conv, v] = [obj(doc.conversation), obj(doc.version)];
+    return str(conv.conversation_id) !== null && conv.closed === false && v.capture_id === null && v.turns_total === 0;
 }
 function freshProgress(key, conversation) {
     return { v: 2, key, outlineDocs: [], outlineNext: { conversation }, turnDocs: [], requestedTo: 0, turnNext: null };
@@ -544,7 +551,7 @@ export function renderConversation(f, view, renderedAt) {
 /** The workspace: the git work tree holding `cwd`, else `cwd` itself. */
 function gitWorkspace(cwd) {
     try {
-        const top = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: spawnTimeoutMs(GIT_TIMEOUT_MS) ?? GIT_TIMEOUT_MS }).trim();
+        const top = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: spawnTimeoutMs(GIT_TIMEOUT_MS) ?? GIT_TIMEOUT_MS, env: gitEnv() }).trim();
         return top === "" ? cwd : top;
     }
     catch {
@@ -554,7 +561,7 @@ function gitWorkspace(cwd) {
 /** Is `workspace` inside a git work tree? */
 function isWorkTree(workspace) {
     try {
-        const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: workspace, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: spawnTimeoutMs(GIT_TIMEOUT_MS) ?? GIT_TIMEOUT_MS });
+        const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: workspace, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: spawnTimeoutMs(GIT_TIMEOUT_MS) ?? GIT_TIMEOUT_MS, env: gitEnv() });
         return out.trim() === "true";
     }
     catch {
@@ -577,6 +584,7 @@ function gitIgnoresAll(workspace, paths) {
             stdio: ["pipe", "pipe", "ignore"],
             timeout: spawnTimeoutMs(GIT_TIMEOUT_MS) ?? GIT_TIMEOUT_MS,
             maxBuffer: 64 * 1024 * 1024,
+            env: gitEnv(),
         });
     }
     catch {
@@ -835,7 +843,7 @@ export async function readVerb(ctx, argv, deps = {}) {
     const saved = join(dir, partialName(key));
     const clock = deps.clock ?? (() => performance.now());
     const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-    const s = { ctx, endpoint, tool: READ_TOOL, isPage: (doc) => versionOf(doc) !== null, usage: READ.usageCommand, read: deps.read ?? readWithSession, sleep, clock, rerun, used: { startedAt: clock(), pages: 0, waited: 0 } };
+    const s = { ctx, endpoint, tool: READ_TOOL, isPage: (doc) => versionOf(doc) !== null || hasNoTurnYet(doc), usage: READ.usageCommand, read: deps.read ?? readWithSession, sleep, clock, rerun, used: { startedAt: clock(), pages: 0, waited: 0 } };
     const loaded = takePartial(saved, key, conversation, ctx.home, ctx.now().getTime());
     if (loaded !== null)
         writeLines(ctx.stderr, [READ.resuming(loaded.turnDocs.length)]);
@@ -868,6 +876,10 @@ export async function readVerb(ctx, argv, deps = {}) {
             const step = await advance(s, progress, conversation, view, range);
             let counted = true;
             if (step === "done") {
+                if (hasNoTurnYet(progress.outlineDocs[0])) {
+                    writeLines(ctx.stdout, wrap(READ.noTurnYet, 2));
+                    return EXIT.ok;
+                }
                 const assembled = assemble(progress);
                 if (assembled !== "restart") {
                     fetched = assembled;

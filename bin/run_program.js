@@ -1,9 +1,13 @@
 /** Run one local program (`ssh`, `ssh-keygen`, `gh`, `claude`, `codex`…) with no shell and a time limit. */
 import { spawn } from "node:child_process";
+import { startsNothingThatConnects } from "./mode.js";
 /** Far more than any answer read here. A program that prints more is stopped. */
 const MAX_OUTPUT = 1024 * 1024;
 /** `null`: the program is not on this machine, ran out of time, or printed without end. Never throws. */
 export function runProgram(command, args, options) {
+    // ⛔ Every program started here can connect (ssh, gh, an agent). Local mode starts none of them, and the callers have an answer for one that isn't there.
+    if (startsNothingThatConnects())
+        return Promise.resolve(null);
     return new Promise((resolve) => {
         const out = { stdout: "", stderr: "" };
         let settled = false;

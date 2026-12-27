@@ -16,6 +16,8 @@ import { realpathSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { EXIT } from "./exit.js";
+import { startGuarded } from "./guard.js";
+import { whatIsLeft } from "./mode_switch.js";
 import { readStdin } from "./stdin.js";
 import { isVerb } from "./verbs.js";
 export { isVerb };
@@ -97,7 +99,20 @@ function invokedAsBinary() {
  * interactive branch is the opposite on purpose: a broken install should be LOUD there, so its rejection is not caught.
  */
 if (invokedAsBinary()) {
+    // ⛔ FIRST, before a branch is chosen: which mode this computer is in, and the one door to the network.
+    const deleteDueMs = startGuarded(homedir(), process.env, process.argv.slice(2));
     const argv = process.argv.slice(2);
+    if (whatIsLeft(homedir()) !== null)
+        await import("./to_local.js").then(({ finishSwitch }) => finishSwitch(homedir())).catch(() => undefined);
+    if (deleteDueMs !== null) {
+        // Somebody asked for everything recorded here to be deleted. Until it is, and right after it, nothing that records does anything.
+        const stopped = await import("./delete_local.js").then(({ keepDeletePromise }) => keepDeletePromise(homedir(), process.env, Date.now())).catch(() => true);
+        if (stopped && ["hook", "post-commit", "post-rewrite", "__upload-worker", "__read-old-sessions"].includes(argv[0] ?? "")) {
+            if (argv[0] === "hook" || argv[0] === "post-rewrite")
+                await readStdin();
+            process.exit(EXIT.ok);
+        }
+    }
     // `mcp` has its own (`mcp/serve.ts`): it may be renewing the sign-in when the pipe closes, and must save it before it exits.
     if (argv[0] !== "mcp")
         installPipeGuards();
@@ -155,6 +170,14 @@ if (invokedAsBinary()) {
             .then(({ runUploadWorkerMain }) => runUploadWorkerMain(process.env, homedir()))
             .then((code) => process.exit(code))
             .catch(() => process.exit(EXIT.ok));
+    }
+    else if (argv[0] === "__read-old-sessions") {
+        // Hidden too: local mode's own process for sessions from before VibeCommit was installed. `backfill` and `connect --local` start it.
+        void import("./commands/read_old_sessions.js").then(({ runReadOldSessions }) => runReadOldSessions(homedir(), process.env)).finally(() => process.exit(EXIT.ok));
+    }
+    else if (argv[0] === "__upload-history") {
+        // Hidden too: what was recorded in local mode goes to the account, after a yes. `connect --cloud` starts it, and the upload worker when it had stopped.
+        void import("./commands/upload_history.js").then(({ runUploadHistory }) => runUploadHistory(homedir(), process.env, process.argv[1] ?? "")).finally(() => process.exit(EXIT.ok));
     }
     else if (argv[0] === "__finish-sign-in") {
         // Hidden, like the upload worker: `connect` or `auth` run by an agent starts it to wait for the browser, and may return before it ends.

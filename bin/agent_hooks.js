@@ -74,8 +74,9 @@
  * registers nothing, and reports success — the same matches-nothing failure as
  * an unrecognised event name, relocated to the document level.
  */
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync, } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { writeFileAtomic } from "./atomic_write.js";
 import { piAddon, piAddonProgram } from "./agents/pi_addon.js";
 /**
  * What marks an entry as ours — the FAST PATH, not the whole identity.
@@ -302,6 +303,58 @@ binaryExists = () => true) {
     }
     doc[container] = hooks;
     return { kind: "merged", text: `${JSON.stringify(doc, null, 2)}\n`, added, updated, foreign };
+}
+/** The document without our entries, and without a list that held only them. Null: nothing of ours is in it, or it can't be read, and it stays as it is. */
+export function withoutOurHooks(raw, shape, registrations) {
+    let doc;
+    try {
+        doc = JSON.parse(raw);
+    }
+    catch {
+        return null;
+    }
+    const container = containerOf(shape);
+    if (!isRecord(doc) || !isRecord(doc[container]))
+        return null;
+    const hooks = { ...doc[container] };
+    let found = false;
+    for (const registration of registrations) {
+        const entries = hooks[registration.event];
+        if (!Array.isArray(entries))
+            continue;
+        const left = entries.filter((entry) => !isOurs(entry, shape, registration, () => false));
+        if (left.length === entries.length)
+            continue;
+        found = true;
+        if (left.length === 0)
+            delete hooks[registration.event];
+        else
+            hooks[registration.event] = left;
+    }
+    if (!found)
+        return null;
+    const { [container]: _hooks, ...rest } = doc;
+    return `${JSON.stringify(Object.keys(hooks).length === 0 ? rest : { ...doc, [container]: hooks }, null, 2)}\n`;
+}
+/** Take our entries out of an agent's file. False when they are still in it. */
+export function clearAgentHooks(path, shape, registrations) {
+    const read = readAgentConfig(path);
+    if (read.kind !== "ok")
+        return read.kind === "absent";
+    try {
+        if (shape === "pi") {
+            if (piAddonProgram(read.raw) !== null)
+                rmSync(read.target);
+            return true;
+        }
+        const text = withoutOurHooks(read.raw, shape, registrations);
+        if (text !== null)
+            writeFileAtomic(read.target, text, statSync(read.target).mode & 0o777);
+        return true;
+    }
+    catch {
+        return false;
+    }
 }
 /**
  * Ours? ⛔ **By the marker, or by being EXACTLY an entry we could have written.**

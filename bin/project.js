@@ -39,6 +39,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { gitProbe, saidNo } from "./git.js";
+import { gitEnv } from "./git_env.js";
 import { spawnTimeoutMs } from "./spawn_budget.js";
 /** This spawn's own ceiling, used when no hook budget is armed. */
 const TOPLEVEL_TIMEOUT_MS = 5_000;
@@ -61,8 +62,8 @@ const TOPLEVEL_TIMEOUT_MS = 5_000;
  * containing a space or a `;` is ordinary on a developer's machine and would be
  * a command-injection sink through `execSync`.
  */
-function revParse(dir, arg, strict) {
-    const timeout = spawnTimeoutMs(TOPLEVEL_TIMEOUT_MS);
+function revParse(dir, arg, strict, ceilingMs) {
+    const timeout = spawnTimeoutMs(ceilingMs);
     if (timeout === null)
         return saidNo(null, strict);
     try {
@@ -70,6 +71,7 @@ function revParse(dir, arg, strict) {
             encoding: "utf8",
             stdio: ["ignore", "pipe", "ignore"],
             timeout,
+            env: gitEnv(),
         });
         const value = out.trim();
         return value === "" ? null : value;
@@ -94,8 +96,8 @@ function revParse(dir, arg, strict) {
  * it `resolve`d against `process.cwd()` and returned as a toplevel — accepted
  * because it arrived where an answer was expected. Fail closed instead.
  */
-export function gitToplevel(dir, strict = false) {
-    const top = revParse(dir, "--show-toplevel", strict);
+export function gitToplevel(dir, strict = false, ceilingMs = TOPLEVEL_TIMEOUT_MS) {
+    const top = revParse(dir, "--show-toplevel", strict, ceilingMs);
     if (top === null || !isAbsolute(top))
         return null;
     return resolve(top);
@@ -137,8 +139,8 @@ export function gitToplevel(dir, strict = false) {
  * ⚠ Existence alone would be a check the fixture can satisfy by accident
  * (`project_redaction_fixture_must_exist_on_disk` is the same shape of trap).
  */
-function gitConsentKey(dir, strict) {
-    const raw = revParse(dir, "--git-common-dir", strict);
+function gitConsentKey(dir, strict, ceilingMs) {
+    const raw = revParse(dir, "--git-common-dir", strict, ceilingMs);
     if (raw === null)
         return null;
     let canonical;
@@ -168,11 +170,11 @@ function gitConsentKey(dir, strict) {
  *
  * `strict` throws `GitSilent` where git didn't answer, so that null means "not a repository" and nothing else.
  */
-export function resolveProjectKeys(dir, strict = false) {
-    const worktree = gitToplevel(dir, strict);
+export function resolveProjectKeys(dir, strict = false, ceilingMs = TOPLEVEL_TIMEOUT_MS) {
+    const worktree = gitToplevel(dir, strict, ceilingMs);
     if (worktree === null)
         return null;
-    const consent = gitConsentKey(dir, strict);
+    const consent = gitConsentKey(dir, strict, ceilingMs);
     if (consent === null)
         return null;
     return { worktree, consent };

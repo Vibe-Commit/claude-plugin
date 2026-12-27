@@ -8,7 +8,7 @@
  * The work folder is under `~/.vibecommit/conversations`: a tool call that reads there is withheld like one that reads the files `read` writes.
  */
 import { randomUUID } from "node:crypto";
-import { chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { CLAUDE_NAME_LIMIT, encodeProjectPath } from "../agents/claude_code.js";
 import { codexThreadIdOf } from "../agents/codex_cli.js";
@@ -16,7 +16,9 @@ import { encodePiFolder } from "../agents/pi.js";
 import { readEntries } from "../agents/session_listing.js";
 import { AGENT_NAMES } from "../copy/history_tools.js";
 import { RESUME } from "../copy/resume.js";
-import { codexTranscriptRoot, piFlatSessions, piTranscriptRoot, rootDir, transcriptRoot } from "../paths.js";
+import { isRunning } from "../hooks/fire_lock.js";
+import { machineDir } from "../mode.js";
+import { codexTranscriptRoot, piFlatSessions, piTranscriptRoot, transcriptRoot } from "../paths.js";
 import { carriedOver } from "./carried_over.js";
 import { importIntoCodex } from "./codex_import.js";
 import { cursorStorePath, writeCursorStore } from "./cursor_store.js";
@@ -48,20 +50,52 @@ export async function load(given) {
     const first = `${openingLine(given.conversation)} ${RESUME.openingRest}`;
     return { loaded: false, program, args: given.agent === "antigravity" ? ["-i", first] : [first] };
 }
-/** `~/.vibecommit/conversations`: what a resume keeps on this computer while it runs. */
-export const resumeFolder = (home) => join(rootDir(home), "conversations");
+/**
+ * `~/.vibecommit/conversations`: what a resume keeps on this computer while it runs. ⛔ In both modes: capture knows the folder by this path, and withholds what
+ * an agent read from it (`conversation_files.ts`).
+ */
+export const resumeFolder = (home) => join(machineDir(home), "conversations");
+/** A folder of ours, with the number of the run that made it. */
+const LOAD = /^load-(\d+)-/;
+/** What runs keep there or left there. ⛔ Folders of our own form only, and none behind a link: whatever else is there is somebody else's. */
+export function loadFolders(home) {
+    const parent = resumeFolder(home);
+    if (lstatSync(parent, { throwIfNoEntry: false })?.isDirectory() !== true)
+        return [];
+    return (readEntries(parent) ?? []).flatMap((entry) => {
+        const pid = Number(LOAD.exec(entry.name)?.[1] ?? 0);
+        return entry.isDirectory() && pid > 0 ? [{ path: join(parent, entry.name), pid }] : [];
+    });
+}
+/** The same where the folder is a link: what is behind it is never deleted here, only named. */
+export function loadFoldersBehindLink(home) {
+    try {
+        const parent = resumeFolder(home);
+        if (!lstatSync(parent).isSymbolicLink())
+            return [];
+        const real = realpathSync(parent);
+        return (readEntries(real) ?? []).flatMap((entry) => (entry.isDirectory() && LOAD.test(entry.name) && !isRunning(Number(LOAD.exec(entry.name)[1])) ? [join(real, entry.name)] : []));
+    }
+    catch {
+        return [];
+    }
+}
+/** Delete what killed runs left there. The folder of one that is still running has its number, and that run deletes it itself. */
+export function clearResumeFolder(home) {
+    for (const { path, pid } of loadFolders(home))
+        if (!isRunning(pid))
+            rmSync(path, { recursive: true, force: true });
+}
 async function inWorkFolder(given, native) {
     const code = newCode(given.home);
     if (code === null)
         return null;
     const parent = resumeFolder(given.home);
     mkdirSync(parent, { recursive: true, mode: 0o700 });
-    for (const entry of readEntries(parent) ?? []) {
-        const path = join(parent, entry.name);
-        if (entry.isDirectory() && entry.name.startsWith("load-") && given.nowMs - statSync(path).mtimeMs > LEFT_BEHIND_MS)
+    for (const { path } of loadFolders(given.home))
+        if (given.nowMs - statSync(path).mtimeMs > LEFT_BEHIND_MS)
             rmSync(path, { recursive: true, force: true });
-    }
-    const work = mkdtempSync(join(parent, "load-"));
+    const work = mkdtempSync(join(parent, `load-${process.pid}-`));
     try {
         const text = { start: startLine(given.conversation, code), messages: given.messages, end: endLine(code) };
         return await native(given, { work, text, sessionId: randomUUID(), cwd: realpathSync(given.cwd) });
@@ -91,6 +125,8 @@ const intoClaude = async (given, made) => {
     return ["--resume", made.sessionId];
 };
 const intoCodex = async (given, made) => {
+    if (given.startNothing === true)
+        return null;
     const at = claudeFile(given, made);
     const imported = at === null ? null : await importIntoCodex({ program: given.program, path: given.env.PATH, home: made.work, file: at.file, cwd: made.cwd, title: titleOf(given) });
     if (imported === null || !heldWhole(given, imported.rollout))

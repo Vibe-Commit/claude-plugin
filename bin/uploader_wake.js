@@ -13,6 +13,7 @@
 import { spawn } from "node:child_process";
 import { outboxHasWork } from "./commit_outbox.js";
 import { uploaderAlive } from "./hooks/fire_lock.js";
+import { personsEnv } from "./mode.js";
 import { ingestUrl } from "./post.js";
 import { uploadIdentity } from "./upload_account.js";
 /**
@@ -49,11 +50,11 @@ export function withoutGitLocalEnv(env) {
     return out;
 }
 /** Spawn the detached worker. `selfPath` is `process.argv[1]`, so the npm bin and the plugin's vendored bin each respawn themselves. */
-export function spawnUploader(selfPath, home, env) {
+export function spawnUploader(selfPath, home, env, more = []) {
     if (selfPath === undefined || selfPath === "")
         return;
     try {
-        const child = spawn(process.execPath, [selfPath, "__upload-worker"], { detached: true, stdio: "ignore", windowsHide: true, cwd: home, env: withoutGitLocalEnv(env) });
+        const child = spawn(process.execPath, [selfPath, "__upload-worker", ...more], { detached: true, stdio: "ignore", windowsHide: true, cwd: home, env: withoutGitLocalEnv(personsEnv(env)) });
         child.on("error", () => {
             // A worker that could not start leaves the work for the next hook.
         });

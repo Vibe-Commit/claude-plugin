@@ -31,20 +31,25 @@
 import { closeSession, closeSpecOf } from "./close_session.js";
 import { loadCredential } from "./credential.js";
 import { noteCredentialExpiry } from "./credential_meta.js";
+import { isErased } from "./erased_list.js";
 import { advanced, readCursor, readFirings, shouldSkip, stampLive, threw, writeCursor, } from "./firing.js";
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor } from "./agents/registry.js";
 import { SEAL_GROWTH_MAX_BYTES, UNKNOWN_AGENT_ID } from "./agents/types.js";
-import { DEFAULT_HOOK_BUDGET_MS, deliverFiring, fileSize, scannedOffsets, subagentWaitOver, turnEndCwd, wait, } from "./hooks/entry.js";
+import { DEFAULT_HOOK_BUDGET_MS, deliverFiring, fileSize, promoteFor, scannedOffsets, subagentWaitOver, turnEndCwd, wait, } from "./hooks/entry.js";
 import { claimSessionWriter } from "./hooks/fire_lock.js";
 import { closeSync, openSync, readSync } from "node:fs";
 import { antigravityFinished } from "./agents/antigravity.js";
 import { SESSION_END_EVENT, settleDelayMs, settledSize } from "./hooks/session_end.js";
+import { isOlder } from "./locals_first.js";
+import { wasLocalOnce } from "./mode.js";
+import { onDisk } from "./packed_sessions.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint } from "./post.js";
 import { sessionFileStem } from "./paths.js";
 import { promptBegins } from "./pending_bound.js";
 import { LockLostError, dialectIsolates, resolveTargets } from "./session_targets.js";
 import { fileState, gapsOf, loadSessionState } from "./state.js";
 import { gitToplevel } from "./project.js";
+import { isOwnRest, timesOf } from "./typed_prompts.js";
 import { isRecordedCredential, otherAccountOf, uploadIdentity } from "./upload_account.js";
 /** The request timeout of the worker (plan §3.12): finite, longer than the slowest request observed (44 s), shorter than undici's own. */
 export const REQUEST_TIMEOUT_MS = 120_000;
@@ -82,6 +87,9 @@ export async function replayStep(cfg, stem) {
     const peek = readFirings(cfg.home, stem, readCursor(cfg.home, stem).offset);
     if (peek.firings.length === 0)
         return peek.blockedByNewer ? { kind: "newer" } : { kind: "idle" };
+    // ⛔ What waits for an erased session is never sent. It stays: an erase that still waits can be cancelled.
+    if (isErased(cfg.home, peek.firings[0].firing.sid))
+        return { kind: "idle" };
     const lock = await claimSessionWriter(cfg.home, peek.firings[0].firing.sid, {
         staleAfterMs: SESSION_LOCK_STALE_MS,
         // The worker never waits for a session writer: a busy session is skipped and revisited.
@@ -248,13 +256,15 @@ async function deliverOne(cfg, read, heartbeat, rememberHoles, isLastLine, sealS
     // a resume can write its prompt within a second of the ending. Delivered here, that prompt is gone from the unsent span when the `Stop` looks for its turn
     // start, and the commits waiting on it are dropped (`pending_before_turn`). So the transcript is asked too: if what it gained holds a prompt, the session was
     // resumed and the ending covers what its hook saw, as above. Anything else it gained is this process's own late writes (the last reply), which still go.
+    // An ending from before local mode covers only what its agent still had to write: the rest can be local mode's.
+    const isOld = isOlder(cfg.home, f.at);
     let settle = isSessionEnd && isLastLine;
     let eof = f.eof;
     if (settle) {
         const settled = await settledSize(() => fileSize(f.transcript), wait, settleDelayMs(cfg.env, DEFAULT_HOOK_BUDGET_MS));
         if (settled === null)
             return { kind: "threw", class: "transcript-unreadable" };
-        if (promptBegins(f.transcript, f.eof, settled))
+        if (promptBegins(f.transcript, f.eof, settled) || (isOld && !isOwnRest(f.transcript, f.eof, settled, f.at, timesOf(cfg.home, cfg.env, f.transcript))))
             settle = false;
         else
             eof = Math.max(eof, settled);
@@ -265,7 +275,7 @@ async function deliverOne(cfg, read, heartbeat, rememberHoles, isLastLine, sealS
         return { kind: "fatal", why: "no-credential" };
     if (!servesThisAccount(cfg, load.credential))
         return { kind: "fatal", why: "account-changed" };
-    const resolution = resolveTargets({
+    let resolution = resolveTargets({
         home: cfg.home,
         env: cfg.env,
         sessionId: f.sid,
@@ -299,6 +309,25 @@ async function deliverOne(cfg, read, heartbeat, rememberHoles, isLastLine, sealS
         return { kind: "lost" };
     if (holes === "unwritable")
         return { kind: "threw", class: CURSOR_UNWRITABLE };
+    // A computer that was in local mode: a session from then that went on takes its first part along, with its commits.
+    let only = null;
+    if (wasLocalOnce(cfg.home)) {
+        const { localPartFirst } = await import("./history_first.js");
+        const first = await localPartFirst({ home: cfg.home, env: cfg.env, url: cfg.url, credential: load.credential, sessionId: f.sid, transcript: f.transcript, targets: resolution.targets, agent: agentForTranscript(cfg.home, cfg.env, f.transcript), timeoutMs: cfg.requestTimeoutMs ?? REQUEST_TIMEOUT_MS, heartbeat, hook: { at: f.at, event: named, main: f.eof, rest: eof, sub: f.sub } });
+        if (first?.kind === "some") {
+            const { waits, held } = first;
+            // This hook's commits belong to its turn. At the next prompt they would count as from an earlier one, and be dropped.
+            for (const target of resolution.targets)
+                if (waits.has(target.ledgerKey))
+                    promoteFor(cfg.home, input, target, { at: f.at, prior: f.prior });
+            resolution = { ...resolution, targets: resolution.targets.filter(({ ledgerKey }) => !waits.has(ledgerKey) && !held.has(ledgerKey)) };
+            if (resolution.targets.length === 0)
+                return { kind: "done", class: "noop", ...(rootsNote === undefined ? {} : { roots: rootsNote }) };
+            only = first.only?.sub ?? null;
+        }
+        else if (first !== null)
+            return first;
+    }
     const results = await deliverFiring({
         ctx,
         input,
@@ -309,7 +338,7 @@ async function deliverOne(cfg, read, heartbeat, rememberHoles, isLastLine, sealS
         event,
         isSessionEnd,
         pace: { kind: "unbounded", timeoutMs: cfg.requestTimeoutMs ?? REQUEST_TIMEOUT_MS },
-        asOf: { at: f.at, prior: f.prior, ...(settle || f.sub === undefined ? {} : { subCap: f.sub }) },
+        asOf: { at: f.at, prior: f.prior, ...(only !== null ? { subCap: only } : settle || f.sub === undefined ? {} : { subCap: f.sub }) },
         heartbeat,
     });
     const fingerprint = credentialFingerprint(load.credential);
@@ -352,7 +381,7 @@ function readGrowth(path, from, size) {
     const want = Math.min(size - from, SEAL_GROWTH_MAX_BYTES + 1);
     let fd = null;
     try {
-        fd = openSync(path, "r");
+        fd = openSync(onDisk(path), "r");
         const buf = Buffer.alloc(want);
         let got = 0;
         while (got < want) {

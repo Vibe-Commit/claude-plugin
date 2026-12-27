@@ -46,10 +46,14 @@ import { renderVerbHelp } from "../verb_help.js";
 import { grantsUnreadable, hasAnyConsent, isCaptureAllowed, normalizeSlug, unreadableGrantsDeny } from "../consent.js";
 import { authCommandFor, channelCommand, connectCommandFor } from "../install.js";
 import { envCredentialToken, loadCredential, readSecretFile } from "../credential.js";
+import { isErased } from "../erased_list.js";
 import { EXIT } from "../exit.js";
 import { onceRepoSlug, onceStrictRepoSlug } from "../git.js";
 import { confinementRoots, fileSize, sendTimeoutMs, wait } from "../hooks/entry.js";
 import { terminalSafe } from "../printable.js";
+import { wasLocals } from "../locals_first.js";
+import { switchesToCloud, wasLocalOnce } from "../mode.js";
+import { promptsIn, timesOf, typedFrom } from "../typed_prompts.js";
 import { STALE_MARGIN_MS, claimSessionWriter } from "../hooks/fire_lock.js";
 import { firingSessions, readFirings } from "../firing.js";
 import { recordedAccount, uploadIdentity } from "../upload_account.js";
@@ -447,6 +451,12 @@ async function finalizeBody(ctx, argv, releases) {
             return otherAccountBlock(prepared.sessionId, prepared.account);
         return null;
     };
+    const erasedLine = (sessionId) => {
+        writeLines(ctx.stdout, wrap(FINALIZE.erased(sessionId), 2));
+        return EXIT.ok;
+    };
+    if (args.session !== null && isErased(ctx.home, args.session))
+        return erasedLine(args.session);
     let anyFolder = { kind: "none" };
     const keys = resolveProjectKeys(ctx.cwd);
     if (keys === null) {
@@ -533,6 +543,8 @@ async function finalizeBody(ctx, argv, releases) {
     }
     // ── Which session. ──
     let sessionId;
+    // By its ID or from the list. One that this command picks by itself, nobody named.
+    let isNamed = args.session !== null;
     let transcriptPath;
     let eof;
     // Before the reading that sets how far each file may go (`CloseSessionInput.subagentsAtStart`).
@@ -576,6 +588,7 @@ async function finalizeBody(ctx, argv, releases) {
                 if (typeof chosen === "number")
                     return chosen;
                 sessionId = chosen.id;
+                isNamed = true;
             }
             else if (recent.length > 1) {
                 // Several and no terminal (or `--latest`, which never lists): the same block, with a runnable line per candidate (DX-18) for the
@@ -600,6 +613,8 @@ async function finalizeBody(ctx, argv, releases) {
         //    hook writes no state file and promotes nothing, so a session the worker has not reached has neither, and `--session` would answer
         //    FINALIZE_UNKNOWN_SESSION for it. A replay that stops early ends the verb here with no `final`. ──
         const replay = replayConfig();
+        if (isErased(ctx.home, sessionId))
+            return erasedLine(sessionId);
         const waits = replay === undefined ? null : waitsForAccount(replay, sessionId);
         if (waits !== null)
             return otherAccountBlock(sessionId, waits);
@@ -619,6 +634,10 @@ async function finalizeBody(ctx, argv, releases) {
             if (refused !== null)
                 return refused;
             if (anyFolder.kind !== "ready") {
+                if (!isNamed && waitsInLocal(ctx, sessionId)) {
+                    staysLocalBlock(ctx, sessionId);
+                    return EXIT.failure;
+                }
                 writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "FINALIZE_UNKNOWN_SESSION", what: FINALIZE.unknownSession(sessionId), why: [] }, ctx.colour));
                 return EXIT.usage;
             }
@@ -703,6 +722,26 @@ async function finalizeBody(ctx, argv, releases) {
         .map((entry) => entry.spec);
     // Where the first target that is held keeps its notes.
     let notes = null;
+    // A session from local mode takes its first part from there, with its commits.
+    if (wasLocalOnce(ctx.home)) {
+        const { localPartFirst } = await import("../history_first.js");
+        const first = await localPartFirst({
+            home: ctx.home, env: ctx.env, url, credential: load.credential, sessionId, transcript: transcriptPath, agent: agentForTranscript(ctx.home, ctx.env, transcriptPath), timeoutMs: REQUEST_TIMEOUT_MS,
+            targets: specs.flatMap(({ projectKey: ledgerKey, repoSlug: slug, target }) => (slug === null ? [] : [{ kind: target?.kind ?? "repo", ledgerKey, slug }])),
+            heartbeat: heartbeat ?? (() => true),
+            hook: isNamed ? "named" : { at: Date.now(), event: "SessionEnd", main: eof },
+        });
+        const { waits, held: refused } = first?.kind === "some" ? first : { waits: new Set(), held: new Set() };
+        if (first !== null && (first.kind !== "some" || refused.size > 0))
+            outcomes.push(first.kind === "lost" ? { kind: "lock-lost" } : { kind: "not-delivered", delivery: { kind: "nothing-to-send" } });
+        if (first !== null)
+            specs = first.kind === "some" ? specs.filter(({ projectKey }) => !waits.has(projectKey) && !refused.has(projectKey)) : [];
+        if (waits.size > 0) {
+            staysLocalBlock(ctx, sessionId);
+            if (specs.length + outcomes.length === 0)
+                return EXIT.failure;
+        }
+    }
     for (const spec of specs) {
         const closedOne = await closeSession({
             subagentsAtStart,
@@ -821,6 +860,27 @@ async function finalizeBody(ctx, argv, releases) {
         fixes: [channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSession(sessionId))],
     }, ctx.colour));
     return EXIT.failure;
+}
+/** This command picked a session that has something from local mode, and nobody went on with it. */
+function staysLocalBlock(ctx, sessionId) {
+    const fixes = [channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSession(sessionId))];
+    writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "FINALIZE_LOCAL_SESSION", what: FINALIZE.staysLocal(sessionId), why: [], fixLabel: FINALIZE.staysLocalFix, fixes }, ctx.colour));
+}
+/** The same of a session that the cloud never had. Local mode recorded it, or it was still in its first turn at the switch. ⛔ Not when somebody typed in it since: the block says that nobody did. */
+function waitsInLocal({ home, env }, sessionId) {
+    if (!wasLocalOnce(home))
+        return false;
+    try {
+        const path = findTranscript(home, env, sessionId);
+        if (path === null)
+            return wasLocals(home, sessionId);
+        const { typed, before } = promptsIn(path, 0, fileSize(path) ?? 0, typedFrom(home, path, switchesToCloud(home).at(-1) ?? Infinity), timesOf(home, env, path));
+        return !typed && (before || wasLocals(home, sessionId));
+    }
+    catch {
+        // Several files carry its ID.
+        return wasLocals(home, sessionId);
+    }
 }
 /**
  * PR 7 (Q2): the ingest address in the environment is one this client refuses to send to. Shared with `backfill`, which

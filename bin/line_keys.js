@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { normalizeSlug, ownerOfSlug } from "./consent.js";
 import { withMachineLock, withMachineLockOrProceed } from "./machine_lock.js";
+import { modeAt } from "./mode.js";
 import { allowedSlugs, slugConsent } from "./slug_consent.js";
 import { checkoutKeyOf, keyBytes } from "./line_tags.js";
 import { checkoutKeySentDir, lineKeysDir, lineKeysPath, lineKeysWantedPath, rootDir } from "./paths.js";
@@ -158,7 +159,7 @@ export function applyLineKeys(home, identity, reply, asked, snapshot) {
         const before = readLineKeys(home, identity);
         const named = new Set(asked.map(normalizeSlug));
         const listed = new Set(reply.keys.map((k) => k.repo));
-        const kept = before.filter((k) => !listed.has(k.repo) && !named.has(k.repo) && (snapshot === undefined || covers(snapshot, k.repo)));
+        const kept = before.filter((k) => !listed.has(k.repo) && !named.has(k.repo) && (snapshot === undefined || modeAt(home) === "local" || covers(snapshot, k.repo)));
         const next = [...reply.keys, ...kept];
         if (JSON.stringify(next) === JSON.stringify(before))
             return false;

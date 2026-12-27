@@ -62,7 +62,7 @@ export function loadSessionState(home, key) {
     return readStateAt(path);
 }
 /** One state file, or the empty state. Every failure yields empty — a RESYNC. */
-function readStateAt(path) {
+export function readStateAt(path) {
     let raw;
     try {
         raw = readFileSync(path, "utf8");
@@ -157,6 +157,30 @@ export function lastSendOnMachine(home) {
         }
     }
     return best;
+}
+/** Every stream of which something was sent from this computer, for whichever repository: a session by its file's stem, a sub-agent by its `agent-<id>`. */
+export function sentStreams(home) {
+    const root = join(stateDir(home), "sessions");
+    const sent = new Set();
+    const namesIn = (dir) => {
+        try {
+            return readdirSync(dir);
+        }
+        catch {
+            return [];
+        }
+    };
+    for (const repo of namesIn(root)) {
+        for (const entry of namesIn(join(root, repo))) {
+            if (!entry.endsWith(".json"))
+                continue;
+            for (const [fileKey, file] of Object.entries(readStateAt(join(root, repo, entry)).files)) {
+                if (file.sentOffset > 0)
+                    sent.add(fileKey === "main" ? entry.slice(0, -".json".length) : fileKey);
+            }
+        }
+    }
+    return sent;
 }
 /**
  * Every byte this repo's sessions WROTE OFF, across every session and file —

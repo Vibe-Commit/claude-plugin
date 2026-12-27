@@ -27,6 +27,7 @@ import { excludeFolder, excludedFolders, folderStandingOf, grantFolder, grantedF
 import { EXIT } from "../exit.js";
 import { mergePending } from "../grants_sync.js";
 import { readAccountView, syncForVerb } from "../grants_verb.js";
+import { noteHookClones } from "../hook_clones.js";
 import { channelCommand, connectCommandFor, installCaptureHooks, installChannel } from "../install.js";
 import { workingNames } from "../setup_report.js";
 import { agentHookVerdicts } from "../agent_install.js";
@@ -771,7 +772,7 @@ function switchLines(ctx, why, rerun) {
     const second = PICKER.chooseTyped(rerun);
     return [...wrap(first, 2, 2, width), ...wrap(second, 2, 2, width)].map((line) => paint(ctx.colour, "muted", line));
 }
-async function choose(ctx, options, deps, model, 
+export async function choose(ctx, options, deps, model, 
 /** Slice 2: `g` is a choice here (screen 1a). */
 offerAccount, 
 /** T1: whether the static block has been printed this run (shared with `typedPick`). */
@@ -851,7 +852,7 @@ async function typedPick(ctx, model, nowMs, offerAccount, shown) {
  * The choice where nobody can be asked and nothing was named: the repository the command runs in, on a machine that captures nothing yet.
  * A machine that is set up gains nothing by itself, and a repository the person turned off stays off until somebody names it.
  */
-function pickUnasked(ctx, model, here, keys, run) {
+export function pickUnasked(ctx, model, here, keys, run) {
     const { home } = ctx;
     const repo = here !== null && here.kind === "repo" ? normalizeSlug(here.slug) : null;
     if (choiceSaved(home)) {
@@ -884,7 +885,7 @@ function reposByOwner(model) {
  * already on.`) and skipped while the rest proceed. A turned-off repo is turned back on. A name with no clone here is accepted and
  * flagged in the grant block. Nothing new gives `none`, so the run ends as Enter does (or finishes setup, 4.4a).
  */
-function pickFromNames(ctx, model, names) {
+export function pickFromNames(ctx, model, names) {
     const read = readGrants(ctx.home);
     const grants = read.kind === "ok" ? read.grants : EMPTY_GRANTS;
     const cloneSlugs = new Set(model.onNow.filter((r) => r.kind === "clone").map((r) => r.key));
@@ -1060,7 +1061,7 @@ function entryNamesRepo(entry, slug) {
 function joinedRepo(names, slug) {
     return joinedEntries(names).some((entry) => entryNamesRepo(entry, slug));
 }
-function applyChange(ctx, model, change, queueOps) {
+export function applyChange(ctx, model, change, queueOps) {
     // ⛔ ENG-26 (4.4a, the B5 carry-over): this run's additions join `pending_offer` in the SAME atomic write as the grants, so a
     // kill cannot leave a grant the next run does not know to offer. A run with no additions passes no patch and keeps the key.
     const additions = additionEntries(change);
@@ -1152,7 +1153,7 @@ function folderLabels(model) {
     ]);
 }
 /** Is this slug on once `change` is applied? Reads the grants just written, and keeps the per-clone consents not withdrawn. */
-function onSlugs(ctx, model, change) {
+export function onSlugs(ctx, model, change) {
     const read = readGrants(ctx.home);
     const grants = read.kind === "ok" ? read.grants : EMPTY_GRANTS;
     const kept = new Set(model.onNow.filter((r) => r.kind === "clone" && !change.stopClones.includes(r.key)).map((r) => r.key));
@@ -1168,10 +1169,11 @@ function exceptionRow(ctx, path, reason) {
  * The hooks step's install (T8b, 4.2), with no output: each clone's commit hook, and the exceptions the setup report prints under its
  * table (`hooksPath` and a failed write, each with its own fix, see `commitExceptionLines`). Never changes the exit code.
  */
-function installCommitHooksForReport(ctx, clones, rerun) {
+export function installCommitHooksForReport(ctx, clones, rerun) {
     let added = 0;
     let chained = 0;
     const skipped = [];
+    noteHookClones(ctx.home, clones);
     for (const path of clones) {
         const verdict = installCaptureHooks(path, ctx.selfPath).commit;
         if (verdict.kind === "hooks-path")

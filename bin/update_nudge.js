@@ -25,6 +25,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { writeFileAtomic } from "./atomic_write.js";
 import { UPDATE } from "./copy/index.js";
 import { installChannel } from "./install.js";
+import { modeAt } from "./mode.js";
 import { mcpUrl } from "./oauth/discovery.js";
 import { stateDir, updateCheckPath } from "./paths.js";
 import { paint } from "./term.js";
@@ -90,7 +91,7 @@ async function fetchLatest(endpoint, fetchImpl) {
 /** The lines to print after a successful verb — `[]` for every reason not to. */
 export async function updateNudge(ctx, deps = {}) {
     try {
-        if (ctx.env.VIBECOMMIT_NO_UPDATE_CHECK === "1")
+        if (ctx.env.VIBECOMMIT_NO_UPDATE_CHECK === "1" || modeAt(ctx.home) !== "cloud")
             return [];
         if (ctx.stdout.isTTY !== true)
             return [];

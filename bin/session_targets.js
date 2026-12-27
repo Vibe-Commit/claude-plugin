@@ -40,8 +40,10 @@ import { ALL_UNKNOWN, CodexTracker, CONVERSATION_FILE, COMMIT_IN, COMMIT_UNREAD,
 import { writeFileAtomic } from "./atomic_write.js";
 import { captureStanding, normalizeSlug } from "./consent.js";
 import { folderStandingOf } from "./folder_grants.js";
-import { strictRepoSlug } from "./git.js";
+import { strictRepoSlug, unlessSilent } from "./git.js";
+import { identityOfEnv } from "./line_keys.js";
 import { announcedSubagentFileKey, isInside, isInsideAny, repoKeyDigest, sessionFileStem, sessionsRoot, sessionStatePath, sessionTargetsPath, subagentFileKey, subagentsDir, targetsDir, } from "./paths.js";
+import { onDisk } from "./packed_sessions.js";
 import { confinementRoots, resolveProjectKeys } from "./project.js";
 import { rulesFor, rulesForTranscript, WRITES } from "./redact.js";
 import { resolveCaps } from "./policy.js";
@@ -107,7 +109,7 @@ export function scanTranscriptKeys(path, start, end, spec, options = {}) {
         // nothing is writing (the hook would hang to its watchdog), and a device would read without end. `O_NONBLOCK` makes the open
         // return at once, and the `fstat` below refuses anything that is not a regular file before a byte is read. The fd stays
         // non-blocking, which changes nothing for a regular file.
-        fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+        fd = openSync(onDisk(path), fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
     }
     catch {
         return { kind: "unreadable" };
@@ -744,6 +746,39 @@ export function readStoppedFolders(home, sinceMs) {
 export const FOLDER_LEDGER_PREFIX = "folder:";
 export function folderLedgerKey(realLaunchFolder) {
     return `${FOLDER_LEDGER_PREFIX}${realLaunchFolder}`;
+}
+const targetClones = new Map();
+/**
+ * The clone a session's target is in. ⛔ Its work tree can be gone: an agent deletes its own at the end of a session, often before the last upload. Then the
+ * session's record says it, as it does for whoever finds the targets.
+ *
+ * What git says is kept for this process, a no as well. ⛔ Its silence isn't: a busy computer would keep the session waiting for as long as the process runs.
+ */
+export function cloneOfTarget(home, sessionId, ledgerKey) {
+    if (!targetClones.has(ledgerKey)) {
+        const keys = unlessSilent(() => resolveProjectKeys(ledgerKey, true));
+        let slug = null;
+        if (keys !== "silent")
+            targetClones.set(ledgerKey, keys === null ? null : { keys, slugOf: () => (slug ??= strictRepoSlug(keys.worktree)) });
+    }
+    const there = targetClones.get(ledgerKey) ?? null;
+    if (there !== null)
+        return there;
+    const target = loadTargetRecord(home, sessionId)?.targets.find((one) => one.ledgerKey === ledgerKey || one.worktrees.includes(ledgerKey));
+    return target === undefined || target.commonDir === null ? null : { keys: { worktree: ledgerKey, consent: target.commonDir }, slugOf: () => target.slug };
+}
+/**
+ * Where a target that was found before stands now, by the rule it was found with. For what is asked again before each request: a few small files, and git once
+ * for each work tree.
+ */
+export function standingNow(home, sessionId, ledgerKey, slug) {
+    if (ledgerKey.startsWith(FOLDER_LEDGER_PREFIX))
+        return folderStandingOf(home, ledgerKey.slice(FOLDER_LEDGER_PREFIX.length));
+    const clone = cloneOfTarget(home, sessionId, ledgerKey);
+    if (clone === null)
+        return "undecided";
+    // A target keeps the name it was found with, and the clone's remote can have been renamed since: a yes is for the name of now, and a no for either.
+    return captureStanding(home, clone.keys, slug) === "denied" ? "denied" : captureStanding(home, clone.keys, () => clone.slugOf() ?? slug);
 }
 /** `local:folder:<first 12 lowercase hex of sha256(realpath(launch folder))>` — C2. A no-repo remote keeps `local:<12 hex>`. */
 export function folderSlug(realLaunchFolder) {
@@ -1434,7 +1469,7 @@ export function pastCursorOf(isolation, cursors, options = {}) {
                 };
                 let fd;
                 try {
-                    fd = openSync(path, "r");
+                    fd = openSync(onDisk(path), "r");
                     let position = f.coveredTo;
                     // The bytes of a line that a chunk ended inside, and the offset it began at.
                     let carry = Buffer.alloc(0);
@@ -2885,6 +2920,7 @@ export function resolveTargets(ctx) {
     }
     const turnEndInfo = turnEndRoot === null ? undefined : roots[turnEndRoot];
     const turnEndSlug = turnEndInfo?.state === "repo" ? normalizeSlug(turnEndInfo.slug) : null;
+    const owner = ctx.drain === true ? loaded?.owner : (identityOfEnv(ctx.home, ctx.env) ?? undefined);
     const record = {
         v: 1,
         sessionId: ctx.sessionId,
@@ -2903,6 +2939,7 @@ export function resolveTargets(ctx) {
         stopped: record0.stopped,
         settled: exhausted,
         transcriptPath: ctx.transcriptPath,
+        ...(owner === undefined ? {} : { owner }),
         firedAt: ctx.drain === true ? record0.firedAt : ctx.nowMs,
         updatedAt: ctx.nowMs,
     };

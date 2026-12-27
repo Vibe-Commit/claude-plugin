@@ -27,6 +27,7 @@ import { dirname } from "node:path";
 import { writeFileAtomic } from "../atomic_write.js";
 import { isGithubLogin } from "../github_login.js";
 import { AccessToken, RefreshToken, isAccessTokenShape, isRefreshTokenShape, readSecretFile, } from "../credential.js";
+import { modeChanged } from "../mode.js";
 import { rootDir, sessionPath, signInAttemptPath, stateDir } from "../paths.js";
 import { withRefreshLock } from "./lock.js";
 import { EXPIRY_SKEW_MS } from "./token.js";
@@ -104,6 +105,8 @@ const isAttempt = (value) => typeof value === "number" && Number.isSafeInteger(v
  * are greppable, which is the property the wrapper buys.
  */
 export function saveSession(home, session) {
+    if (modeChanged(home))
+        throw new Error("this computer was switched to another mode, so the sign-in was not saved");
     const path = sessionPath(home);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     chmodSync(rootDir(home), 0o700);
@@ -159,6 +162,9 @@ export async function beginSignIn(home) {
  */
 export async function saveSignIn(home, session, alongside = () => true) {
     const locked = await withRefreshLock(home, async () => {
+        // ⛔ Under the lock: the switch writes the mode first and deletes the saved sign-in under this lock, so a sign-in is deleted there or not saved here.
+        if (modeChanged(home))
+            return { kind: "mode-changed" };
         if (savedAttempt(home) > session.attempt)
             return { kind: "superseded" };
         // Read here and not before the wait: another process may have renewed it since, and only the newest token ends it.

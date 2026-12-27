@@ -14,6 +14,7 @@
 import { hostname as osHostname } from "node:os";
 import { isAffirmative } from "../consent.js";
 import { AUTH, COMMANDS, CONNECT, SIGNIN } from "../copy/index.js";
+import { LOCAL } from "../copy/local.js";
 import { GITHUB_SIGNIN, NOTICE } from "../copy/sign_in.js";
 import { envTokenSet, loadCredential } from "../credential.js";
 import { loadedFingerprints, metaFor, recordCredentialMeta } from "../credential_meta.js";
@@ -312,6 +313,10 @@ async function finish(ctx, job, approved, show, input, deps) {
             await show?.(FAILED_PAGE);
         if (saved.kind === "busy")
             return fail(ctx, input.connectPath, { code: "SIGNIN_BUSY", what: SIGNIN.busyWhat, why: [SIGNIN.busyWhy], fixLabel: SIGNIN.busyFix, fixes: [job.rerun] });
+        if (saved.kind === "mode-changed") {
+            writeLines(ctx.stderr, ["", ...wrap(LOCAL.switchedMeanwhile, 2)]);
+            return FAILED;
+        }
         // This machine IS signed in, by the sign-in that started later. The caller goes on with that one.
         writeLines(ctx.stdout, ["", ...wrap(SIGNIN.superseded, 2)]);
         const load = loadCredential({ env: {}, home: ctx.home });

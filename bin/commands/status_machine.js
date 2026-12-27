@@ -17,6 +17,7 @@
  */
 import { EXIT } from "../exit.js";
 import { COMMANDS, PICKER, STATUS, URLS, relativeAge } from "../copy/index.js";
+import { LOCAL } from "../copy/local.js";
 import { emitJson } from "../json.js";
 import { terminalSafe } from "../printable.js";
 import { credentialProblemBlock } from "./credential_problem.js";
@@ -30,6 +31,7 @@ import { LABEL_GUTTER, WRAP_COLUMNS, glyph, labelled, paint, tildePath, truncate
 import { writeFailure, writeLines } from "./context.js";
 import { readAccountView } from "../grants_verb.js";
 import { revokeThisMachine } from "./status_account.js";
+import { oldSignInLines } from "../old_sign_in.js";
 import { setupState } from "../setup_state.js";
 import { agentConfigWarnLines, agentOwnWayLines, hookStateLines, setupUnfinished, setupUnfinishedJson, setupUnfinishedLines } from "./status_hooks.js";
 /** §10.3 indents the gutter rows four columns under the state line. */
@@ -123,7 +125,9 @@ export function accountRowsFor(ctx, sync) {
     const view = readAccountView(ctx.home, capture.kind === "on" ? capture.perClone.flatMap((c) => (c.slug === null ? [] : [normalizeSlug(c.slug)])) : [], sync);
     return view === null ? [] : accountRows(ctx, view);
 }
-export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, account = []) {
+export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, account = [], 
+/** `status`: what local mode has to say. */
+local = null) {
     const capture = machineCapture(ctx.home);
     // CR-PRB T9a (plan §4.4a). Machine-level status names no clone, so it passes no toplevels and never evaluates (b) (ENG-29).
     const setup = setupState({ home: ctx.home, env: ctx.env, selfPath: ctx.selfPath, grantsOn: capture.kind === "on", toplevels: [], syncUnauthorized: false }, deps);
@@ -180,7 +184,7 @@ export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, accou
             last_send: last === null ? null : { at_ms: last.at, seq: last.seq },
             // The same object as a repository's document, zeros included, summed over the machine. ⛔ A contract change, recorded in `status-machine.test.ts`.
             written_off: { bytes: writtenOff.bytes, gaps: writtenOff.gaps, sessions: writtenOff.sessions },
-            dashboard: URLS.dashboard,
+            ...(local === null ? { dashboard: URLS.dashboard } : { local: local.json }),
             credential: load.kind === "ok" ? load.credential.source : null,
             // CR-PRB T9a (DX-1): present only when branch (a) holds.
             ...setupUnfinishedJson(ctx, setup),
@@ -188,8 +192,8 @@ export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, accou
         return on ? EXIT.ok : EXIT.notConnected;
     }
     // `ok` only when something is on and nothing was lost, as in a repository; `warn` for "nothing is" and for an unreadable file (§13.2 glyph).
-    const kind = capture.kind === "on" && !unfinished && writtenOff.gaps === 0 ? "ok" : "warn";
-    const heading = unfinished
+    const kind = capture.kind === "on" && !unfinished && writtenOff.gaps === 0 && local?.fault == null ? "ok" : "warn";
+    const heading = local?.fault === "deleting" ? LOCAL.deleteHeading : unfinished
         ? STATUS.setupUnfinishedHeading
         : capture.kind === "on"
             ? PICKER.onFor(machineSummary(capture))
@@ -223,18 +227,18 @@ export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, accou
     // T8 (4.2, DX-13): an agent config this installer refuses or cannot write (outside the 4.4a predicate).
     lines.push(...agentConfigWarnLines(ctx));
     if (last !== null)
-        lines.push(labelled(ROW_INDENT, STATUS.lastSuccessLabel, relativeAge(last.at, nowMs)));
-    lines.push(...uploaderRows(upload, nowMs, ROW_INDENT));
-    lines.push(labelled(ROW_INDENT, STATUS.dashboardLabel, paint(ctx.colour, "accent", URLS.dashboard)));
+        lines.push(labelled(ROW_INDENT, local === null ? STATUS.lastSuccessLabel : LOCAL.savedLabel, relativeAge(last.at, nowMs)));
+    lines.push(...uploaderRows(upload, nowMs, ROW_INDENT, local !== null));
+    lines.push(...(local === null ? [labelled(ROW_INDENT, STATUS.dashboardLabel, paint(ctx.colour, "accent", URLS.dashboard))] : [...local.rows, ...local.problem]));
     if (writtenOff.gaps > 0)
         lines.push("", ...wrap(STATUS.writtenOff(writtenOff.bytes, writtenOff.sessions), 2));
     if (capture.kind === "on")
         lines.push(...agentOwnWayLines(ctx));
-    lines.push(...account);
+    lines.push(...account, ...oldSignInLines(ctx));
     const pairs = [
         [STATUS.changeLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)],
         ...(capture.kind === "on" ? [[STATUS.turnOffInside, channelCommand(ctx.env, ctx.selfPath, COMMANDS.off)]] : []),
-        revokeThisMachine(ctx),
+        ...(local === null ? [revokeThisMachine(ctx)] : []),
     ];
     const width = Math.max(...pairs.map(([label]) => label.length));
     lines.push("", ...pairs.map(([label, value]) => {

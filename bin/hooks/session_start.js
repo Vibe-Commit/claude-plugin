@@ -32,11 +32,12 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { grantsUnreadable, isCaptureAllowed, isLocalSlug, readAccountState } from "../consent.js";
+import { grantsUnreadable, isCaptureAllowed, isLocalSlug, namesARepository, readAccountState } from "../consent.js";
 import { endingSoon, metaFor } from "../credential_meta.js";
 import { loadCredential } from "../credential.js";
 import { onceRepoSlug, strictRepoSlug } from "../git.js";
 import { refreshAccountGrants } from "./session_grants.js";
+import { noteHookClones } from "../hook_clones.js";
 import { installChannel, installCaptureHooks } from "../install.js";
 import { cloneMarkerPath } from "../paths.js";
 import { credentialFingerprint } from "../post.js";
@@ -149,6 +150,8 @@ export function installOnce(ctx, keys) {
         return { state: null, cloneKey: key };
     const wrote = (v) => v.kind === "installed" || v.kind === "chained";
     const didWrite = wrote(result.commit) || wrote(result.rewrite);
+    if (didWrite)
+        noteHookClones(ctx.home, [keys.worktree]);
     writeInstallRecord(ctx.home, key, didWrite);
     return { state: didWrite ? "hooks_added" : null, cloneKey: key };
 }
@@ -313,7 +316,7 @@ export async function sessionStartPayload(ctx) {
             home: ctx.home,
             credential: load.credential,
             // Section D1: a captured clone names its own repository, so an owner grant still gets its key.
-            ...(allowed && !isLocalSlug(slugOf()) ? { repo: slugOf() } : {}),
+            ...(allowed && namesARepository(ctx.home, slugOf()) ? { repo: slugOf() } : {}),
             ...(ctx.fetch === undefined ? {} : { fetch: ctx.fetch }),
             ...(ctx.now === undefined ? {} : { now: ctx.now }),
             ...(ctx.budgetLeftMs === undefined ? {} : { budgetLeftMs: ctx.budgetLeftMs }),

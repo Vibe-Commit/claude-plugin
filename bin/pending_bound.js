@@ -54,6 +54,7 @@
  * e.g. a hook that delivered the tool_use before the commit without refreshing liveAt) is dropped on the stale-own path.
  */
 import { closeSync, openSync, readSync } from "node:fs";
+import { onDisk } from "./packed_sessions.js";
 /** The scan reads this many bytes at a time from the sent offset… */
 export const SCAN_CHUNK_BYTES = 64 * 1024;
 /** …and at most this many in all (a whole number of chunks). Past it the answer is `none`. */
@@ -94,18 +95,20 @@ export function isPromptLike(rec) {
  * typed again), and 5 of 525 that start with `<command-name>`.
  */
 const LOCAL_RECORD = /^\s*<(?:command-name>|local-command|bash-)/;
+/** The same for a caller that asks who wrote a text. */
+export const isLocalCommand = (text) => LOCAL_RECORD.test(text);
 /**
- * Every complete line of the open file `fd` from byte `offset` on, with the byte it starts at, read `SCAN_CHUNK_BYTES` at a time and `SCAN_MAX_BYTES` in all.
+ * Every complete line of the open file `fd` from byte `offset` on, with the byte it starts at, read `SCAN_CHUNK_BYTES` at a time and `most` in all.
  * An unterminated tail is not a line.
  */
-function* completeLines(fd, offset) {
+function* completeLines(fd, offset, most = SCAN_MAX_BYTES) {
     const buf = Buffer.alloc(SCAN_CHUNK_BYTES);
     // A record that crosses a chunk boundary is carried in `partial` as BYTES (never decoded early: a multi-byte character
     // may be cut by the boundary) and decoded only once its newline arrives.
     let partial = [];
     let lineStart = offset;
     let read = 0;
-    while (read < SCAN_MAX_BYTES) {
+    while (read < most) {
         const got = readSync(fd, buf, 0, SCAN_CHUNK_BYTES, offset + read);
         if (got <= 0)
             return;
@@ -130,7 +133,7 @@ export function turnStart(path, offset, nowMs) {
         return NONE;
     let fd = null;
     try {
-        fd = openSync(path, "r");
+        fd = openSync(onDisk(path), "r");
         let records = 0;
         for (const { text } of completeLines(fd, offset)) {
             const rec = recordOf(text);
@@ -163,7 +166,7 @@ export function promptBegins(path, from, to) {
         return false;
     let fd = null;
     try {
-        fd = openSync(path, "r");
+        fd = openSync(onDisk(path), "r");
         for (const { text, start } of completeLines(fd, from)) {
             if (start >= to)
                 return false;
@@ -172,6 +175,46 @@ export function promptBegins(path, from, to) {
                 return true;
         }
         return to - from > SCAN_MAX_BYTES;
+    }
+    catch {
+        return true;
+    }
+    finally {
+        closeQuietly(fd);
+    }
+}
+/** The records that start in `[from, to)` and hold `like`, all of them. Throws when the file can't be read. */
+export function* recordsIn(path, from, to, like) {
+    if (to <= from)
+        return;
+    const fd = openSync(onDisk(path), "r");
+    try {
+        for (const { text, start } of completeLines(fd, from, Infinity)) {
+            if (start >= to)
+                return;
+            const rec = like.test(text) ? recordOf(text) : null;
+            if (rec !== null)
+                yield rec;
+        }
+    }
+    finally {
+        closeQuietly(fd);
+    }
+}
+/** Does a record that starts in `[from, to)` say that it was written after `atMs`? One that can't be read is `true`. An agent whose records have no times (Cursor) never says so. */
+export function isWrittenAfter(path, from, to, atMs, timeOf) {
+    if (to <= from)
+        return false;
+    let fd = null;
+    try {
+        fd = openSync(onDisk(path), "r");
+        for (const { text, start } of completeLines(fd, from, Infinity)) {
+            if (start >= to)
+                return false;
+            if ((timeOf(recordOf(text)) ?? 0) > atMs)
+                return true;
+        }
+        return false;
     }
     catch {
         return true;
@@ -202,7 +245,7 @@ function recordOf(line) {
     return rec === null || typeof rec !== "object" || Array.isArray(rec) ? null : rec;
 }
 /** Is this line part of the conversation, or no record at all? Anything else is metadata, which the record cap does not count. */
-function countsTowardCap(rec) {
+export function countsTowardCap(rec) {
     return rec === null || rec.type === "user" || rec.type === "assistant" || rec.type === "message" || rec.type === "PLANNER_RESPONSE" || rec.type === "GENERIC";
 }
 /** One complete line's record: its turn-start answer if it is a prompt-like record with a valid timestamp, else null. */

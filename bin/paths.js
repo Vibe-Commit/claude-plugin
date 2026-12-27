@@ -16,14 +16,20 @@
 import { createHash } from "node:crypto";
 import { closeSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
+import { cloudFile, hasModeFile, machineDir, usesLocalRoot } from "./mode.js";
 import { physicalPath } from "./physical_path.js";
-/** Root of the client's own state. Never Claude Code's — see the plan's keychain note. */
+/**
+ * Root of the client's own state. Never Claude Code's — see the plan's keychain note. ⛔ In local mode it is a folder of its own, so nothing recorded there can
+ * be taken for the cloud's, and the other way round. What belongs to the computer in either mode is under `machineDir` (`mode.ts`).
+ */
 export function rootDir(home) {
-    return join(home, ".vibecommit");
+    return usesLocalRoot(home) ? join(machineDir(home), "local") : machineDir(home);
 }
+/** `cloudFile`: local mode's own folder is unknown to an older client, so there the names stay. */
+const signInFile = (home, name) => join(rootDir(home), !usesLocalRoot(home) && hasModeFile(home) ? cloudFile(name) : name);
 /** The ingest credential envelope. Mode 0600, enforced on read (`credential.ts`). */
 export function credentialsPath(home) {
-    return join(rootDir(home), "credentials.json");
+    return signInFile(home, "credentials.json");
 }
 /** The per-project consent allow list. Consulted BEFORE any transcript read (D56 §D19). */
 export function projectsPath(home) {
@@ -75,9 +81,16 @@ export function commitObservedPath(home, identity) {
 export function checkoutKeySentDir(home) {
     return join(stateDir(home), "checkout-key-sent");
 }
-/** Observations waiting to be sent, one file each, under this account's identity (`commit_outbox.ts`). */
+/** The name of the outbox that an older client knows. */
+export const OUTBOX = "commit-outbox";
+/**
+ * Observations waiting to be sent (`commit_outbox.ts`). ⛔ Under another name on a computer that has been in local mode, as the sign-in (`cloudFile`): a worker of an
+ * older client that is only just starting at the switch finds nothing allowed, and throws away every one that it finds.
+ */
+export const outboxRoot = (home) => join(stateDir(home), !usesLocalRoot(home) && hasModeFile(home) ? cloudFile(OUTBOX) : OUTBOX);
+/** One file each, under this account's identity. */
 export function commitOutboxDir(home, identity) {
-    return join(stateDir(home), "commit-outbox", identity);
+    return join(outboxRoot(home), identity);
 }
 /**
  * What the SERVER told this machine about the account, and the refusals a hook saw (slice 2, S4). ⛔ A separate file
@@ -117,7 +130,7 @@ export function pendingRevokeLockPath(home) {
  * nothing else) would acquire a meaning it does not have.
  */
 export function sessionPath(home) {
-    return join(rootDir(home), "session.json");
+    return signInFile(home, "session.json");
 }
 /**
  * 0.17.3 (D-1, P6 spec): which of this client's own secret files `path` is, or null for any other path (session.json included: no block
@@ -271,8 +284,9 @@ export function repoSessionsDir(home, repoKey) {
  * files here has a `.json` suffix, so no scan that reads `*.json` can mistake one for a repo's session state.
  */
 export function targetsDir(home) {
-    return join(stateDir(home), "notices", "_session-targets");
+    return targetsDirIn(stateDir(home));
 }
+export const targetsDirIn = (state) => join(state, "notices", "_session-targets");
 /** Where every repo's `<digest>/` state directory lives. */
 export function sessionsRoot(home) {
     return join(stateDir(home), "sessions");
@@ -730,6 +744,25 @@ export function parseCodexLineOne(line) {
         return { kind: "root" };
     return typeof parent === "string" && isCodexFoldId(parent) ? { kind: "child", parentId: parent } : { kind: "orphan" };
 }
+/** The packed copy (`<path>.zst`) of the Codex session at `path`, when that is all there is of it. Its name, size and date: nothing is opened. */
+export function packedCopyOf(path) {
+    if (!basename(path).startsWith("rollout-") || !path.endsWith(TRANSCRIPT_SUFFIX))
+        return null;
+    try {
+        if (lstatSync(path, { throwIfNoEntry: false }) !== undefined)
+            return null;
+        const packed = lstatSync(`${path}.zst`, { throwIfNoEntry: false });
+        return packed?.isFile() === true ? { path: `${path}.zst`, size: packed.size, mtimeMs: packed.mtimeMs } : null;
+    }
+    catch {
+        return null;
+    }
+}
+/** `parseCodexLineOne` over the first line of `bytes`, the beginning of a rollout, under the bound. */
+export function codexLineOneIn(bytes) {
+    const end = bytes.subarray(0, CODEX_LINE_ONE_MAX_BYTES).indexOf(0x0a);
+    return end < 0 ? { kind: "unreadable", why: "no-line" } : parseCodexLineOne(bytes.subarray(0, end).toString("utf8"));
+}
 /** `parseCodexLineOne` over the file's first line, read under the bound. The caller has already confined `path`. */
 export function readCodexLineOne(path) {
     let fd;
@@ -746,10 +779,7 @@ export function readCodexLineOne(path) {
             if (newline >= 0)
                 break;
         }
-        const end = buf.subarray(0, filled).indexOf(0x0a);
-        if (end < 0)
-            return { kind: "unreadable", why: "no-line" };
-        return parseCodexLineOne(buf.subarray(0, end).toString("utf8"));
+        return codexLineOneIn(buf.subarray(0, filled));
     }
     catch {
         return { kind: "unreadable", why: "io" };
@@ -787,7 +817,8 @@ export function isInside(root, candidate) {
     try {
         // C70: physical resolution (`..` after a link is the link target's parent), missing = outside, as `realpathSync` threw.
         const rootPath = physicalPath(root, "fail");
-        const candidatePath = physicalPath(candidate, "fail");
+        // A session that Codex packed is where its packed copy is.
+        const candidatePath = physicalPath(candidate, "fail") ?? physicalPath(packedCopyOf(candidate)?.path ?? candidate, "fail");
         if (rootPath === null || candidatePath === null)
             return false;
         realRoot = rootPath;

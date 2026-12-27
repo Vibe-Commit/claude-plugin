@@ -21,11 +21,13 @@
  * ⛔ **ANY OTHER 400 SAYS NOTHING ABOUT THE RECORDS.** An HTTP server answers a bare one when the request breaks off on the way, and the same bytes sent again are stored. It is `later`,
  * with no count of its own: the repository backs off alone, and a record that is never taken ends at its own expiry.
  */
+import { readErased } from "./erased_list.js";
 import { noteGrantEpoch, queuedRecordStanding, readAccountState, writeAccountState } from "./consent.js";
 import { loadCredential } from "./credential.js";
 import { clearOutboxFor, outboxHasWork, readOutboxIndex, readOutboxRecord, removeObservations } from "./commit_outbox.js";
 import { dropLineKey } from "./line_keys.js";
 import { withMachineLockOrProceed } from "./machine_lock.js";
+import { modeAt } from "./mode.js";
 import { MAX_ERROR_BODY_BYTES, readCappedJson, credentialFingerprint } from "./post.js";
 import { boundIdentity } from "./upload_account.js";
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from "./version.js";
@@ -46,7 +48,7 @@ const isStr = (v) => typeof v === "string";
  * The wire form of a record, built field by field from contract D2: `at` goes as `hashed_at`; `v`, `exp`, `repo` and the local-only `consent` do not go; nothing else does either.
  * A field of the wrong type is left out, not repaired.
  */
-export function wireObservation(record) {
+export function wireObservation(record, isGone = () => false) {
     const r = record;
     const out = { id: r.id, kind: r.kind };
     if (Number.isSafeInteger(r.at) && r.at >= 0)
@@ -79,7 +81,7 @@ export function wireObservation(record) {
     if (Array.isArray(r.sessions)) {
         out.sessions = r.sessions.flatMap((s) => {
             const o = s;
-            return o !== null && typeof o === "object" && isStr(o.agent) && isStr(o.id) ? [{ agent: o.agent, id: o.id }] : [];
+            return o !== null && typeof o === "object" && isStr(o.agent) && isStr(o.id) && !isGone(o.id) ? [{ agent: o.agent, id: o.id }] : [];
         });
     }
     if (Array.isArray(r.pairs)) {
@@ -185,7 +187,7 @@ function parseReceipts(body, expected) {
  * The next batch: the records of the first sendable repository that is not held back, in order, within the request bounds. Only these records are read in full; the rest of the queue
  * is never opened.
  */
-function batchOf(sendable, limit, hold) {
+function batchOf(home, sendable, limit, hold) {
     const first = sendable.find((e) => !hold.has(e.repo));
     if (first === undefined)
         return null;
@@ -208,7 +210,9 @@ function batchOf(sendable, limit, hold) {
     }
     if (batch.length === 0)
         return null;
-    const body = JSON.stringify({ schema: 1, repo, observations: batch.map((b) => wireObservation(b.record)) });
+    const erased = readErased(home);
+    const isGone = (id) => erased === "unreadable" || erased.has(id);
+    const body = JSON.stringify({ schema: 1, repo, observations: batch.map((b) => wireObservation(b.record, isGone)) });
     return { repo, batch, body };
 }
 /** The read-modify-write of the account record is one step under the machine lock; the worker goes on without it when it stays busy (the flag is only a prompt to ask again). */
@@ -242,10 +246,29 @@ export async function commitUploadStep(cfg) {
         return { kind: "later", elapsedMs: elapsed() };
     }
 }
+/** Tell the local package what git knows about the commits of this request. False: it gave no answer. */
+async function factsOf(cfg, { repo, batch }) {
+    const { tellFacts } = await import("./repository_facts.js");
+    const clones = new Map();
+    for (const { entry, record } of batch) {
+        if (entry.consent === undefined)
+            continue;
+        const shas = [record.sha, ...(record.pairs ?? []).flatMap(({ ancestor, successor }) => [ancestor, successor])].filter((sha) => sha !== undefined);
+        clones.set(entry.consent, [...(clones.get(entry.consent) ?? []), ...shas]);
+    }
+    for (const [commonDir, shas] of clones) {
+        if ((await tellFacts({ home: cfg.home, env: cfg.env, repo, commonDir, shas, nowMs: (cfg.now ?? Date.now)() })) === null)
+            return false;
+    }
+    return true;
+}
 async function send(cfg, credential, sendable, elapsed) {
-    const next = batchOf(sendable, cfg.batchLimit ?? MAX_OBSERVATIONS_PER_REQUEST, cfg.holdRepos ?? new Set());
+    const next = batchOf(cfg.home, sendable, cfg.batchLimit ?? MAX_OBSERVATIONS_PER_REQUEST, cfg.holdRepos ?? new Set());
     if (next === null)
         return { kind: "idle" };
+    // In local mode nobody else asks git about them. First, so commits that are saved have their facts.
+    if (modeAt(cfg.home) === "local" && !(await factsOf(cfg, next)))
+        return { kind: "later", elapsedMs: elapsed(), repo: next.repo };
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), cfg.requestTimeoutMs ?? COMMITS_TIMEOUT_MS);
     try {

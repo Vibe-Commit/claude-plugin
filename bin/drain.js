@@ -34,10 +34,10 @@
  * memory: a new worker life starts a new one.
  *
  * ## ⛔ Identity (plan §3.13): "a worker serves only firings of its own identity, in the idle drain as well"
- * The target record names no credential, so the identity is read from the session's firing log: the last firing's `id` must be ours. A
- * session with NO firing log is a LEGACY one (recorded by a hook before U6) and is served only by a worker using the saved credential
- * (`VIBECOMMIT_TOKEN` unset), which is the credential those hooks used unless the user said otherwise. A worker running on an environment
- * token never drains a session it cannot prove is its own.
+ * The identity is read from the session's firing log: the last firing's `id` must be ours. A session with NO firing log is one that `backfill`
+ * or `finalize` left unfinished, whose target record says whose it is (`owner`), or a LEGACY one (recorded by a hook before U6), which is served only
+ * on a machine that never had a second account. Both only by a worker using the saved credential (`VIBECOMMIT_TOKEN` unset), which is the credential
+ * those hooks used unless the user said otherwise. A worker running on an environment token never drains a session it cannot prove is its own.
  *
  * ## ⛔ A drain delivery is not a hook's: it stamps NO liveness (`byHook: false`, no `liveAtMs`). The old hook drain stamped "now" on
  * every idle session it touched, which kept a finished session live for a window it did not earn; that was a defect and is not carried.
@@ -53,11 +53,15 @@ import { DRAIN_EXAMINE_MAX, DRAIN_FORGET_MS, deliverFiring, fileSize, findSubage
 import { claimPath, claimSessionWriter } from "./hooks/fire_lock.js";
 import { DRAIN_IDLE_MS } from "./policy.js";
 import { SESSION_END_EVENT } from "./hooks/session_end.js";
-import { sessionFileStem, sessionFiringsPath, uploaderDrainHourPath } from "./paths.js";
+import { isErased } from "./erased_list.js";
+import { isOlder } from "./locals_first.js";
+import { wasLocalOnce } from "./mode.js";
+import { packedCopyOf, sessionFileStem, sessionFiringsPath, uploaderDrainHourPath } from "./paths.js";
 import { REQUEST_TIMEOUT_MS, SESSION_BEAT_MS, SESSION_LOCK_STALE_MS, closeForSeal, refusalHoldOf, refusalHolds, sealGuardAllows, sealOutcome, servesThisAccount } from "./replay.js";
 import { dialectIsolates, findSubagentTranscriptsChecked, listTargetRecords, loadTargetRecord, resolveTargets, stopKeyOf, LockLostError } from "./session_targets.js";
 import { fileState, gapsOf, loadSessionState, pruneDeliveredEndHold, sealIsCurrent, trimEndHold } from "./state.js";
-import { queueAccount } from "./upload_account.js";
+import { isOwnRest, timesOf } from "./typed_prompts.js";
+import { hadOneAccount } from "./upload_account.js";
 /** Bytes the drain may send in one worker's life (plan §3.9). */
 export const DRAIN_CAP_BYTES = 64 * 1024 * 1024;
 /** Bytes the drain may send in any one hour, across worker lives, per identity. A starting value: raise it only on a prd measurement. */
@@ -261,14 +265,14 @@ function hasFiring(cfg, sessionId) {
     return readFirings(cfg.home, stem, readCursor(cfg.home, stem).offset).firings.length > 0;
 }
 /** May THIS worker's credential serve this session? See the module doc. */
-function ours(cfg, sessionId) {
+function ours(cfg, { sessionId, owner }) {
     const stem = sessionFileStem(sessionId);
     const last = readFirings(cfg.home, stem, 0).firings.at(-1)?.firing;
     if (last !== undefined)
         return last.id === cfg.identity;
     const token = cfg.env.VIBECOMMIT_TOKEN?.trim() ?? "";
-    // No firing says whose it was. Once this machine has switched accounts that could be the old one, so it is held.
-    return token === "" && queueAccount(cfg.home) === null;
+    // No firing says whose it was: `backfill` leaves none. Its record does, and in one of an older version it can be any account this machine ever had: held.
+    return token === "" && (owner === undefined ? hadOneAccount(cfg.home) : owner === cfg.identity);
 }
 export function openCap(cfg, record, transcript) {
     const stem = sessionFileStem(record.sessionId);
@@ -375,6 +379,8 @@ function sealCandidate(cfg, record, transcript, size, live, nowMs, cap) {
         return null;
     if (!sealGuardAllows(cfg, transcript, last.eof, size))
         return null;
+    if (isOlder(cfg.home, last.at) && !isOwnRest(transcript, last.eof, size, last.at, timesOf(cfg.home, cfg.env, transcript)))
+        return null;
     return { at: last.at, agent: last.agent };
 }
 export async function drainIdleStep(cfg, state, nowMs = Date.now) {
@@ -432,7 +438,7 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
         const now = nowMs();
         if (now - record.firedAt < DRAIN_IDLE_MS)
             continue;
-        if (hasFiring(cfg, record.sessionId))
+        if (hasFiring(cfg, record.sessionId) || isErased(cfg.home, record.sessionId))
             continue;
         const rotate = () => {
             try {
@@ -461,7 +467,7 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             continue;
         }
         const transcript = record.transcriptPath;
-        if (!ours(cfg, record.sessionId)) {
+        if (!ours(cfg, record)) {
             rotate();
             continue;
         }
@@ -481,6 +487,11 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
         // transcript path, not from this field (the hook drain this replaces used whichever hook happened to be running).
         const ctx = { env: cfg.env, home: cfg.home, nodeVersion: cfg.nodeVersion, ...(cfg.selfPath === undefined ? {} : { selfPath: cfg.selfPath }), agentId: "claude-code", readStdin: () => Promise.resolve("") };
         const size = fileSize(transcript);
+        if (size === null && packedCopyOf(transcript) !== null) {
+            // Codex packed it: nothing is lost, and `backfill` can still read it.
+            forgetIfOld();
+            continue;
+        }
         if (size === null) {
             // The transcript is gone: what is owed becomes a gap now (`writeOffOwed`), a write, so under the session's lock, never waited for.
             const writeOff = await claimSessionWriter(cfg.home, record.sessionId, { staleAfterMs: SESSION_LOCK_STALE_MS, deadlineAtMs: 0, wait });
@@ -610,6 +621,28 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                 const sent = Math.max(0, sentBytes(cfg, resolution.targets, record.sessionId, subs) - before);
                 return state.bytes + sent < DRAIN_CAP_BYTES && drainHourBytes(cfg.home, cfg.identity, nowMs()) + sent < DRAIN_HOUR_CAP_BYTES;
             };
+            // A session from local mode, in a repository that was chosen after it went on: its first part goes from there, with its commits.
+            let only = null;
+            if (wasLocalOnce(cfg.home)) {
+                const hook = lockedCap.kind === "capped" ? { at: lockedCap.at, event: canonicalHookEvent(dialectFor(lockedCap.last.agent), lockedCap.last.event), main: lockedCap.eof, rest: sealingNow === null ? lockedCap.eof : size, sub: lockedCap.sub } : null;
+                const { localPartFirst } = await import("./history_first.js");
+                const first = await localPartFirst({ home: cfg.home, env: cfg.env, url: cfg.url, credential: load.credential, sessionId: record.sessionId, transcript, targets: resolution.targets, agent: agentForTranscript(cfg.home, cfg.env, transcript), timeoutMs: cfg.requestTimeoutMs ?? REQUEST_TIMEOUT_MS, heartbeat, hook });
+                if (first?.kind === "some") {
+                    resolution = { ...resolution, targets: resolution.targets.filter(({ ledgerKey }) => !first.waits.has(ledgerKey) && !first.held.has(ledgerKey)) };
+                    only = first.only?.sub ?? null;
+                    if (resolution.targets.length === 0) {
+                        rotate();
+                        continue;
+                    }
+                }
+                if (first?.kind === "lost")
+                    continue;
+                if (first?.kind === "later") {
+                    rotate();
+                    toBack(path);
+                    return { kind: "later", session: record.sessionId, elapsedMs: nowMs() - startedAt, ...(first.retryAfterMs === undefined ? {} : { retryAfterMs: first.retryAfterMs }) };
+                }
+            }
             if (sealingNow !== null) {
                 // `closeSession(seal)` IN PLACE OF `deliverFiring`: the `final` rides the delivery that clears any debt (bytes behind, a repo approved after the session
                 // ended, a `never` or thrown skip), sub-agent streams first, the commits pinned to the end firing's time. The resolver ran first, so a withdrawn grant
@@ -707,8 +740,8 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                     ? {
                         eofIsCeiling: true,
                         pin: { at: lockedCap.at, prior: lockedCap.prior },
-                        holdAllows: holdAllowsFor(cfg, transcript, lockedCap.eof, size),
-                        ...(lockedCap.sub === undefined ? {} : { subCap: lockedCap.sub }),
+                        holdAllows: only !== null ? () => false : holdAllowsFor(cfg, transcript, lockedCap.eof, size),
+                        ...(only !== null ? { subCap: only } : lockedCap.sub === undefined ? {} : { subCap: lockedCap.sub }),
                     }
                     : {}),
                 heartbeat,
