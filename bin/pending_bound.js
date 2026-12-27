@@ -183,7 +183,7 @@ export function promptBegins(path, from, to) {
         closeQuietly(fd);
     }
 }
-/** The records that start in `[from, to)` and hold `like`, all of them. Throws when the file can't be read. */
+/** The records that start in `[from, to)` and hold `like`, all of them, each with its place. Throws when the file can't be read. */
 export function* recordsIn(path, from, to, like) {
     if (to <= from)
         return;
@@ -192,9 +192,9 @@ export function* recordsIn(path, from, to, like) {
         for (const { text, start } of completeLines(fd, from, Infinity)) {
             if (start >= to)
                 return;
-            const rec = like.test(text) ? recordOf(text) : null;
-            if (rec !== null)
-                yield rec;
+            const record = like.test(text) ? recordOf(text) : null;
+            if (record !== null)
+                yield { record, start };
         }
     }
     finally {

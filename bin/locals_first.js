@@ -5,7 +5,8 @@
  */
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { deleteDue, machineDir, switchesToCloud, wasLocalOnce } from "./mode.js";
+import { deletedPath, readErased } from "./erased_list.js";
+import { deleteDue, looksAtLocal, machineDir, switchesToCloud, wasLocalOnce } from "./mode.js";
 import { sessionFileStem } from "./paths.js";
 import { fileState, loadSessionState, readStateAt } from "./state.js";
 /** How far local mode got with each of the session's files. Null: it didn't record it. Asked of the client's own files, so it holds without the package too. */
@@ -32,8 +33,23 @@ export const localEnd = (home, sessionId) => localEnds(home, sessionId)?.main ??
 export const wasLocals = (home, sessionId) => localEnd(home, sessionId) !== null;
 /** The same, and it is still here to be uploaded: not deleted, and not about to be. */
 export const isLocals = (home, sessionId) => existsSync(join(machineDir(home), "local", "history")) && deleteDue(home) === null && wasLocals(home, sessionId);
-/** Is this hook older than the last switch to the cloud? Then it says nothing about what came after it: its session goes only as far as the hook saw. */
-export const isOlder = (home, at) => wasLocalOnce(home) && !(at >= (switchesToCloud(home).at(-1) ?? Infinity));
+/**
+ * Was what local mode recorded of it deleted (`off --local --delete`), or is about to be? ⛔ The delete takes away everything `wasLocals` goes by, and the agent's
+ * file is still there. So whatever offers or uploads a session with nobody's new prompt in it asks here too. Never in local mode, which can record it again.
+ */
+export function isDeletedFromLocal(home, sessionId) {
+    if (!wasLocalOnce(home))
+        return false;
+    const list = readErased(home, deletedPath(home));
+    return list === "unreadable" || list.has(sessionFileStem(sessionId)) || (deleteDue(home) !== null && wasLocals(home, sessionId));
+}
+/** Is anything of it local mode's, deleted or not? */
+export const isFromLocal = (home, sessionId) => wasLocals(home, sessionId) || isDeletedFromLocal(home, sessionId);
+/**
+ * Is this hook older than the last switch to the cloud? Then it says nothing about what came after it: its session goes only as far as the hook saw. So is every one
+ * that local mode still has to save after the way back (`why --local`): what came since was typed in the cloud's mode.
+ */
+export const isOlder = (home, at) => looksAtLocal(home) || (wasLocalOnce(home) && !(at >= (switchesToCloud(home).at(-1) ?? Infinity)));
 /** Did local mode record anything of this session, a sub-agent's file included, that this repository doesn't have in the cloud? `size`: the session's own file now. */
 export function hasRestInLocal(home, key, size) {
     const ends = localEnds(home, key.sessionId);
@@ -68,6 +84,6 @@ export function waitsForLocal(home, key, file, eof) {
     // ⛔ Past what an old hook saw nothing goes, whatever the lengths are: a file that is shorter than what the cloud has counts as replaced there, and would go whole.
     if (seen !== undefined)
         return eof > (file === "main" ? seen.main : (seen.sub?.[file] ?? 0));
-    return hasMoreInLocal(home, key);
+    return hasMoreInLocal(home, key) || isDeletedFromLocal(home, key.sessionId);
 }
 //# sourceMappingURL=locals_first.js.map

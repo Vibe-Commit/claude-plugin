@@ -162,7 +162,7 @@ export async function resumeVerb(ctx, argv, deps) {
     }
     agent ??= installed.find((id) => id === running) ?? installed.find((id) => id !== from) ?? installed[0];
     // 4. Load it, say what came of it, open it.
-    const composed = compose(recorded, [...(last === "missing" ? [RESUME.lastTurnNotHere(picked)] : []), ...(earlier === null ? [] : [RESUME.earlierNotLoaded(earlier)])]);
+    const composed = compose(recorded, [...(last === "here" ? [] : [(last === "local" ? RESUME.newestPartNotHere : RESUME.lastTurnNotHere)(picked)]), ...(earlier === null ? [] : [RESUME.earlierNotLoaded(earlier)])]);
     const opening = await load({ home: ctx.home, env: ctx.env, agent, program: resolveOnPath(ctx.env, PROGRAMS[agent]), cwd: ctx.cwd, conversation: picked, from, messages: composed.messages, nowMs: ctx.now().getTime(), startNothing: !asks && modeAt(ctx.home) !== "cloud" });
     const missing = recorded.at(-1)?.turns.filter((t) => t.status !== "served") ?? [];
     const say = (text) => writeLines(ctx.stdout, wrap(text, 2));
@@ -173,8 +173,8 @@ export async function resumeVerb(ctx, argv, deps) {
     }
     else
         say(RESUME.opensWithMessage(AGENT_NAMES[agent]));
-    if (last === "missing")
-        say(RESUME.lastTurnMissing);
+    if (last !== "here")
+        say(last === "local" ? RESUME.lastTurnLocal : RESUME.lastTurnMissing);
     if (missing.length > 0)
         say(RESUME.turnsMissing(missing.map((t) => `turn ${t.turn} (${terminalSafe(t.reason ?? t.status)})`).join(", ")));
     if (repo !== null && repo !== here)
@@ -282,6 +282,7 @@ async function readAll(s, picked, deps, at) {
     const unhook = (deps.onStop ?? stopOnSignal)(save);
     try {
         let restarts = 0;
+        let tried = false;
         let closed = pages.length > 0;
         let gone = false;
         /** Every conversation asked for, so that two that name each other, or a wrong answer, end the chain. */
@@ -313,7 +314,9 @@ async function readAll(s, picked, deps, at) {
             if (!closed) {
                 closed = true;
                 // the turn that is open now is on no page yet: close it, then ask again. Whether it is there now, that page says.
-                if (about.closed === false && session !== null && (await (deps.close ?? closeLastTurn)({ ...ctx, cwd: at.cwd }, session, CLOSE_LIMIT_MS, s.sleep)))
+                if (about.closed === false && session !== null)
+                    tried = await (deps.close ?? closeLastTurn)({ ...ctx, cwd: at.cwd }, session, CLOSE_LIMIT_MS, s.sleep);
+                if (tried !== false)
                     continue;
             }
             pages.push(page.doc);
@@ -321,7 +324,7 @@ async function readAll(s, picked, deps, at) {
         }
         const recorded = recordedFrom(pages).reverse();
         const about = obj(pages.filter((page) => obj(page.conversation).conversation_id === recorded.at(-1).conversation).at(-1).conversation);
-        return { recorded, earlier: gone ? null : recorded[0].continuedFrom, last: about.closed === false ? "missing" : "here", from: str(about.agent) ?? "", repo: str(about.repo) };
+        return { recorded, earlier: gone ? null : recorded[0].continuedFrom, last: about.closed !== false ? "here" : tried === "local" ? "local" : "missing", from: str(about.agent) ?? "", repo: str(about.repo) };
     }
     finally {
         unhook();

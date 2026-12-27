@@ -16,6 +16,7 @@ import { machineCapture } from "../machine_state.js";
 import { terminalSafe } from "../printable.js";
 import { paint, renderErrorBlock, tildePath, wrap } from "../term.js";
 import { canAsk } from "../terminal.js";
+import { lastSendOnMachine } from "../state.js";
 import { writeLines } from "./context.js";
 export function startTools(ctx, deps, named, agentFlag, setUp) {
     if (deps === undefined)
@@ -227,7 +228,8 @@ export function nextStep(ctx, run) {
     if (machineCapture(ctx.home).kind !== "on")
         return null;
     const reader = run.gained.find(recallsOwnWork);
-    if (run.setUp)
+    // Not set up can also be a computer whose choice was deleted, at the switch to local mode for one. What it had uploaded is in the account all the same.
+    if (run.setUp || lastSendOnMachine(ctx.home) !== null)
         return reader === undefined ? null : HISTORY_TOOLS.startThenRecall(AGENT_NAMES[reader]);
     if (reader !== undefined)
         return HISTORY_TOOLS.nothingYetStart(AGENT_NAMES[reader]);

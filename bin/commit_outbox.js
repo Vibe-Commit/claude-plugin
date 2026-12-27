@@ -13,11 +13,11 @@
  * ⛔ **KEYED TAGS ARE THE MOST A RECORD HOLDS** — no message, no author, no diff text, no unkeyed hash. It rests here for at most 14 days
  * (`exp`). `off` and a revocation clear it. The records of another account stay until their own expiry and are never sent with this account's credential.
  */
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { withMachineLock } from "./machine_lock.js";
-import { cloudFile, hasModeFile, machineDir, switchesToCloud } from "./mode.js";
+import { cloudFile, hasModeFile, machineDir, usesLocalRoot } from "./mode.js";
 import { commitObservedPath, commitOutboxDir, OUTBOX, outboxRoot, stateDir } from "./paths.js";
 export const OUTBOX_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 /** The most records one account's outbox holds; over it a new record is not written. */
@@ -36,6 +36,10 @@ function fileCount(dir) {
         return 0;
     }
 }
+/** Where commits wait for this mode's uploader. On a computer that has been in local mode also where an older client writes them, and some may be left to move (`hideOutbox`). */
+const placesOf = (home) => [outboxRoot(home), ...(hasModeFile(home) ? [join(machineDir(home), "state", OUTBOX)] : [])];
+/** What `off` and a revocation clear. ⛔ In local mode only its own: the same repository can have commits that wait for the cloud. */
+const clearedAt = (home) => (usesLocalRoot(home) ? [outboxRoot(home)] : placesOf(home));
 /** Every file of EVERY identity in these outboxes. */
 function* filesIn(roots) {
     for (const root of roots) {
@@ -57,7 +61,7 @@ function namesIn(dir) {
  * expired records frees itself and an identity nobody reads again does not keep its files past the promise. On a computer that has been in local mode also where
  * an older client writes them: nobody sends those (`hideOutbox`). Never throws.
  */
-export function purgeExpired(home, nowMs, roots = [outboxRoot(home), ...(hasModeFile(home) ? [join(machineDir(home), "state", OUTBOX)] : [])]) {
+export function purgeExpired(home, nowMs, roots = placesOf(home)) {
     let removed = 0;
     for (const { root, identity, name } of filesIn(roots)) {
         const path = join(root, identity, name);
@@ -74,23 +78,39 @@ export function purgeExpired(home, nowMs, roots = [outboxRoot(home), ...(hasMode
     return removed;
 }
 /**
- * At the first switch to local mode: what waits goes where an older client doesn't look (`outboxRoot`), each file as it is, its age too. ⛔ Only at the first. This
- * client has written there since, so what lies in the old place later is an older one's, which can have noted it in local mode. Never throws.
+ * At the first switch to local mode: what waits goes where an older client doesn't look (`outboxRoot`), each file as it is, its age too. ⛔ Only what was there at
+ * that moment. This client has written there since, so what lies in the old place later is an older one's, which can have noted it in local mode. It stays and
+ * goes by its 14 days. False: something couldn't be moved, and is still to be (`moveOwedOutbox`). Never throws.
  */
-export function hideOutbox(home) {
-    if (switchesToCloud(home).length > 0)
-        return;
+export function hideOutbox(home, upToMs) {
     const state = join(machineDir(home), "state");
-    for (const { root, identity, name } of filesIn([join(state, OUTBOX)])) {
+    let isDone = true;
+    const isGone = (error) => ["ENOENT", "ENOTDIR"].includes(error.code ?? "");
+    const names = (dir) => {
         try {
-            const dir = join(state, cloudFile(OUTBOX), identity);
-            mkdirSync(dir, { recursive: true, mode: 0o700 });
-            renameSync(join(root, identity, name), join(dir, name));
+            return readdirSync(dir);
         }
-        catch {
-            // It stays where it was, and goes by its 14 days.
+        catch (error) {
+            isDone &&= isGone(error);
+            return [];
+        }
+    };
+    for (const identity of names(join(state, OUTBOX))) {
+        for (const name of names(join(state, OUTBOX, identity))) {
+            const path = join(state, OUTBOX, identity, name);
+            try {
+                if (statSync(path).mtimeMs > upToMs)
+                    continue;
+                const dir = join(state, cloudFile(OUTBOX), identity);
+                mkdirSync(dir, { recursive: true, mode: 0o700 });
+                renameSync(path, join(dir, name));
+            }
+            catch (error) {
+                isDone &&= isGone(error) && !existsSync(path);
+            }
         }
     }
+    return isDone;
 }
 /**
  * In local mode nobody sends what still waits for the cloud, so nobody would delete it either. Its files go by the same 14 days, by their age alone: none is
@@ -408,27 +428,20 @@ export function removeObservations(paths) {
  */
 export function clearOutboxFor(home, repo, keep = new Set(), onlyIdentity) {
     let removed = 0;
-    try {
-        const root = outboxRoot(home);
-        for (const identity of onlyIdentity === undefined ? readdirSync(root) : [onlyIdentity]) {
-            const dir = join(root, identity);
-            for (const name of readdirSync(dir)) {
-                const path = join(dir, name);
-                try {
-                    const of = readHeader(path, name.slice(0, -5)).repo;
-                    if (repo.endsWith("/") ? of.startsWith(repo) && !keep.has(of) : of === repo) {
-                        rmSync(path, { force: true });
-                        removed += 1;
-                    }
-                }
-                catch {
-                    // not a record
-                }
+    for (const { root, identity, name } of filesIn(clearedAt(home))) {
+        if (onlyIdentity !== undefined && identity !== onlyIdentity)
+            continue;
+        const path = join(root, identity, name);
+        try {
+            const of = readHeader(path, name.slice(0, -5)).repo;
+            if (repo.endsWith("/") ? of.startsWith(repo) && !keep.has(of) : of === repo) {
+                rmSync(path, { force: true });
+                removed += 1;
             }
         }
-    }
-    catch {
-        // no outbox
+        catch {
+            // not a record
+        }
     }
     forgetObserved(home, repo, keep, onlyIdentity);
     return removed;
@@ -448,27 +461,19 @@ export function clearOutboxWhere(home, identity, uncovered) {
         }
         return gone;
     };
-    try {
-        const dir = dirOf(home, identity);
-        if (dir !== null) {
-            for (const name of readdirSync(dir)) {
-                if (!name.endsWith(".json"))
-                    continue;
-                const path = join(dir, name);
-                try {
-                    if (judge(readHeader(path, name.slice(0, -5)).repo)) {
-                        rmSync(path, { force: true });
-                        removed += 1;
-                    }
-                }
-                catch {
-                    // not a record
-                }
+    for (const { root, identity: whose, name } of filesIn(clearedAt(home))) {
+        if (whose !== identity || !name.endsWith(".json"))
+            continue;
+        const path = join(root, whose, name);
+        try {
+            if (judge(readHeader(path, name.slice(0, -5)).repo)) {
+                rmSync(path, { force: true });
+                removed += 1;
             }
         }
-    }
-    catch {
-        // no outbox
+        catch {
+            // not a record
+        }
     }
     dropObserved(home, identity, (e) => judge(e.repo));
     return removed;

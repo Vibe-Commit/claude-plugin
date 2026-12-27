@@ -31,6 +31,7 @@ import { LABEL_GUTTER, WRAP_COLUMNS, glyph, labelled, paint, tildePath, truncate
 import { writeFailure, writeLines } from "./context.js";
 import { readAccountView } from "../grants_verb.js";
 import { revokeThisMachine } from "./status_account.js";
+import { heldSessionLines, heldSessions } from "../held_sessions.js";
 import { oldSignInLines } from "../old_sign_in.js";
 import { setupState } from "../setup_state.js";
 import { agentConfigWarnLines, agentOwnWayLines, hookStateLines, setupUnfinished, setupUnfinishedJson, setupUnfinishedLines } from "./status_hooks.js";
@@ -143,6 +144,7 @@ local = null) {
     const last = lastSendOnMachine(ctx.home);
     const nowMs = ctx.now().getTime();
     const upload = uploaderView(ctx.home, ctx.env, nowMs);
+    const held = argv.includes("--json") ? heldSessions(ctx.home, ctx.env, ctx.now().getTime()) : 0;
     const writtenOff = writtenOffOnMachine(ctx.home);
     if (argv.includes("--json")) {
         if (load.kind !== "ok" && load.kind !== "absent") {
@@ -167,6 +169,8 @@ local = null) {
             grants_unreadable: capture.kind === "unreadable",
             // U7 (plan §3.8): the background uploader. ⛔ A contract change, recorded in `json-read-verbs.test.ts`.
             uploader: uploaderJson(upload),
+            // Only when there is something to say: the key set is a pinned contract.
+            ...(held > 0 ? { held_since_local_mode: held } : {}),
             // Slice 2 (S4): the last synced account state (`null` before the first sync); what it grants that this machine has not
             // named (an owner as `owner/`); the changes queued for it; and how many of those the server refused in this run.
             account: view === null || view.account === null
@@ -234,7 +238,7 @@ local = null) {
         lines.push("", ...wrap(STATUS.writtenOff(writtenOff.bytes, writtenOff.sessions), 2));
     if (capture.kind === "on")
         lines.push(...agentOwnWayLines(ctx));
-    lines.push(...account, ...oldSignInLines(ctx));
+    lines.push(...account, ...heldSessionLines(ctx), ...oldSignInLines(ctx));
     const pairs = [
         [STATUS.changeLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)],
         ...(capture.kind === "on" ? [[STATUS.turnOffInside, channelCommand(ctx.env, ctx.selfPath, COMMANDS.off)]] : []),

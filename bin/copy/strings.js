@@ -1418,6 +1418,8 @@ export const BACKFILL = {
     fileGone: "the file is gone",
     /** `vibecommit erase`: nothing of it comes back. */
     erased: "erased by you",
+    /** `off --local --delete` while the run was going. */
+    deletedHere: "deleted from local mode",
     /** `vibecommit off` (or a grant removed) while the run was going: the rest of that repo is not sent. */
     turnedOff: "turned off while this ran",
     outsideAgentFolder: "not in the agent's session folder",
@@ -1825,6 +1827,9 @@ export const WHY = {
     turns: (window) => (window.includes("-") ? `turns ${window}` : `turn ${window}`),
     committedIn: (turn) => `committed in turn ${turn}`,
     committingTurnPending: "the committing turn isn't recorded yet",
+    /** The same, right under a session's title: that is its first prompt, and reads like the reason for the commit. */
+    onlyTheTitle: "The line above is only the session's title. The turn this commit was made in isn't recorded yet.",
+    askedBefore: "The prompts below are from before that turn.",
     pullRequest: (number) => `PR #${number}`,
     turnLabel: (turn) => `turn ${turn}`,
     askPending: "not recorded yet",
@@ -2324,6 +2329,10 @@ export const FINALIZE = {
     staysLocalFix: "To upload all of it and close it anyway",
     severalRecent: "More than one session in this repository is recent.",
     severalRecentFix: "Name one:",
+    /** ⛔ No command and no ID: an agent would run it, and a session that is named is uploaded whole. */
+    severalStayLocal: (count) => count === 1
+        ? "1 session isn't named here, because part of it may be from local mode and nobody has typed a new prompt in it since."
+        : `${count} sessions aren't named here, because parts of them may be from local mode and nobody has typed a new prompt in them since.`,
     // DRAFT copy (CLI UX PR-B): the several-sessions block when stdout is not a terminal (round prb1 #1, ENG-31). Not in the plan's screens.
     outputNotTerminalWhat: "This output isn't a terminal, so the sessions can't be listed to choose from.",
     outputNotTerminalWhy: "The list would be written where nobody can read it.",

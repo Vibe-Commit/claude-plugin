@@ -33,7 +33,7 @@ export const ERROR_CODES = {
     NOT_A_REPO: { summary: "The command was run outside a git work tree." },
     NOT_CONNECTED: { summary: "This repository is not allowed to be captured." },
     NO_CREDENTIAL: { summary: "This machine has no ingest credential." },
-    MODE_FILE_UNUSABLE: { summary: "The file that says whether this computer is in local mode is damaged, or other users can change it." },
+    MODE_FILE_UNUSABLE: { summary: "The file that says whether this computer is in local mode is missing or damaged, or other users can change it." },
     LOCAL_PACKAGE_UNUSABLE: { summary: "The package that keeps sessions on this computer is missing or does not work." },
     STATE_FOLDER_UNWRITABLE: { summary: "VibeCommit cannot write to its own folder." },
     GRANTS_UNREADABLE: { summary: "The grants file exists but cannot be read, so capture is stopped." },

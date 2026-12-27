@@ -23,6 +23,8 @@ export const RESUME = {
     opening: "Opening it.",
     command: (command) => `    ${command}`,
     toOpen: (command) => `To open it, run: ${command}`,
+    /** ⛔ No command: an agent would run it, and that uploads. */
+    lastTurnLocal: "The newest part of this session is missing. Some of it may be from local mode, so it wasn't uploaded.",
     lastTurnMissing: "The session's last turn was still open and could not be recorded yet, so it is missing.",
     turnsMissing: (turns) => `Not in the record, so missing here: ${turns}.`,
     otherRepository: (from, here) => `This session is from ${from}. What comes next is recorded in ${here}.`,
@@ -59,6 +61,7 @@ export const RESUME = {
     turnsNotLoaded: (conversation, to) => `Turns 1 to ${to} of conversation:${conversation} are too long to load, all or in part. VibeCommit's resume_session tool can read them.`,
     callsCut: (conversation, n) => `${n} tool call${n === 1 ? "" : "s"} of conversation:${conversation} ${n === 1 ? "has" : "have"} no output here, or ${n === 1 ? "is" : "are"} left out, for lack of room. VibeCommit's resume_session tool can read ${n === 1 ? "it" : "them"}.`,
     earlierNotLoaded: (conversation) => `It goes on from conversation:${conversation}, which is not loaded. VibeCommit's resume_session tool can read it.`,
+    newestPartNotHere: (conversation) => `The newest part of conversation:${conversation} was not uploaded, so it is not here.`,
     lastTurnNotHere: (conversation) => `The newest turn of conversation:${conversation} was still open, so it is not here.`,
     turnNotHere: (turn, reason) => `[Turn ${turn} is not here: ${reason}]`,
     leftOut: (what) => `[Not carried over: ${what}]`,

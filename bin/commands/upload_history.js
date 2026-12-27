@@ -14,7 +14,7 @@ import { HISTORY } from "../copy/history.js";
 import { LOCAL } from "../copy/local.js";
 import { loadCredential } from "../credential.js";
 import { isErased } from "../erased_list.js";
-import { agreedTo, claimMove, copyName, covers, isSettled, isStillAsked, isUpto, mayWait, moveWaits, noteDone, openPlan, readDone, readNow, readPlan, saveCounted, saveNow, savePlan, stopPlan, troubleSince } from "../history_state.js";
+import { historyView, agreedTo, claimMove, copyName, covers, isSettled, isStillAsked, isUpto, mayWait, moveWaits, noteDone, openPlan, readDone, readNow, readPlan, saveCounted, saveNow, savePlan, stopPlan, troubleSince } from "../history_state.js";
 import { queueCommits, withPaths } from "../history_lines.js";
 import { agentEnds, asker, cloudName, endOf, historyAccount, isChosen, listSessions, localExport, saveMoved } from "../history_moves.js";
 import { uploadCopy, withLabels } from "../history_upload.js";
@@ -190,6 +190,7 @@ export async function historyLines(ctx, view) {
     const row = view.running ? HISTORY.running(done, view.of) : view.finished && done >= view.of ? HISTORY.moved(view.moved) : null;
     const notes = [
         ...(row === null ? [HISTORY.stopped(done, view.of, goOn)] : []),
+        ...(view.running && view.waits && done < view.of ? [HISTORY.waits] : []),
         ...(view.there > 0 ? [HISTORY.there(view.there)] : []),
         ...(view.left > 0 ? [HISTORY.left(view.left)] : []),
     ];
@@ -249,9 +250,9 @@ async function movePlan(home, env, plan, now, selfPath) {
         const quietIn = (one) => Math.max(0, lastMs(one) + SESSION_LIVE_WINDOW_MS - now());
         const sessions = listed.sessions.sort((a, b) => quietIn(a) - quietIn(b) || lastMs(b) - lastMs(a));
         // What was erased since is no part of it any more.
-        const count = (finished) => {
+        const count = (finished, waits = false) => {
             const here = new Set(sessions.flatMap((one) => (isErased(home, one.session_id) ? [] : reposOf(one).map((repo) => copyName({ id: one.session_id, repo })))));
-            saveCounted(home, plan.sessions.filter((one) => here.has(copyName(one))).length, finished);
+            saveCounted(home, plan.sessions.filter((one) => here.has(copyName(one))).length, finished, waits);
         };
         goOn();
         count(false);
@@ -261,9 +262,15 @@ async function movePlan(home, env, plan, now, selfPath) {
                 continue;
             if (wentOn(session))
                 continue;
-            if (quietIn(session) > 0)
+            const waits = quietIn(session) > 0;
+            if (waits) {
+                count(false, true);
                 await sleep(quietIn(session));
+            }
             goOn();
+            // ⛔ After a yes for more, what stands there is that answer's.
+            if (waits && historyView(home)?.waits === true)
+                count(false);
             if (isErased(home, id))
                 continue;
             const found = await localExport(home, id).catch(() => ({ kind: "busy" }));
