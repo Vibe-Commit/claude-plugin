@@ -50,6 +50,7 @@ import { BACKOFF_FIRST_MS, BACKOFF_MAX_MS, backoffMs } from "../policy.js";
 import { isStoppedForDelete, looksAtLocal, modeAt, modeChanged, readMode } from "../mode.js";
 import { ingestUrl } from "../post.js";
 import { scaledMs, setTimerScaleFromEnv } from "../timer_scale.js";
+import { moveOwedOutbox } from "../to_local.js";
 import { replayStep, REQUEST_TIMEOUT_MS } from "../replay.js";
 export { BACKOFF_FIRST_MS, BACKOFF_MAX_MS, backoffMs };
 /** Pacing (D9): sleep after a step that made requests. The constants and `unboundedPaceMs` live in `hooks/entry.ts`, beside the loops that must honour them. */
@@ -124,6 +125,7 @@ export async function runUploadWorker(opts) {
         ...(opts.selfPath === undefined ? {} : { selfPath: opts.selfPath }),
     };
     const startedAt = now();
+    moveOwedOutbox(opts.home);
     // Local expiry for EVERY identity runs when a worker starts: an account nobody signs in to again does not keep its records past 14 days.
     purgeExpired(opts.home, startedAt);
     purgeObservedExpired(opts.home, startedAt);

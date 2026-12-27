@@ -59,6 +59,7 @@ import { historyLines } from "./upload_history.js";
 import { localView } from "./status_local.js";
 import { stoppedSyncReason } from "./sync_reason.js";
 import { agentConfigWarnLines, agentOwnWayLines, hookStateLines, setupUnfinished, setupUnfinishedJson, setupUnfinishedLines } from "./status_hooks.js";
+import { heldSessionLines, heldSessions } from "../held_sessions.js";
 import { oldSignInLines } from "../old_sign_in.js";
 import { setupState } from "../setup_state.js";
 import { syncForVerb } from "../grants_verb.js";
@@ -259,6 +260,7 @@ local = null) {
     }
     // U7 (plan §3.8): the background uploader, machine-wide, computed from firing logs against ledgers and the worker's lock, never from its own claim.
     const upload = uploaderView(ctx.home, ctx.env, ctx.now().getTime());
+    const held = argv.includes("--json") ? heldSessions(ctx.home, ctx.env, ctx.now().getTime()) : 0;
     lines.push(...uploaderRows(upload, ctx.now().getTime(), ROW_INDENT, local !== null));
     lines.push(...(local === null ? [labelled(ROW_INDENT, STATUS.dashboardLabel, paint(ctx.colour, "accent", URLS.dashboard))] : local.rows));
     // F6: the account rows, after the repo's own rows, only when there is something to say.
@@ -295,6 +297,8 @@ local = null) {
             // U7 (plan §3.8). Always an object; `sessions_checked` is the denominator, so an empty scan cannot read as clean. ⛔ A contract change,
             // recorded in `json-read-verbs.test.ts`.
             uploader: uploaderJson(upload),
+            // Only when there is something to say: the key set is a pinned contract.
+            ...(held > 0 ? { held_since_local_mode: held } : {}),
             ...(local === null ? { dashboard: URLS.dashboard } : { local: local.json }),
             // `CR-216/U3`. A SOURCE NAME, never the credential — `IngestCredential.source`
             // is documented safe to log for exactly this. `null` is "no credential",
@@ -446,7 +450,7 @@ local = null) {
     lines.push(...agentConfigWarnLines(ctx));
     if (on)
         lines.push(...agentOwnWayLines(ctx));
-    lines.push(...account, ...oldSignInLines(ctx));
+    lines.push(...account, ...heldSessionLines(ctx), ...oldSignInLines(ctx));
     lines.push("", ...actionLines(ctx, on));
     writeLines(ctx.stdout, lines);
     return on ? EXIT.ok : EXIT.notConnected;

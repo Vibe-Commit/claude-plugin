@@ -22,7 +22,7 @@ import { isSettled, isUpto, mayWait, readDone, readNow, saveNow } from "./histor
 import { askConversation, uploadCopy, withLabels } from "./history_upload.js";
 import { endPackage } from "./local_package.js";
 import { withPaths } from "./history_lines.js";
-import { hasMoreInLocal, hasRestInLocal, isOlder, letSessionGo, localEnd, wasLocals } from "./locals_first.js";
+import { hasMoreInLocal, hasRestInLocal, isDeletedFromLocal, isFromLocal, isOlder, letSessionGo, localEnd } from "./locals_first.js";
 import { normalizeSlug } from "./consent.js";
 import { deleteDue, modeChanged, switchesToCloud, wasLocalAt, wasLocalOnce } from "./mode.js";
 import { askedAgain } from "./open_turns.js";
@@ -33,7 +33,7 @@ import { overwriteSecretsInSpan } from "./secrets/overwrite.js";
 import { forgetCommits, prependSpool, WIRE_RUNGS } from "./spool.js";
 import { fileState, loadSessionState, saveSessionState, withFileState } from "./state.js";
 import { findSubagentTranscripts, standingNow } from "./session_targets.js";
-import { promptsIn, timesOf, typedFrom } from "./typed_prompts.js";
+import { promptsIn, recordedTo, timesOf, typedFrom } from "./typed_prompts.js";
 /** An agent whose records have no times: that it worked since says that somebody went on. An ending doesn't, unless its log has more. */
 const workedSince = (home, sessionId, hook, since) => hook.event !== SESSION_END_EVENT ||
     readFirings(home, sessionId).firings.some(({ firing }) => firing.at >= since && firing.at <= hook.at && canonicalHookEvent(dialectFor(firing.agent), firing.event) !== SESSION_END_EVENT);
@@ -53,7 +53,7 @@ function mayGo(r, hook) {
     if (wasLocalAt(home, hook.at))
         return [];
     // No switch is noted, or the clock was ahead at the last one: no hook's time says anything then.
-    if ((switches.at(-1) ?? Infinity) > Date.now() && wasLocals(home, sessionId))
+    if ((switches.at(-1) ?? Infinity) > Date.now() && isFromLocal(home, sessionId))
         return [];
     // From before local mode.
     if (since === undefined)
@@ -63,16 +63,20 @@ function mayGo(r, hook) {
     const end = localEnd(home, sessionId);
     const account = historyAccount(home, r.url, env, r.credential);
     const moved = end === null ? [] : readDone(home).filter((one) => one.id === sessionId && one.account === account && isSettled(one) && isUpto(one, end) && (one.agreedMs ?? 0) >= since).map(({ repo }) => normalizeSlug(cloudName(repo)));
+    // ⛔ What local mode recorded is known no more then, so the rest of a turn that went on there looks like the cloud's own.
+    const isDeleted = isDeletedFromLocal(home, sessionId);
     let wentOn = null;
     return r.targets.filter(({ ledgerKey: repoKey, slug }) => {
         const { sentOffset } = fileState(loadSessionState(home, { repoKey, sessionId }), "main");
         if (moved.includes(normalizeSlug(slug)))
             return true;
-        if (!hasRestInLocal(home, { repoKey, sessionId }, size) && !promptsIn(transcript, sentOffset > size ? 0 : sentOffset, hook.main, from, timeOf).before)
+        if (!hasRestInLocal(home, { repoKey, sessionId }, size) && !isDeleted && !promptsIn(transcript, sentOffset > size ? 0 : sentOffset, hook.main, from, timeOf).before)
             return true;
-        return (wentOn ??= timeOf === null ? workedSince(home, sessionId, hook, since) : promptsIn(transcript, 0, hook.main, from, timeOf).typed);
+        return (wentOn ??= timeOf === null ? workedSince(home, sessionId, hook, since) : promptsIn(transcript, 0, hook.main, from, timeOf, recordedTo(home, sessionId, size), hook.at).typed);
     });
 }
+/** Would something of it stay here, if a hook came for it now? For whoever is about to suggest that it be named. */
+export const staysHere = (r) => wasLocalOnce(r.home) && mayGo({ ...r, hook: null, timeoutMs: 0, heartbeat: () => true }, { at: Date.now(), event: SESSION_END_EVENT, main: statSync(r.transcript).size }).length < r.targets.length;
 /**
  * The session may go as far as a hook from before the last switch saw it (`isOlder`). ⛔ Not what is in that place now, when the agent wrote its file anew since: then
  * a record there is later than the hook. Nothing of such a file goes. Null: it's the session's own. Where an agent's records have no times, only the size is known.
@@ -168,7 +172,7 @@ export async function localPartFirst(r) {
     const { home, hook, sessionId } = r;
     if (!wasLocalOnce(home))
         return null;
-    const targets = hook === "named" ? r.targets : hook !== null ? mayGo(r, hook) : wasLocals(home, sessionId) ? [] : r.targets;
+    const targets = hook === "named" ? r.targets : hook !== null ? mayGo(r, hook) : isFromLocal(home, sessionId) ? [] : r.targets;
     const isOld = hook !== null && hook !== "named" && isOlder(home, hook.at);
     const only = isOld && targets.length > 0 ? letGoAsSeen(r, targets, hook) : null;
     const going = isOld && only === null ? [] : targets;

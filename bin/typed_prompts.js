@@ -8,7 +8,7 @@
  */
 import { statSync } from "node:fs";
 import { agentForTranscript, dialectFor } from "./agents/registry.js";
-import { wasLocals } from "./locals_first.js";
+import { isFromLocal, localEnd } from "./locals_first.js";
 import { switchesToCloud, wasLocalOnce } from "./mode.js";
 import { countsTowardCap, isWrittenAfter, isLocalCommand, promptBegins, recordsIn } from "./pending_bound.js";
 import { fileState, loadSessionState } from "./state.js";
@@ -71,6 +71,8 @@ function saidIn(record) {
 const AT_ONCE_MS = 1_000;
 /** So soon after its `dequeue` a prompt says that its turn began. Measured: 128 of 128 within 2 seconds, on a computer that wasn't slow. */
 const BEGINS_MS = 10_000;
+/** Two moments that belong together can be noted in the wrong order by this much. More than that says that a clock was ahead. */
+const ASIDE_MS = 1_000;
 /**
  * Claude Code's queue. ⛔ What is typed into a running turn gets the time when its own turn begins, so it can have been typed in local mode and say otherwise. When it
  * was typed, the record of its `enqueue` says, mostly without the text. So it goes by the order: `dequeue` takes the oldest out, and the prompt right after it is
@@ -98,19 +100,29 @@ class PromptQueue {
         }
         this.last = operation;
     }
-    /** When the prompt was typed whose own record says `at`. */
+    /** When the prompt was typed whose own record says `at`. Put in later than its turn began: by a clock that was ahead then, so nobody knows when, and it is from before. */
     typedAt(at) {
         this.taken = this.taken.filter((one) => at - one.at < BEGINS_MS);
-        return Math.min(at, this.taken.shift()?.typed ?? at);
+        const typed = this.taken.shift()?.typed ?? at;
+        return typed > at + ASIDE_MS ? -Infinity : Math.min(at, typed);
     }
 }
-/** The prompts that begin in `[from, to)`. Where records have no times, the file's own creation says it of all of them: one that is newer than the switch has nothing from before. */
-export function promptsIn(path, from, to, since, timeOf) {
+/**
+ * What local mode recorded was typed there, whatever its time says: a clock that was ahead makes it look later than the switch. ⛔ That only takes prompts away from
+ * the ones typed since. All of the file is read for it, because one that was typed ahead in local mode can begin its turn behind this. 0 where local mode recorded
+ * nothing, or the file was written anew since and is shorter.
+ */
+export function recordedTo(home, sessionId, size) {
+    const end = localEnd(home, sessionId) ?? 0;
+    return end <= size ? end : 0;
+}
+/** The prompts that begin in `[from, to)`. One before `recorded` wasn't typed since (`recordedTo`), nor one that says it was typed after `seenAt`, the moment somebody saw it: its clock was ahead. Where records have no times, the file's own creation says it of all of them: one that is newer than the switch has nothing from before. */
+export function promptsIn(path, from, to, since, timeOf, recorded = 0, seenAt = Infinity) {
     let [typed, before] = [false, false];
     const queue = new PromptQueue();
     try {
         const born = timeOf === null ? statSync(path).birthtimeMs : null;
-        for (const record of recordsIn(path, from, to, /"user|USER_INPUT|"queue-operation"/)) {
+        for (const { record, start } of recordsIn(path, from, to, /"user|USER_INPUT|"queue-operation"/)) {
             const said = saidIn(record);
             const own = timeOf === null ? born : timeOf(record);
             if (record.type === "queue-operation")
@@ -118,7 +130,7 @@ export function promptsIn(path, from, to, since, timeOf) {
             if (said === null)
                 continue;
             const at = own !== null && said.isTurn ? queue.typedAt(own) : own;
-            if (at === null || at < since)
+            if (at === null || at < since || at > seenAt + ASIDE_MS || start < recorded)
                 before = true;
             else if (said.isTyped)
                 typed = true;
@@ -137,8 +149,8 @@ const COPIED_MS = 2_000;
 export function typedFrom(home, transcript, since) {
     try {
         const [first] = recordsIn(transcript, 0, 1, /"forked_from_id"/);
-        const { forked_from_id: original, timestamp } = fields(first?.payload);
-        if (typeof original !== "string" || !wasLocals(home, original))
+        const { forked_from_id: original, timestamp } = fields(first?.record.payload);
+        if (typeof original !== "string" || !isFromLocal(home, original))
             return since;
         const made = Date.parse(String(timestamp));
         // ⛔ Not known when the copy was made: then nothing in it is known to be typed since.
@@ -164,7 +176,7 @@ export function isOwnRest(path, from, to, endedAt, timeOf) {
 export function isStillLocals(home, env, { sessionId, repoKey, transcript, size }) {
     if (!wasLocalOnce(home))
         return false;
-    if (wasLocals(home, sessionId))
+    if (isFromLocal(home, sessionId))
         return true;
     const { typed, before } = promptsIn(transcript, fileState(loadSessionState(home, { repoKey, sessionId }), "main").sentOffset, size, typedFrom(home, transcript, switchesToCloud(home).at(-1) ?? Infinity), timesOf(home, env, transcript));
     return before && !typed;

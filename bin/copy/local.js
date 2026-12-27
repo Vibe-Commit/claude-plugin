@@ -60,7 +60,10 @@ export const LOCAL = {
     deleteQuestion: "Delete it? [y/N] ",
     deleteDeclined: "Nothing was changed.",
     deleteDone: "Everything VibeCommit recorded on this computer is deleted.",
-    deleteKeepsList: "One file stays, ~/.vibecommit/erased-sessions: the IDs of the sessions you erased, so that they can't come back. It holds nothing else.",
+    /** Which of the two lists stay. Only IDs are in them. */
+    deleteKeepsErased: "One file stays, ~/.vibecommit/erased-sessions: the IDs of the sessions you erased, so that they can't come back. It holds nothing else.",
+    deleteKeepsDeleted: "One file stays, ~/.vibecommit/deleted-local-sessions: the IDs of the sessions this deletes, so that `backfill` doesn't upload them if you use an account later. It holds nothing else.",
+    deleteKeepsBoth: "Two files stay, and they hold only session IDs. ~/.vibecommit/erased-sessions: the ones you erased, so that they can't come back. ~/.vibecommit/deleted-local-sessions: the ones this deletes, so that `backfill` doesn't upload them if you use an account later.",
     deleteKeepsPlugin: (command) => `VibeCommit's Claude Code plugin stays, and does nothing now. To take it out: ${command}`,
     deleteNext: (again, toCloud) => `This computer stays in local mode and records nothing. To record here again: ${again}. To use the cloud: ${toCloud}`,
     deleteWaits: (when) => `Everything recorded on this computer is deleted when an agent or a VibeCommit command runs after ${when}. Until then nothing is recorded or shown.`,
@@ -77,9 +80,19 @@ export const LOCAL = {
     deleteMode: "local, stopped: what was recorded here is being deleted, see below",
     // --- old sessions ---
     readOldOption: "vibecommit connect --local --read-old-sessions",
-    oldFound: (count) => (count === 1 ? "1 earlier session in what you've chosen is still on this computer." : `${count} earlier sessions in what you've chosen are still on this computer.`),
-    oldQuestion: "Read them too, in the background? With them, `why` can answer for commits you already have. [Y/n] ",
-    oldLeft: (command) => `They weren't read. To read them, so that \`why\` can answer for commits you already have: ${command}`,
+    /** `outside`: the ones run from folders outside a repository. What they worked in is known only once they are read. */
+    oldFound: (inside, outside) => {
+        const above = outside === 1 ? "was started in a folder that isn't a repository. It's saved only if it" : "were started in folders that aren't repositories. They're saved only if they";
+        if (inside === 0)
+            return `${outside} earlier ${outside === 1 ? "session" : "sessions"} ${above} worked in what you've chosen.`;
+        const found = inside === 1 ? "1 earlier session in what you've chosen is still on this computer." : `${inside} earlier sessions in what you've chosen are still on this computer.`;
+        return outside === 0 ? found : `${found} ${outside} more ${above} worked in what you've chosen.`;
+    },
+    oldQuestion: (count) => {
+        const it = count === 1 ? "it" : "them";
+        return `Read ${it} too, in the background? With ${it}, \`why\` can answer for commits you already have. [Y/n] `;
+    },
+    oldLeft: (count, command) => `${count === 1 ? "It wasn't read. To read it" : "They weren't read. To read them"}, so that \`why\` can answer for commits you already have: ${command}`,
     oldLater: (command) => `Earlier sessions can't be read before that. Then run: ${command}`,
     readingStarted: (count, status) => `Reading ${count} earlier ${count === 1 ? "session" : "sessions"} in the background, newest first. \`${status}\` shows how far it is.`,
     readingAlready: (done, of, status) => `Earlier sessions are being ${of === 0 ? "looked for" : `read already: ${done} of ${of} are done`}. \`${status}\` shows how far it is.`,
@@ -95,13 +108,14 @@ export const LOCAL = {
     nowCloud: "This computer is in cloud mode now. What was recorded here stays in ~/.vibecommit/local.",
     // --- `why` ---
     noSession: (shas) => `No recorded session matches ${shas}.`,
-    neverRead: (command) => `Sessions from before VibeCommit was set up haven't been read. To read them: ${command}`,
+    /** ⛔ After the way back to the cloud there is no command (null), here and in `notAllRead`: `backfill` uploads them then, and an agent that runs it isn't asked. */
+    neverRead: (command) => command === null ? "Sessions from before VibeCommit was set up weren't read in local mode." : `Sessions from before VibeCommit was set up haven't been read. To read them: ${command}`,
     olderThanOldest: (shas, date) => `Older than the oldest session read here${date === null ? "" : ` (${date})`}: ${shas}.`,
     madeOnGithub: (shas) => `Made on GitHub, and no single branch here has the same change: ${shas}.`,
     githubLater: (shas) => `Made on GitHub, and not compared with the commits here yet: ${shas}. Ask again to go on.`,
     twoSessions: (shas) => `More than one session fits, so none is shown: ${shas}.`,
     stillReading: (shas, done, of) => `Earlier sessions are still being read (${done} of ${of}), so there's no answer yet for ${shas}. Ask again later.`,
-    notAllRead: (shas, command) => `Not every earlier session has been read, so ${shas} may be in one that's left. To go on reading: ${command}`,
+    notAllRead: (shas, command) => command === null ? `Not every earlier session was read in local mode, so ${shas} may be in one that's left.` : `Not every earlier session has been read, so ${shas} may be in one that's left. To go on reading: ${command}`,
     /** `of`: how many commits went into it. Fewer of them are named when only some changed the file. */
     sameChange: (sha, sources, of) => {
         const names = `${sources.slice(0, 3).join(", ")}${sources.length > 3 ? ", …" : ""}`;
@@ -135,7 +149,7 @@ export const LOCAL = {
     fixes: (fault) => fault === "missing" || fault === "node-missing" ? [LOCAL.updateCommand, LOCAL.connectCommand] : [LOCAL.updateCommand],
     fixLabel: "To fix it",
     modeFileWhat: "~/.vibecommit/mode.json can't be used, so VibeCommit makes no requests and saves nothing.",
-    modeFileWhy: "That file says whether this computer records to the cloud or only to itself. It's damaged, or other users of this computer can change it.",
+    modeFileWhy: "That file says whether this computer records to the cloud or only to itself. It's missing or damaged, or other users of this computer can change it.",
     modeFileFix: "Say which one it is:",
     modeFixes: ["vibecommit connect --local", "vibecommit connect --cloud"],
     noAnswerWhat: "VibeCommit's local package gave no answer.",

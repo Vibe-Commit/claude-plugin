@@ -271,7 +271,8 @@ async function offerOldSessions(ctx, options, scanned, first) {
     const asked = options.readOldSessions === true;
     if (!asked && (options.noBackfill === true || (options.mode !== "local" && !first)))
         return;
-    const { count, again, notes } = leftToRead(ctx, () => scanned);
+    const { count, outside, again, notes } = leftToRead(ctx, () => scanned);
+    const found = LOCAL.oldFound(count - outside, outside);
     const say = (lines) => writeLines(ctx.stdout, lines.length === 0 ? [] : ["", ...lines.flatMap((line) => wrap(line, 2))]);
     if (count === 0) {
         if (asked && again)
@@ -284,12 +285,12 @@ async function offerOldSessions(ctx, options, scanned, first) {
         startAndSay(ctx, count);
         return say(notes);
     }
-    const later = LOCAL.oldLeft(here(ctx, LOCAL.readOldOption));
+    const later = LOCAL.oldLeft(count, here(ctx, LOCAL.readOldOption));
     if (!canAsk(ctx))
-        return say([`${LOCAL.oldFound(count)} ${later}`, ...notes]);
-    say([LOCAL.oldFound(count), ...notes]);
+        return say([`${found} ${later}`, ...notes]);
+    say([found, ...notes]);
     // Ctrl+C here is a no: the mode is on, and what is recorded is chosen.
-    const answer = await ctx.ask(`  ${LOCAL.oldQuestion}`).catch(() => "n");
+    const answer = await ctx.ask(`  ${LOCAL.oldQuestion(count)}`).catch(() => "n");
     if (/^\s*(y(es)?)?\s*$/i.test(answer))
         startAndSay(ctx, count);
     else

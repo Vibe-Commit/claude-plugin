@@ -24,6 +24,18 @@ export function modePath(home) {
 }
 /** Anybody else who may write here could name a program of theirs as the local package. */
 const OTHERS_MAY_WRITE = 0o022;
+/**
+ * Was there a mode file? A folder in the place of each sign-in file says so: only the switch to local mode puts both there (`to_local.ts`). ⛔ Without this, a sign-in could be
+ * saved again under the name an older client knows, and nobody would know any more that something was typed in local mode.
+ */
+function isMissing(home) {
+    try {
+        return SIGN_IN_FILES.every((name) => lstatSync(join(machineDir(home), name), { throwIfNoEntry: false })?.isDirectory() === true);
+    }
+    catch {
+        return false;
+    }
+}
 export function readMode(home) {
     const path = modePath(home);
     try {
@@ -33,10 +45,12 @@ export function readMode(home) {
     }
     catch (error) {
         const code = error.code;
-        return code === "ENOENT" || code === "ENOTDIR" ? { kind: "none" } : { kind: "unreadable", closed: true };
+        if (code !== "ENOENT" && code !== "ENOTDIR")
+            return { kind: "unreadable", closed: true };
+        return isMissing(home) ? { kind: "unreadable", closed: false } : { kind: "none" };
     }
     try {
-        const { mode, program, node, unfinished, deleteDueMs, toCloudMs, toLocalMs } = JSON.parse(readFileSync(path, "utf8"));
+        const { mode, program, node, unfinished, deleteDueMs, toCloudMs, toLocalMs, outboxOwedMs } = JSON.parse(readFileSync(path, "utf8"));
         if (mode !== "cloud" && mode !== "local")
             return { kind: "unreadable", closed: false };
         return {
@@ -49,6 +63,7 @@ export function readMode(home) {
                 ...(typeof deleteDueMs === "number" ? { deleteDueMs } : {}),
                 ...(Array.isArray(toCloudMs) ? { toCloudMs: toCloudMs.filter((at) => typeof at === "number") } : {}),
                 ...(Array.isArray(toLocalMs) ? { toLocalMs: toLocalMs.filter((at) => typeof at === "number") } : {}),
+                ...(typeof outboxOwedMs === "number" ? { outboxOwedMs } : {}),
             },
         };
     }

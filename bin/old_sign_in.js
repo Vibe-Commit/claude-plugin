@@ -4,6 +4,7 @@
  * one under the names it knows, and then upload what local mode recorded.
  *
  * ⛔ This client never uses that one: it was made for another copy, and maybe for another account. `status` says that it is there, and `connect` and `auth` delete it.
+ * No hook does, and `status` only looks: the README names the way back to an older version, and whoever took it would be signed out at every turn.
  */
 import { rmSync } from "node:fs";
 import { join } from "node:path";

@@ -58,4 +58,11 @@ export function shortDate(ms, nowMs) {
         ? day
         : `${day} ${d.getUTCFullYear()}`;
 }
+/** A moment to come, by this computer's own clock: `23:51`, `00:20 tomorrow`, and after that with its date: `14 Jan 2031, 23:51`. Never too early: a minute that has begun is over. */
+export function clockAfter(ms, nowMs) {
+    const [at, now] = [new Date(Math.ceil(ms / MINUTE_MS) * MINUTE_MS), new Date(nowMs)];
+    const time = [at.getHours(), at.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":");
+    const isIn = (days) => at.toDateString() === new Date(now.getFullYear(), now.getMonth(), now.getDate() + days).toDateString();
+    return isIn(0) ? time : isIn(1) ? `${time} tomorrow` : `${shortDate(at.getTime() - at.getTimezoneOffset() * MINUTE_MS, nowMs)}, ${time}`;
+}
 //# sourceMappingURL=time.js.map

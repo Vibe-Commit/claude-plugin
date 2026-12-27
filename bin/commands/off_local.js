@@ -6,8 +6,8 @@ import { existsSync } from "node:fs";
 import { runningAgent } from "../agents/registry.js";
 import { inPlugin } from "../client_copies.js";
 import { LOCAL } from "../copy/local.js";
-import { behindLinks, deleteLocalRecord, hasLocalRecord, markForDelete } from "../delete_local.js";
-import { erasedPath } from "../erased_list.js";
+import { behindLinks, deleteLocalRecord, hasLocalRecord, hasSessions, markForDelete } from "../delete_local.js";
+import { deletedPath, erasedPath } from "../erased_list.js";
 import { EXIT } from "../exit.js";
 import { noteHookClones } from "../hook_clones.js";
 import { channelCommand } from "../install.js";
@@ -37,6 +37,11 @@ export const waitingLines = (ctx, dueMs) => [
     "",
     ...wrap(LOCAL.deleteCancel(channelCommand(ctx.env, ctx.selfPath, LOCAL.cancelDeleteCommand)), 2),
 ];
+/** The lists of IDs that are there after the delete. */
+function keptLists(home) {
+    const [erased, deleted] = [existsSync(erasedPath(home)), existsSync(deletedPath(home)) || hasSessions(home)];
+    return erased || deleted ? [erased && deleted ? LOCAL.deleteKeepsBoth : erased ? LOCAL.deleteKeepsErased : LOCAL.deleteKeepsDeleted] : [];
+}
 export async function offLocalDelete(ctx, argv, deps) {
     if (!argv.includes("--local") || !argv.includes("--delete") || argv.some((arg) => !arg.startsWith("-"))) {
         writeLines(ctx.stderr, wrap(LOCAL.deleteUsage(channelCommand(ctx.env, ctx.selfPath, LOCAL.deleteCommand)), 2));
@@ -71,7 +76,7 @@ export async function offLocalDelete(ctx, argv, deps) {
     const now = ctx.now().getTime();
     markForDelete(ctx.home, atOnce ? now : now + DAY_MS);
     const stays = [
-        ...(existsSync(erasedPath(ctx.home)) ? [LOCAL.deleteKeepsList] : []),
+        ...keptLists(ctx.home),
         ...(here ? inPlugin(ctx).map(({ id }) => LOCAL.deleteKeepsPlugin(`claude plugin uninstall ${id}`)) : []),
     ];
     if (!atOnce) {

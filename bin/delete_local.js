@@ -4,19 +4,22 @@
  * The mode file holds when it is due (`deleteDueMs`), so every process sees it at its start and before each request. From then on nothing is recorded or shown.
  * The first process that starts after that moment does the deleting, a hook as well as a command. A stop in the middle leaves the mark, and the next one goes on.
  *
- * What stays is the mode, and the list of erased sessions: IDs only, so that nothing of them can come back.
+ * What stays is the mode, and two lists of IDs: the erased sessions, of which nothing can come back, and the ones deleted here, which nothing uploads by itself.
  */
 import { existsSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { removeAgentHooks } from "./agent_install.js";
 import { readAllowList } from "./consent.js";
+import { changeErased, deletedPath } from "./erased_list.js";
 import { hookClones } from "./hook_clones.js";
 import { removeCaptureHooks } from "./install.js";
 import { deleteDue, looksAtLocal, machineDir, modeAt } from "./mode.js";
 import { changeMode } from "./mode_switch.js";
 import { endWorkers } from "./our_workers.js";
+import { targetsDirIn } from "./paths.js";
 import { clearResumeFolder, loadFoldersBehindLink } from "./resume/load.js";
 import { listTargetRecords } from "./session_targets.js";
+const FIRINGS = ".firings.jsonl";
 const localRoot = (home) => join(machineDir(home), "local");
 /** Is there anything to delete? */
 export const hasLocalRecord = (home) => existsSync(localRoot(home));
@@ -56,6 +59,22 @@ function clonesOf(home) {
     // A clone's key is its git folder; git finds the hooks from there too.
     return [...new Set([...hookClones(home), ...seen, ...Object.keys(readAllowList(home))])];
 }
+/** Whose records they are: what local mode saved, and what still waits to be saved. By the client's own files, so it holds without the package too. */
+function sessionsIn(state) {
+    const sessions = join(state, "sessions");
+    const saved = existsSync(sessions) ? readdirSync(sessions, { withFileTypes: true }).flatMap((folder) => (folder.isDirectory() ? readdirSync(join(sessions, folder.name)) : [])) : [];
+    const waiting = existsSync(targetsDirIn(state)) ? readdirSync(targetsDirIn(state)) : [];
+    return [...saved.filter((name) => name.endsWith(".json")).map((name) => name.slice(0, -".json".length)), ...waiting.filter((name) => name.endsWith(FIRINGS)).map((name) => name.slice(0, -FIRINGS.length))];
+}
+/** Will the delete note any? A folder that can't be read says yes: then the delete itself says what is wrong. */
+export function hasSessions(home) {
+    try {
+        return sessionsIn(join(localRoot(home), "state")).length > 0;
+    }
+    catch {
+        return true;
+    }
+}
 /** Delete it now. Only for a computer whose mark is set and due. False: something is still there, and the next process tries again. `hooksLeft` gets the files that still have a hook of ours. */
 export async function deleteLocalRecord(home, env, hooksLeft = []) {
     // ⛔ Local mode's own, whichever mode is on: the workers of the cloud's mode have nothing to do with this. One stops by itself when it sees the mark.
@@ -69,6 +88,9 @@ export async function deleteLocalRecord(home, env, hooksLeft = []) {
     if (behindLinks(home).length + loadFoldersBehindLink(home).length > 0)
         return false;
     try {
+        // ⛔ First, and all of it: afterwards nothing says any more which sessions were local mode's (`isDeletedFromLocal`). Written once more after a stop, it stays as it is.
+        if (!changeErased(home, { add: sessionsIn(join(localRoot(home), "state")) }, deletedPath(home)))
+            return false;
         rmSync(localRoot(home), { recursive: true, force: true, maxRetries: 3 });
         // A `resume` that was killed may have left text of a session there.
         clearResumeFolder(home);

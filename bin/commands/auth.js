@@ -214,6 +214,12 @@ export async function auth(ctx, argv, deps = {}) {
         }, ctx.colour));
         return EXIT.failure;
     }
+    // The other ways to sign in ask the same first. A folder where the credential goes is a fault with a fix, and not an unexpected error.
+    const place = (await import("./browser_credential.js")).stateDirPreflight(ctx.home);
+    if (place.kind === "refused") {
+        writeLines(ctx.stderr, renderErrorBlock(place.block, ctx.colour));
+        return EXIT.failure;
+    }
     // Whose is it? A session waiting under another account must not go out with it. The question has two seconds and may go unanswered: a
     // credential is saved offline too, and then has a queue of its own until the server says whose it is.
     const credential = new IngestCredential(secret, "file");
