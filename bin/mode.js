@@ -19,6 +19,8 @@ import { writeFileAtomic } from "./atomic_write.js";
 export function machineDir(home) {
     return join(home, ".vibecommit");
 }
+/** The sessions whose records from local mode were deleted all together (`erased_list.ts`). */
+export const deletedPath = (home) => join(machineDir(home), "deleted-local-sessions");
 export function modePath(home) {
     return join(machineDir(home), "mode.json");
 }
@@ -119,6 +121,11 @@ export const isFileAt = (path) => lstatSync(path, { throwIfNoEntry: false })?.is
 export function switchesToCloud(home) {
     const read = readMode(home);
     return read.kind === "ok" ? (read.file.toCloudMs ?? []) : [];
+}
+/** Is a switch to local mode noted that came after this moment? */
+export function wentLocalAfter(home, at) {
+    const read = readMode(home);
+    return read.kind === "ok" && (read.file.toLocalMs ?? []).some((one) => one > at);
 }
 /**
  * Was the computer in local mode at that moment? ⛔ A hook in the cloud's queue from then is an older client's, which doesn't see the mode. What it saw is local

@@ -1420,6 +1420,7 @@ export const BACKFILL = {
     erased: "erased by you",
     /** `off --local --delete` while the run was going. */
     deletedHere: "deleted from local mode",
+    deletedCopy: "copy of a session deleted from local mode",
     /** `vibecommit off` (or a grant removed) while the run was going: the rest of that repo is not sent. */
     turnedOff: "turned off while this ran",
     outsideAgentFolder: "not in the agent's session folder",
@@ -2326,13 +2327,20 @@ export const FINALIZE = {
     noRecentSession: "No session in this repository has delivered anything in the last 24 hours.",
     noRecentSessionFix: "Name a session:",
     staysLocal: (id) => `Session ${id} wasn't uploaded or closed, because it has a part from local mode and nobody has typed a new prompt in it since the switch to the cloud.`,
-    staysLocalFix: "To upload all of it and close it anyway",
+    /** The same when what local mode recorded was deleted. Then a new prompt changes nothing. */
+    staysDeleted: (id, waits) => `Session ${id} wasn't uploaded or closed, because it was deleted from local mode${waits ? " or is about to be" : ""}.`,
+    staysDeletedCopy: (id, waits) => `Session ${id} wasn't uploaded or closed, because it's a copy of a session that was deleted from local mode${waits ? " or is about to be" : ""}.`,
+    /** The list of the deleted ones can't be read, so nobody knows whether it is one of them. */
+    staysUnknown: (id) => `Session ${id} wasn't uploaded or closed, because ~/.vibecommit/deleted-local-sessions can't be read. That file says which sessions were deleted from local mode.`,
     severalRecent: "More than one session in this repository is recent.",
     severalRecentFix: "Name one:",
     /** ⛔ No command and no ID: an agent would run it, and a session that is named is uploaded whole. */
     severalStayLocal: (count) => count === 1
         ? "1 session isn't named here, because part of it may be from local mode and nobody has typed a new prompt in it since."
         : `${count} sessions aren't named here, because parts of them may be from local mode and nobody has typed a new prompt in them since.`,
+    severalDeleted: (count, waits) => `${count === 1 ? "1 session isn't" : `${count} sessions aren't`} named here, because ${count === 1 ? "it was" : "they were"} deleted from local mode${waits ? (count === 1 ? " or is about to be" : " or are about to be") : ""}.`,
+    severalDeletedCopies: (count, waits) => `${count === 1 ? "1 session isn't" : `${count} sessions aren't`} named here, because ${count === 1 ? "it's a copy of one that was" : "they're copies of ones that were"} deleted from local mode${waits ? (count === 1 ? " or is about to be" : " or are about to be") : ""}.`,
+    severalUnknown: (count) => `${count === 1 ? "1 session isn't" : `${count} sessions aren't`} named here, because ~/.vibecommit/deleted-local-sessions can't be read. That file says which sessions were deleted from local mode.`,
     // DRAFT copy (CLI UX PR-B): the several-sessions block when stdout is not a terminal (round prb1 #1, ENG-31). Not in the plan's screens.
     outputNotTerminalWhat: "This output isn't a terminal, so the sessions can't be listed to choose from.",
     outputNotTerminalWhy: "The list would be written where nobody can read it.",
@@ -2349,7 +2357,14 @@ export const FINALIZE = {
     // DRAFT copy (CLI UX PR-B, round prb1 #13): an activity age, not an end. The candidates include live and recent sessions, so the row
     // says when the session was last active. `ago` is relativeAge's phrase, which already ends in "ago".
     pickRow: (n, shortId, ago) => `${n}  ${shortId}   last active ${ago}`,
+    /** Behind the row: what picking it would upload. */
+    pickLocal: "may have a part from local mode",
+    pickDeleted: (waits) => `deleted from local mode${waits ? " or about to be" : ""}`,
+    pickUnknown: "may have been deleted from local mode",
+    pickDeletedCopy: (waits) => `copy of a session deleted from local mode${waits ? " or about to be" : ""}`,
     pickWarning: "Closing one sends what is left and records the commits made in its last turn. Only close a session that is over.",
+    /** Only when a row has a note. */
+    pickNote: "If you pick a session with a note behind it, the part from local mode can be uploaded too.",
     pickPrompt: "Close which? Type a number, or press Enter to close nothing.",
     promptMark: "> ",
     /** A number that is not on screen. `token` is what was typed. */
@@ -2374,6 +2389,9 @@ export const FINALIZE = {
     // 0.17.5 (P7 FINAL): "Nothing changed." was false after the verb-start retry. Keeps "Session <id> had nothing left open" (study harness).
     alreadyClosed: (id) => `Session ${id} had nothing left open, so there was nothing to close.`,
     notAcknowledged: "The server accepted the data but did not confirm that it closed the session; it may predate this command. The last turn may still be open.",
+    /** Its ID stays on the list until then. */
+    notAcknowledgedDeleted: (waits) => `This session was deleted from local mode${waits ? " or is about to be" : ""}. Until the server confirms that it's closed, new prompts in it aren't uploaded.`,
+    notAcknowledgedDeletedFix: "Run the same command again later:",
     refused: "The server declined to close the session on this attempt.",
     retryFix: "Run it again:",
     notDelivered: "Could not deliver the session. Nothing was closed.",
@@ -2777,7 +2795,7 @@ export const AUTH = {
     /** The same when the only thing to do is an agent that was never set up. */
     setupAgentNotSetUp: (summary, agent, connect) => `Capture stays on for ${summary} on this machine. ${agent} isn't set up yet. To record it, run ${connect} and press Enter.`,
     /** Plan 4.12 (ENG-25, ENG-2): a `connect` whose sign-in failed left its earlier sessions in `pending_offer`. Verbatim. */
-    earlierNotOffered: (summary, backfill) => `Earlier sessions from ${summary} weren't offered: run ${backfill} to upload them.`,
+    earlierNotOffered: (summary, backfill) => `Earlier sessions from ${summary} weren't offered. To upload them, run ${backfill}. When an agent runs it, nobody is asked.`,
     emptyWhat: "No credential was given.",
     emptyWhy: "Nothing was read, so nothing was written.",
     /**

@@ -4,22 +4,31 @@
  *
  * ⛔ A list that is there and can't be read is not an empty one. Nothing is sent then.
  *
- * Beside it is a second one of the same form (`deletedPath`): the sessions whose records from local mode were deleted all together (`delete_local.ts`). Those can
- * still be recorded, and somebody can go on with them. Only what offers or uploads sessions by itself asks for it (`isDeletedFromLocal`).
+ * Beside it is a second one of the same form (`deletedPath`): the sessions whose records from local mode were deleted all together (`delete_local.ts`). Local mode
+ * can record those again, and somebody who names one can upload it. By itself nothing of them is uploaded (`isDeletedFromLocal`).
  */
-import { chmodSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { claimPath } from "./hooks/fire_lock.js";
-import { machineDir } from "./mode.js";
+import { deletedPath, machineDir } from "./mode.js";
 export const erasedPath = (home) => join(machineDir(home), "erased-sessions");
-export const deletedPath = (home) => join(machineDir(home), "deleted-local-sessions");
+export { deletedPath };
 export function readErased(home, path = erasedPath(home)) {
     try {
         return new Set(readFileSync(path, "utf8").split("\n").filter((id) => id !== ""));
     }
     catch (error) {
         return error.code === "ENOENT" ? new Set() : "unreadable";
+    }
+}
+/** When the list of deleted sessions was last changed. What came before that, came before a delete. Infinity: there is no list yet. Null: nobody can say. */
+export function deletedLastAt(home) {
+    try {
+        return statSync(deletedPath(home), { throwIfNoEntry: false })?.mtimeMs ?? Infinity;
+    }
+    catch {
+        return null;
     }
 }
 /** Whether nothing of this session may be sent. */

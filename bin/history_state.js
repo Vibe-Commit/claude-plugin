@@ -80,6 +80,8 @@ export function movedAs(home, sessionId) {
     const its = doneIn(join(cloudFolder(home), "done.jsonl")).filter(({ id, kind }) => id === sessionId && kind !== "left");
     return its.find(isSettled) ?? its[0];
 }
+/** In how many repositories the account has it as far as this, because somebody said yes. In either mode. `size`: past that nothing is meant that is in the file now. */
+export const movedUpto = (home, sessionId, end, size) => new Set(doneIn(join(cloudFolder(home), "done.jsonl")).filter((one) => one.id === sessionId && isSettled(one) && one.upto !== undefined && isUpto(one, end) && one.upto <= size).map(({ repo }) => repo)).size;
 function doneIn(path) {
     try {
         return readFileSync(path, "utf8").split("\n").flatMap((line) => {

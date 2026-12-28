@@ -3,7 +3,7 @@
  */
 import { LOCAL } from "../copy/local.js";
 import { channelCommand } from "../install.js";
-import { deleteDue, enterMode, modeAt, modeFileUnusable } from "../mode.js";
+import { deleteDue, enterMode, modeAt, modeFileUnusable, wasLocalOnce } from "../mode.js";
 import { mcpUrl } from "../oauth/discovery.js";
 import { createBridge } from "./bridge.js";
 const AGENT_FLAG = "--agent=";
@@ -11,6 +11,7 @@ const AGENT_FLAG = "--agent=";
 const CLOSE_LIMIT_MS = 25_000;
 export function serveMcp(argv, env, home) {
     const selfPath = process.argv[1] ?? "";
+    const context = { home, env, cwd: process.cwd(), nodeVersion: process.versions.node, selfPath, now: () => new Date() };
     const bridge = createBridge({
         home,
         env,
@@ -18,8 +19,9 @@ export function serveMcp(argv, env, home) {
         closeLastTurn: async (session) => {
             // Only now: it loads `finalize`, which is most of the CLI, and few windows ever continue a session.
             const { closeLastTurn } = await import("../resume/close_picked.js");
-            return await closeLastTurn({ home, env, cwd: process.cwd(), nodeVersion: process.versions.node, selfPath, now: () => new Date() }, session, CLOSE_LIMIT_MS);
+            return await closeLastTurn(context, session, CLOSE_LIMIT_MS);
         },
+        keepsNewest: async (session) => wasLocalOnce(home) && (await import("../resume/close_picked.js")).keepsNewest(context, session),
         agentFlag: argv.find((arg) => arg.startsWith(AGENT_FLAG))?.slice(AGENT_FLAG.length) ?? null,
         startedBy: process.ppid,
         get endpoint() {

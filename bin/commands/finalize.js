@@ -46,13 +46,14 @@ import { renderVerbHelp } from "../verb_help.js";
 import { grantsUnreadable, hasAnyConsent, isCaptureAllowed, normalizeSlug, unreadableGrantsDeny } from "../consent.js";
 import { authCommandFor, channelCommand, connectCommandFor } from "../install.js";
 import { envCredentialToken, loadCredential, readSecretFile } from "../credential.js";
-import { isErased } from "../erased_list.js";
+import { deletedPath, isErased, readErased } from "../erased_list.js";
 import { EXIT } from "../exit.js";
 import { onceRepoSlug, onceStrictRepoSlug } from "../git.js";
 import { confinementRoots, fileSize, sendTimeoutMs, wait } from "../hooks/entry.js";
 import { terminalSafe } from "../printable.js";
-import { isDeletedFromLocal, isFromLocal } from "../locals_first.js";
-import { switchesToCloud, wasLocalOnce } from "../mode.js";
+import { deletedAs } from "../deleted_copies.js";
+import { isDeletedFromLocal, isFromLocal, takeOffDeleted } from "../locals_first.js";
+import { deleteDue, switchesToCloud, wasLocalOnce } from "../mode.js";
 import { promptsIn, recordedTo, timesOf, typedFrom } from "../typed_prompts.js";
 import { STALE_MARGIN_MS, claimSessionWriter } from "../hooks/fire_lock.js";
 import { firingSessions, readFirings } from "../firing.js";
@@ -582,27 +583,31 @@ async function finalizeBody(ctx, argv, releases, other) {
             // CLI UX PR-B round prb1 #1 (ENG-31): the list is a question, so it needs a terminal on stdout as well as stdin. A piped stdout
             // takes the several-sessions block below, with its own what and why, and writes no question.
             const outputPiped = !args.latest && ctx.stdinIsTty && ctx.stdout.isTTY !== true;
+            const [repoKey, slug] = [projectKey, slugOf()];
+            const { staysHere } = recent.length > 1 ? await import("../history_first.js") : { staysHere: null };
+            const stays = recent.filter(({ id }) => {
+                try {
+                    const transcript = staysHere === null ? null : findTranscript(ctx.home, ctx.env, id);
+                    return transcript !== null && staysHere({ home: ctx.home, env: ctx.env, url, credential: load.credential, sessionId: id, transcript, agent: agentForTranscript(ctx.home, ctx.env, transcript), targets: [{ kind: "repo", ledgerKey: repoKey, slug }] });
+                }
+                catch {
+                    // Nobody can say. Its command would not find it either.
+                    return false;
+                }
+            });
+            const as = new Map(stays.map((one) => [one, deletedOf(ctx, one.id)]));
+            const [deleted, copies, unknown] = ["itself", "copy", "unknown"].map((kind) => stays.filter((one) => as.get(one) === kind));
+            const isWaiting = deleteDue(ctx.home) !== null;
+            const local = stays.length - deleted.length - copies.length - unknown.length;
             if (recent.length > 1 && !args.latest && ctx.stdinIsTty && !outputPiped) {
                 // Screen 4.18: the list, and one number closes that session. The rest of the verb is the same as `--session <id>`.
-                const chosen = await chooseSession(ctx, recent, nowMs);
+                const chosen = await chooseSession(ctx, recent, nowMs, (one) => (unknown.includes(one) ? FINALIZE.pickUnknown : deleted.includes(one) ? FINALIZE.pickDeleted(isWaiting) : copies.includes(one) ? FINALIZE.pickDeletedCopy(isWaiting) : stays.includes(one) ? FINALIZE.pickLocal : null));
                 if (typeof chosen === "number")
                     return chosen;
                 sessionId = chosen.id;
                 isNamed = true;
             }
             else if (recent.length > 1) {
-                const { staysHere } = await import("../history_first.js");
-                const [repoKey, slug] = [projectKey, slugOf()];
-                const stays = recent.filter(({ id }) => {
-                    try {
-                        const transcript = findTranscript(ctx.home, ctx.env, id);
-                        return transcript !== null && staysHere({ home: ctx.home, env: ctx.env, url, credential: load.credential, sessionId: id, transcript, agent: agentForTranscript(ctx.home, ctx.env, transcript), targets: [{ kind: "repo", ledgerKey: repoKey, slug }] });
-                    }
-                    catch {
-                        // Nobody can say. Its command would not find it either.
-                        return false;
-                    }
-                });
                 const named = recent.filter((one) => !stays.includes(one));
                 // Several and no terminal (or `--latest`, which never lists): the same block, with a runnable line per candidate (DX-18) for the
                 // plain verb. `--latest` keeps its placeholder, as it always has.
@@ -610,7 +615,7 @@ async function finalizeBody(ctx, argv, releases, other) {
                     kind: "bad",
                     code: "FINALIZE_SEVERAL_RECENT",
                     what: outputPiped ? FINALIZE.outputNotTerminalWhat : FINALIZE.severalRecent,
-                    why: [...(outputPiped ? [FINALIZE.outputNotTerminalWhy] : []), ...named.map((r) => FINALIZE.recentRow(r.id, Math.round((nowMs - r.at) / 60000))), ...(stays.length > 0 ? [FINALIZE.severalStayLocal(stays.length)] : [])],
+                    why: [...(outputPiped ? [FINALIZE.outputNotTerminalWhy] : []), ...named.map((r) => FINALIZE.recentRow(r.id, Math.round((nowMs - r.at) / 60000))), ...(local > 0 ? [FINALIZE.severalStayLocal(local)] : []), ...(deleted.length > 0 ? [FINALIZE.severalDeleted(deleted.length, isWaiting)] : []), ...(copies.length > 0 ? [FINALIZE.severalDeletedCopies(copies.length, isWaiting)] : []), ...(unknown.length > 0 ? [FINALIZE.severalUnknown(unknown.length)] : [])],
                     ...(named.length === 0 ? {} : { fixLabel: FINALIZE.severalRecentFix }),
                     fixes: named.length === 0
                         ? []
@@ -649,7 +654,7 @@ async function finalizeBody(ctx, argv, releases, other) {
             if (refused !== null)
                 return refused;
             if (anyFolder.kind !== "ready") {
-                if (!isNamed && waitsInLocal(ctx, sessionId)) {
+                if (!isNamed && (waitsInLocal(ctx, sessionId) || deletedOf(ctx, sessionId) !== null)) {
                     staysLocalBlock(ctx, sessionId);
                     other?.staysLocal();
                     return EXIT.failure;
@@ -831,6 +836,9 @@ async function finalizeBody(ctx, argv, releases, other) {
         return EXIT.failure;
     }
     if (closed.kind === "sealed" || closed.kind === "already") {
+        // ⛔ Not before the account said that it has the whole session: until then a deleted one stays as it is, and can be named again.
+        if (isNamed)
+            takeOffDeleted(ctx.home, sessionId);
         writeLines(ctx.stdout, wrap(closed.kind === "sealed" ? FINALIZE.closed(sessionId) : FINALIZE.alreadyClosed(sessionId), 2));
         if (closed.setAsidePairs > 0)
             writeLines(ctx.stderr, wrap(FINALIZE.inferredSetAside(closed.setAsidePairs), 2));
@@ -849,7 +857,9 @@ async function finalizeBody(ctx, argv, releases, other) {
     }
     if (closed.kind === "unacknowledged") {
         // 2xx and no acknowledgement: an older server. Delivered, NOT closed — and the exit code says so.
-        writeLines(ctx.stderr, renderErrorBlock({ kind: "warn", what: FINALIZE.notAcknowledged, why: [] }, ctx.colour));
+        const isDeleted = isNamed && isDeletedFromLocal(ctx.home, sessionId);
+        const again = isDeleted ? { why: [FINALIZE.notAcknowledgedDeleted(deleteDue(ctx.home) !== null)], fixLabel: FINALIZE.notAcknowledgedDeletedFix, fixes: [channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSession(sessionId))] } : { why: [] };
+        writeLines(ctx.stderr, renderErrorBlock({ kind: "warn", what: FINALIZE.notAcknowledged, ...again }, ctx.colour));
         return EXIT.unacknowledged;
     }
     if (closed.kind === "subagents-held") {
@@ -883,10 +893,24 @@ async function finalizeBody(ctx, argv, releases, other) {
     }, ctx.colour));
     return EXIT.failure;
 }
-/** This command picked a session that has something from local mode, and nobody went on with it. */
+/** This command picked a session that has something from local mode, and nobody went on with it, or what local mode recorded was deleted. ⛔ No command: an agent would run it. */
 function staysLocalBlock(ctx, sessionId) {
-    const fixes = [channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSession(sessionId))];
-    writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "FINALIZE_LOCAL_SESSION", what: FINALIZE.staysLocal(sessionId), why: [], fixLabel: FINALIZE.staysLocalFix, fixes }, ctx.colour));
+    const as = deletedOf(ctx, sessionId);
+    const what = (as === "unknown" ? FINALIZE.staysUnknown : as === "itself" ? FINALIZE.staysDeleted : as === "copy" ? FINALIZE.staysDeletedCopy : FINALIZE.staysLocal)(sessionId, deleteDue(ctx.home) !== null);
+    writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "FINALIZE_LOCAL_SESSION", what, why: [] }, ctx.colour));
+}
+/** `unknown`: the list of deleted sessions can't be read, so it could be any. */
+function deletedOf({ home, env }, sessionId) {
+    if (isDeletedFromLocal(home, sessionId))
+        return readErased(home, deletedPath(home)) === "unreadable" ? "unknown" : "itself";
+    try {
+        const path = findTranscript(home, env, sessionId);
+        return path === null ? null : deletedAs(home, env, sessionId, path);
+    }
+    catch {
+        // Several files carry its ID.
+        return null;
+    }
 }
 /** The same of a session that the cloud never had. Local mode recorded it, or it was still in its first turn at the switch. ⛔ Not when somebody typed in it since: the block says that nobody did. */
 function waitsInLocal({ home, env }, sessionId) {
@@ -964,14 +988,15 @@ const LIST_MAX_MISSES = 10;
  * Screen 4.18: the list of several candidates, and the one number that closes one. Returns the chosen session, or the exit code the verb
  * ends with (Enter closes nothing, exit 0; Ctrl+C and ten misses, exit 1). Only one number is accepted; anything else re-asks.
  */
-async function chooseSession(ctx, candidates, nowMs) {
+async function chooseSession(ctx, candidates, nowMs, markOf) {
     writeLines(ctx.stdout, [
         "",
         `  ${FINALIZE.pickHeading}`,
         "",
-        ...candidates.map((c, i) => `    ${FINALIZE.pickRow(i + 1, c.id.slice(0, 8), relativeAge(c.at, nowMs))}`),
+        ...candidates.map((c, i) => `    ${[FINALIZE.pickRow(i + 1, c.id.slice(0, 8), relativeAge(c.at, nowMs)), markOf(c)].filter((part) => part !== null).join("   ")}`),
         "",
         ...wrap(FINALIZE.pickWarning, 2),
+        ...(candidates.some((one) => markOf(one) !== null) ? wrap(FINALIZE.pickNote, 2) : []),
         "",
         `  ${FINALIZE.pickPrompt}`,
     ]);

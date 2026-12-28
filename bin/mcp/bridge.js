@@ -155,10 +155,14 @@ export function createBridge(deps) {
             const call = () => ask(endpoint, { method: "tools/call", name, arguments: sent, sessionId }, AbortSignal.any([cancel.signal, late]));
             let answer = await call();
             let note = null;
-            if (name === RESUME_TOOL && answer.kind === "result" && isObject(sent) && sent.cursor === undefined && sessionShown(answer.result)?.closed === false) {
+            const shown = name === RESUME_TOOL && answer.kind === "result" && isObject(sent) && sent.cursor === undefined ? sessionShown(answer.result) : undefined;
+            const session = shown?.session_id;
+            const isAnother = typeof session === "string" && session !== sessionId && isObject(sent) && session !== sent[CALLER_SESSION_ARG];
+            if (shown?.closed === true && isAnother && (await deps.keepsNewest?.(session)) === true)
+                note = MCP.lastTurnLocal;
+            if (shown?.closed === false && answer.kind === "result") {
                 // The session's newest turn is still open, so it is on no page. It is closed first, once, where the session ran, and never the session that asks.
-                const session = sessionShown(answer.result)?.session_id;
-                const tried = typeof session === "string" && session !== sessionId && session !== sent[CALLER_SESSION_ARG] && (await deps.closeLastTurn(session));
+                const tried = isAnother && (await deps.closeLastTurn(session));
                 if (tried !== false) {
                     const again = await call();
                     if (again.kind === "result" && again.result.isError !== true)

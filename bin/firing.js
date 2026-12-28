@@ -19,10 +19,10 @@
  * ## ⛔ A LEAF MODULE. It imports `paths`, `mode` and `atomic_write` and nothing else of this package's, because `spool.ts` and `state.ts` both
  * read liveness through it and neither may import the other.
  */
-import { appendFileSync, chmodSync, closeSync, fstatSync, futimesSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, futimesSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
-import { hasModeFile } from "./mode.js";
+import { deletedPath, deleteDue, hasModeFile, machineDir, usesLocalRoot } from "./mode.js";
 import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionLivePath, targetsDir, targetsDirIn } from "./paths.js";
 /**
  * The line format this build writes; it reads every version up to it. A reader sees a NEWER `v` as a stop sign, never as garbage (§3.14).
@@ -38,12 +38,18 @@ import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionL
  *  - 6 (0.29.1): it sends sub-agents' files before the session's own. An older one closes a turn without their work, and no later upload files it there.
  *  - 7 (0.30.0, only on a computer with a mode file): it knows that a session can have a part from local mode that may not go. An older one knows no local mode
  *    and would send all of the session, also after a no.
+ *  - 8 (0.30.2, only in the cloud's queue of a computer on which records from local mode were deleted, or are about to be): it knows that nothing more of
+ *    such a session goes up by itself. An older one would send all of it with the next prompt.
  */
-export const FIRING_VERSION = 7;
+export const FIRING_VERSION = 8;
+/** Nothing was deleted from local mode there. */
+const WITHOUT_DELETED = 7;
 /** On a computer that was never in local mode, so that nothing changes there. */
 const WITHOUT_MODE_FILE = 6;
-/** The version a line gets now. */
-export const lineVersion = (home) => (hasModeFile(home) ? FIRING_VERSION : WITHOUT_MODE_FILE);
+/** What a line in the cloud's queue needs of its worker. */
+const cloudVersion = (home) => (!hasModeFile(home) ? WITHOUT_MODE_FILE : existsSync(deletedPath(home)) || deleteDue(home) !== null ? FIRING_VERSION : WITHOUT_DELETED);
+/** The version a line gets now. Local mode has a queue of its own, from which nothing is uploaded. */
+export const lineVersion = (home) => (usesLocalRoot(home) ? WITHOUT_DELETED : cloudVersion(home));
 /** A line longer than this is not written: a firing is ~300 bytes, and one `O_APPEND` write of a small buffer is what keeps hooks lock-free. */
 export const MAX_FIRING_BYTES = 32 * 1024;
 /** After this many uncaught throws on one firing, the worker skips it. A firing only sets an EOF, so the next one still covers its bytes. */
@@ -108,10 +114,15 @@ export function recordFiring(home, sessionId, line) {
  * What was recorded in the cloud's folder before the computer went to local mode gets the version of now. ⛔ The session of such a line can go on in local mode, and
  * the end of a session is sent as far as its file goes by then: an older worker would take along what local mode recorded.
  *
+ * `deleted`: the sessions whose records from local mode were deleted, or are about to be, by the names of their logs. ⛔ Only theirs get the version that 0.30.1
+ * doesn't know. Where only an older copy of this client has hooks, any other session would wait behind such a line until that copy is updated. A copy of a deleted
+ * session isn't among them: only its own file says that it is one.
+ *
  * One byte in its place, and nothing else, because a hook may be adding a line at this moment. Never throws: a log that can't be changed stays as it is.
  */
-export function raiseLines(state) {
-    const folder = targetsDirIn(state);
+export function raiseLines(home, deleted) {
+    const folder = targetsDirIn(join(machineDir(home), "state"));
+    const least = hasModeFile(home) ? WITHOUT_DELETED : WITHOUT_MODE_FILE;
     let names = [];
     try {
         names = readdirSync(folder).filter((name) => name.endsWith(".firings.jsonl"));
@@ -121,6 +132,7 @@ export function raiseLines(state) {
     }
     const begins = Buffer.from('{"v":');
     for (const name of names) {
+        const to = deleted === "unreadable" || deleted.has(name.slice(0, -".firings.jsonl".length)) ? FIRING_VERSION : least;
         let fd = null;
         try {
             fd = openSync(join(folder, name), "r+");
@@ -128,8 +140,8 @@ export function raiseLines(state) {
             const log = readFileSync(fd);
             for (let at = 0; at < log.length; at = log.indexOf(0x0a, at) + 1 || log.length) {
                 const version = at + begins.length;
-                if (log.subarray(at, version).equals(begins) && log[version + 1] === 0x2c && log[version] < 0x30 + FIRING_VERSION)
-                    writeSync(fd, String(FIRING_VERSION), version);
+                if (log.subarray(at, version).equals(begins) && log[version + 1] === 0x2c && log[version] < 0x30 + to)
+                    writeSync(fd, String(to), version);
             }
             // ⛔ Its age says when it is thrown away (`commit_outbox.ts`). A line that was added meanwhile is new.
             if (fstatSync(fd).size === size)

@@ -675,7 +675,7 @@ export async function why(ctx, argv, deps = {}) {
     if (isPageSkew(parsed))
         return skew(ctx, json);
     const page = parsed;
-    const here = localAnswerLines(ctx, outcome.document, later);
+    const here = localAnswerLines(ctx, outcome.document, later, root);
     const asked = [...(local.commits.length > commits.length ? [WHY.commitsCapped(commits.length, local.commits.length)] : []), ...here.lines];
     if (json) {
         const outcomeName = reportedNothing(page) ? "empty" : "history";

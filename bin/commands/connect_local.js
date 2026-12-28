@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { isShellSafeToken } from "../args.js";
 import { findOldCopies, lookForOldCopies } from "../client_copies.js";
 import { purgeCloudQueue } from "../commit_outbox.js";
-import { grantProject, grantsUnreadable, isCaptureAllowed, isLocalSlug, readGrants, EMPTY_GRANTS } from "../consent.js";
+import { grantProject, grantsUnreadable, isCaptureAllowed, isLocalSlug, readAccountState, readGrants, updateGrants, EMPTY_GRANTS } from "../consent.js";
 import { COMMANDS, SCAN, URLS } from "../copy/index.js";
 import { HISTORY } from "../copy/history.js";
 import { LOCAL } from "../copy/local.js";
@@ -21,6 +21,8 @@ import { EXIT } from "../exit.js";
 import { firingSessions, readFirings } from "../firing.js";
 import { excludedFolders, grantedFolders } from "../folder_grants.js";
 import { resolveRepoSlug } from "../git.js";
+import { mergePending } from "../grants_sync.js";
+import { syncForVerb } from "../grants_verb.js";
 import { channelCommand, connectCommandFor, resolveOnPath } from "../install.js";
 import { endPackage, greetPackage } from "../local_package.js";
 import { saveLocalSignIn } from "../local_sign_in.js";
@@ -303,6 +305,34 @@ function unnamedHere(ctx, options, names) {
     const slug = resolveRepoSlug(names.keys.worktree);
     return isLocalSlug(slug) && !isCaptureAllowed(ctx.home, names.keys, () => slug) ? names.keys : null;
 }
+const TAKES_BACK_MS = 5_000;
+/**
+ * The repositories that are off only by the package's list. `off` puts one on this client's own list and has the package put it on its list, whose answer is kept and
+ * asked by every hook. Whoever chooses it again takes it off the first one, so what is only on the second is what the package hasn't been told.
+ */
+function offInPackageOnly(home, { excluded, pending }) {
+    const waiting = pending.filter(({ op, kind }) => op === "exclude" && kind === "repo").map(({ value }) => value);
+    return [...new Set([...(readAccountState(home).account?.excluded ?? []), ...waiting])].filter((slug) => !excluded.includes(slug));
+}
+/** Tell the package which of them are on again. Returns those it hasn't taken back in time: nothing is recorded there. */
+async function turnOnInPackage(ctx, waitsMs = TAKES_BACK_MS) {
+    const off = () => {
+        const read = readGrants(ctx.home);
+        return read.kind === "ok" ? offInPackageOnly(ctx.home, read.grants) : [];
+    };
+    const until = Date.now() + waitsMs;
+    for (;;) {
+        if (off().length === 0)
+            return [];
+        updateGrants(ctx.home, (g) => ({ ...g, pending: mergePending(g.pending, offInPackageOnly(ctx.home, g).map((value) => ({ op: "include", kind: "repo", value })), ctx.now()) }));
+        await syncForVerb(ctx, false, { fetch: globalThis.fetch });
+        const left = off();
+        if (left.length === 0 || Date.now() >= until)
+            return left;
+        // Another process has it.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+}
 /** The choice, the hooks and the tools, in local mode. */
 async function chooseHere(ctx, options, deps, names) {
     const rerun = connectRerunOf(ctx, options);
@@ -310,6 +340,11 @@ async function chooseHere(ctx, options, deps, names) {
         writeLines(ctx.stderr, grantsUnreadableBlock(ctx, rerun));
         return { code: EXIT.failure, scanned: null };
     }
+    // The list is lost, and what was off stays off until somebody chooses it: written now, so that the choice below sees it.
+    if (readGrants(ctx.home).kind === "missing" && (readAccountState(ctx.home).account?.excluded ?? []).length > 0)
+        updateGrants(ctx.home, (g) => g);
+    // Before anything is looked at or shown: one that was chosen again earlier, and that the package never heard of, isn't off.
+    await turnOnInPackage(ctx, 0);
     const setUp = choiceSaved(ctx.home);
     const tools = toolsRun(ctx, options, deps);
     const unasked = canAsk(ctx) ? null : startUnasked();
@@ -354,6 +389,7 @@ async function chooseHere(ctx, options, deps, names) {
     const change = pick.kind === "change" ? pick.change : NO_CHANGE;
     if (!isNoChange(change))
         applyChange(ctx, model, change, false);
+    const stillOff = await turnOnInPackage(ctx);
     if (tools !== null && !(await chooseTools(ctx, tools, (options.names ?? []).length > 0 && setUp ? "no" : "yes")))
         return { code: cancelled(ctx), scanned: null };
     if (machineCapture(ctx.home).kind === "on") {
@@ -363,6 +399,8 @@ async function chooseHere(ctx, options, deps, names) {
         agentHookBeat(ctx, rerun, clone !== null ? installOneCommitHook(ctx, clone.worktree) : clones.length > 0 ? installCommitHooksForReport(ctx, clones, rerun) : null);
     }
     await applyTools(ctx, tools);
+    if (stillOff.length > 0)
+        return { code: refuse(ctx, "LOCAL_PACKAGE_UNUSABLE", LOCAL.stillOffWhat(terminalSafe(stillOff.join(", "))), [LOCAL.stillOffWhy], [LOCAL.turnOnCommand(stillOff.filter(isShellSafeToken))]), scanned: null };
     writeLines(ctx.stdout, ["", ...stateLines(ctx)]);
     if (unasked !== null)
         writeLines(ctx.stdout, [...unaskedLines(ctx, unasked), ...(tools === null ? [] : unaskedToolsLines(ctx, tools))]);

@@ -33,6 +33,14 @@ export const HISTORY = {
     deletedHere: (count) => `${sessions(count)} from local mode ${count === 1 ? "isn't" : "aren't"} listed, because what local mode recorded of ${count === 1 ? "it" : "them"} was deleted or is about to be.`,
     /** Nobody knows then which ones were deleted, so none is offered. */
     deletedListUnreadable: (count) => `${sessions(count)} ${count === 1 ? "isn't" : "aren't"} listed, because ~/.vibecommit/deleted-local-sessions can't be read. That file says which sessions were deleted from local mode.`,
+    /** `status`, for the ones somebody typed in again. ⛔ No command: an agent would run it. `waits`: an agent's delete isn't due yet, and can be taken back. */
+    deletedInUse: (count, waits) => count === 1
+        ? `1 session was deleted from local mode${waits ? " or is about to be" : ""}, so nothing more of it is uploaded, even after the new prompt in it.`
+        : `${count} sessions were deleted from local mode${waits ? " or are about to be" : ""}, so nothing more of them is uploaded, even after the new prompts in them.`,
+    deletedCopiesInUse: (count, waits) => count === 1
+        ? `1 session is a copy of one that was deleted from local mode${waits ? " or is about to be" : ""}, so it isn't uploaded, even after the new prompt in it.`
+        : `${count} sessions are copies of ones that were deleted from local mode${waits ? " or are about to be" : ""}, so they aren't uploaded, even after the new prompts in them.`,
+    deletedListInTheWay: "~/.vibecommit/deleted-local-sessions can't be read. It says which sessions were deleted from local mode. Until it can be read, VibeCommit uploads by itself only sessions that began after the last switch to the cloud.",
     onlyCloud: "`--upload-history` belongs to the cloud. Use it with `--cloud`.",
     /** ⛔ No command in it: `backfill` would take every earlier session along, and an agent that runs it isn't asked. A prompt is a person's. `after`: the clock has to get there first. */
     held: (count, after) => {

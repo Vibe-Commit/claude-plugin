@@ -15,6 +15,7 @@
 import { statSync } from "node:fs";
 import { Writable } from "node:stream";
 import { finalize, findTranscript, STILL_WRITING_MS } from "../commands/finalize.js";
+import { goesOnHere } from "../held_sessions.js";
 import { dialectIsolates, loadTargetRecord, onlyWorkTree } from "../session_targets.js";
 const fileOf = (ctx, id) => {
     try {
@@ -29,6 +30,11 @@ export function quietFor(ctx, id) {
     const path = fileOf(ctx, id);
     const at = path === null ? undefined : statSync(path, { throwIfNoEntry: false })?.mtimeMs;
     return at === undefined ? null : ctx.now().getTime() - at;
+}
+/** Is something newer of session `id` kept here, because it may be from local mode? For one whose part in the account is closed: there is nothing to close, and nobody is told otherwise. */
+export function keepsNewest(ctx, id) {
+    const path = fileOf(ctx, id);
+    return path !== null && goesOnHere(ctx.home, ctx.env, id, path);
 }
 /**
  * Close the session's last turn. The answer is whether that was TRIED, not whether it worked: a session of several repositories can be closed in one and
