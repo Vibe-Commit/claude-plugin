@@ -30,7 +30,7 @@ import { mcpUrl } from "../oauth/discovery.js";
 import { readWithSession } from "../oauth/signin.js";
 import { terminalSafe } from "../printable.js";
 import { resolveProjectKeys } from "../project.js";
-import { closeLastTurn, quietFor } from "../resume/close_picked.js";
+import { closeLastTurn, keepsNewest, quietFor } from "../resume/close_picked.js";
 import { load, PROGRAMS, resumeFolder } from "../resume/load.js";
 import { compose, MAX_LOADED_BYTES, messageBytes, recordedFrom } from "../resume/session_file.js";
 import { sealKey } from "../seal_key.js";
@@ -324,7 +324,9 @@ async function readAll(s, picked, deps, at) {
         }
         const recorded = recordedFrom(pages).reverse();
         const about = obj(pages.filter((page) => obj(page.conversation).conversation_id === recorded.at(-1).conversation).at(-1).conversation);
-        return { recorded, earlier: gone ? null : recorded[0].continuedFrom, last: about.closed !== false ? "here" : tried === "local" ? "local" : "missing", from: str(about.agent) ?? "", repo: str(about.repo) };
+        const session = str(about.session_id);
+        const isLocal = about.closed === false ? tried === "local" : session !== null && keepsNewest({ ...ctx, cwd: at.cwd }, session);
+        return { recorded, earlier: gone ? null : recorded[0].continuedFrom, last: isLocal ? "local" : about.closed === false ? "missing" : "here", from: str(about.agent) ?? "", repo: str(about.repo) };
     }
     finally {
         unhook();

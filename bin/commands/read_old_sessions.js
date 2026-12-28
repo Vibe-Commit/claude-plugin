@@ -13,6 +13,7 @@
  * One runs at a time, at the lowest priority. It prints nothing: `status` shows how far it is (`old_sessions.ts`).
  */
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { constants, setPriority } from "node:os";
 import { Writable } from "node:stream";
 import { classifyCodexRollout } from "../agents/codex_children.js";
@@ -27,13 +28,14 @@ import { hookClones } from "../hook_clones.js";
 import { channelCommand } from "../install.js";
 import { endPackage, greetPackage, runInBackground } from "../local_package.js";
 import { isStoppedForDelete, modeAt, modeChanged, personsEnv } from "../mode.js";
-import { claimReading, readingNow, saveList, saveProgress, takeAskedFor } from "../old_sessions.js";
+import { claimReading, leftBefore, neverRead, readingNow, readList, saveList, saveProgress, takeAskedFor } from "../old_sessions.js";
 import { onDisk, withUnpacked } from "../packed_sessions.js";
 import { ingestUrl } from "../post.js";
 import { terminalSafe } from "../printable.js";
 import { resolveProjectKeys } from "../project.js";
 import { findCommits, tellFacts } from "../repository_facts.js";
 import { findSubagentTranscriptsChecked, loadTargetRecord } from "../session_targets.js";
+import { fileState, loadSessionState } from "../state.js";
 import { tildePath, wrap } from "../term.js";
 import { scaledMs, setTimerScaleFromEnv } from "../timer_scale.js";
 import { withoutGitLocalEnv } from "../uploader_wake.js";
@@ -62,10 +64,12 @@ export function startReading(ctx) {
 /** How many earlier sessions are left to read, how many of them were run outside a repository, and what to say about the ones that can't be. `again`: some were read before, and their commits can be looked for once more. */
 export function leftToRead(ctx, scan) {
     const plan = planBackfill(ctx, scan);
+    const before = leftBefore(ctx.home);
     return {
         count: plan.total,
         outside: (plan.parent ?? []).length,
-        again: (plan.sent ?? []).length + (plan.outside ?? []).length > 0,
+        // The last reading's numbers stay until the next one, also when nothing of what it left is there any more. And only a reading notes the ones git said nothing about.
+        again: (plan.sent ?? []).length + (plan.outside ?? []).length + before.left.length + before.outside + before.silent + (plan.gitSilent ?? 0) > 0,
         notes: [
             ...(plan.cursorSessions > 0 ? [LOCAL.cursorOld] : []),
             ...plan.noReflog.map(({ path, sessions }) => LOCAL.noReflog(sessions, terminalSafe(tildePath(path, ctx.home)))),
@@ -187,17 +191,90 @@ async function patiently(ask, isNone) {
     }
     return answer;
 }
+/** What became of a session that isn't read. `never`: its file is gone, or the package doesn't take it. `not ours`: it's erased, turned off, or no session at all. */
+function unreadAs(result) {
+    switch (result.kind) {
+        case "failed":
+            return result.refused === true ? "never" : NOT_OURS.includes(result.reason) ? "not ours" : "left";
+        case "skipped":
+            return result.reason === BACKFILL.fileGone ? "never" : result.reason === BACKFILL.parentBusy || result.reason === BACKFILL.couldntBeRead ? "left" : "not ours";
+        case "held":
+        case "stopped":
+        case "rejected":
+            return "left";
+        default:
+            return "not ours";
+    }
+}
+const NOT_OURS = [BACKFILL.unrecognisedFileName, BACKFILL.noRepoIdentity, BACKFILL.repositoryForbidden];
+const placeOf = (one) => ("clone" in one ? { slug: one.slug, commonDir: one.commonDir, clone: one.clone } : null);
+const neverOf = (one) => ({ id: one.sessionId, lastMs: one.mtimeMs, ...placeOf(one) });
+/** The numbers for the questions, from the sessions themselves. */
+function unreadOf(left, never) {
+    const places = new Map();
+    let outside = 0;
+    for (const one of left) {
+        const place = placeOf(one);
+        if (place === null)
+            outside += 1;
+        else {
+            const key = JSON.stringify(place);
+            places.set(key, { ...place, count: (places.get(key)?.count ?? 0) + 1 });
+        }
+    }
+    return { left: [...places.values()], outside, never: [...never.values()] };
+}
+/**
+ * Sessions that the last reading left, and whose files are gone since: no plan has them any more. That one kept only how many it left, so of the files that are gone
+ * and of which nothing was sent there are never more than that.
+ */
+function goneSince(home, planned) {
+    const [list, before] = [readList(home), leftBefore(home)];
+    const isGone = ({ path, sessionId }) => sessionId !== null && !existsSync(onDisk(path));
+    const samePlace = (one, place) => "clone" in one && one.slug === place.slug && one.commonDir === place.commonDir && one.clone === place.clone;
+    const inRepos = before.left.flatMap(({ count, ...place }) => list.repos
+        .filter((one) => samePlace(one, place) && isGone(one) && fileState(loadSessionState(home, { repoKey: one.clone, sessionId: one.sessionId }), "main").sentOffset === 0)
+        .slice(0, Math.max(0, count - planned.filter((one) => samePlace(one, place)).length)));
+    const outside = list.parents.filter((one) => isGone(one) && loadTargetRecord(home, one.sessionId) === null).slice(0, before.outside);
+    return [...inRepos, ...outside].map(neverOf);
+}
 /** Thrown where going on makes no sense now: the package gives no answer, the mode was switched, another process does this. */
 class Stopped extends Error {
 }
 class OldSessionReader {
     run;
     beat;
+    silent;
     places = new Map();
     ids = new Set();
-    constructor(run, beat) {
+    /** To be tried again by the next reading, by their files. ⛔ `status` counts these, and names the way on: the package sends people there while something is left. */
+    missed = new Map();
+    /** From the readings before too, by their IDs. */
+    never;
+    constructor(run, beat, 
+    /** The ones git said nothing about. The plan has only their number. */
+    silent) {
         this.run = run;
         this.beat = beat;
+        this.silent = silent;
+        this.never = new Map(neverRead(run.ctx.home).map((one) => [one.id, one]));
+    }
+    /** Every result comes here, so that a session that is read after all counts nowhere any more. */
+    note(one, result) {
+        const as = result.kind === "uploaded" || result.kind === "deferred" ? null : unreadAs(result);
+        this.missed.delete(one.path);
+        if (one.sessionId !== null)
+            this.never.delete(one.sessionId);
+        if (as === "left")
+            this.missed.set(one.path, one);
+        else if (as === "never" && one.sessionId !== null)
+            this.never.set(one.sessionId, neverOf(one));
+    }
+    /** ⛔ Every number the reading leaves comes through here, so that none forgets the ones git said nothing about. `of` holds them, and they are never done. */
+    save(progress, left) {
+        const { done, of, nowhere, ended } = progress;
+        const silent = this.silent;
+        saveProgress(this.run.ctx.home, { done: ended === true ? done + silent : done, of: of + silent, failed: this.missed.size + (ended === true ? silent : 0), nowhere, ...unreadOf(left, this.never), silent });
     }
     goOn() {
         if (modeChanged(this.run.ctx.home) || isStoppedForDelete(this.run.ctx.home) || !this.beat())
@@ -264,9 +341,8 @@ class OldSessionReader {
         const outside = [];
         const left = new Map(all.map((one) => [one.path, one]));
         const again = new Set();
-        let failed = 0;
         let stuck = 0;
-        const progress = () => saveProgress(home, { done: of - waiting - outside.length - left.size, of, failed, nowhere: 0 });
+        const progress = () => this.save({ done: of - waiting.length - outside.length - left.size, of, nowhere: 0 }, [...left.values(), ...this.missed.values(), ...outside, ...waiting]);
         progress();
         while (left.size > 0) {
             this.goOn();
@@ -279,31 +355,34 @@ class OldSessionReader {
                 if (stuck === 2)
                     throw new Stopped();
                 left.delete(one.path);
+                this.note(one, result);
                 const busy = result.kind === "skipped" && result.reason === BACKFILL.parentBusy;
                 if (busy && !again.has(one.path)) {
                     // A question or a hook has it. Once more, at the end.
                     again.add(one.path);
+                    this.missed.delete(one.path);
                     left.set(one.path, one);
                 }
-                else if (busy || stuck > 0 || result.kind === "failed" || result.kind === "held")
-                    failed += 1;
                 else if (!("clone" in one) && (result.kind === "uploaded" || (result.kind === "skipped" && result.reason === BACKFILL.parentTouchedNothing)))
                     outside.push(one);
                 progress();
             }
         }
-        for (const result of await finishCodexChildren(this.run))
-            if (result.kind === "failed")
-                failed += 1;
+        const byPath = new Map(all.map((one) => [one.path, one]));
+        const children = this.run.children.map(({ path }) => byPath.get(path));
+        for (const [i, result] of (await finishCodexChildren(this.run)).entries()) {
+            const one = children[i];
+            if (one !== undefined)
+                this.note(one, result);
+        }
         progress();
-        return { outside, failed };
+        return outside;
     }
     /** Look for the commits of these sessions, and save each also for the chosen repositories that have one and that it isn't saved for. */
     async placeByCommits(sessions) {
         await this.lookAt(sessions, () => true);
         const linked = await this.tell();
         let nowhere = 0;
-        let failed = 0;
         for (const one of sessions) {
             const targets = loadTargetRecord(this.run.ctx.home, one.sessionId)?.targets ?? [];
             const places = [...(linked.get(one.sessionId) ?? [])];
@@ -316,11 +395,11 @@ class OldSessionReader {
                 missed ||= kind !== "uploaded";
             }
             if (missed)
-                failed += 1;
+                this.missed.set(one.path, one);
             else if (targets.length + places.length === 0)
                 nowhere += 1;
         }
-        return { nowhere, failed };
+        return nowhere;
     }
 }
 /** Every old session that this computer's choices allow, from the first look to the last file. */
@@ -338,12 +417,15 @@ export async function readOldSessions(home, env) {
         const newestFirst = (list) => [...list].sort((a, b) => b.mtimeMs - a.mtimeMs);
         const repos = newestFirst(plan.repos.flatMap(({ candidates }) => candidates));
         const parents = newestFirst(plan.parent ?? []);
+        const gone = goneSince(home, [...repos, ...parents]);
         saveList(home, { repos, parents });
         const before = plan.outside ?? [];
-        const waiting = before.filter(({ sessionId }) => (loadTargetRecord(home, sessionId)?.targets ?? []).length === 0).length;
-        const all = plan.total + waiting;
-        saveProgress(home, { done: 0, of: all, failed: 0, nowhere: 0 });
-        const reader = new OldSessionReader(run, claim.refresh);
+        const waiting = before.filter(({ sessionId }) => (loadTargetRecord(home, sessionId)?.targets ?? []).length === 0);
+        const all = plan.total + waiting.length;
+        const reader = new OldSessionReader(run, claim.refresh, plan.gitSilent ?? 0);
+        for (const one of gone)
+            reader.never.set(one.id, one);
+        reader.save({ done: 0, of: all, nowhere: 0 }, [...repos, ...parents, ...waiting]);
         reader.addChosen();
         await reader.lookAt(newestFirst([...repos, ...(plan.sent ?? [])]), (one) => {
             const admitted = admitSession(run, one).kind === "admitted" && (one.agent !== "codex-cli" || classifyCodexRollout(one.path, run.codexIndex()).kind === "root");
@@ -352,15 +434,15 @@ export async function readOldSessions(home, env) {
             return admitted;
         });
         await reader.tell();
-        const { outside, failed } = await reader.readAll(newestFirst([...repos, ...parents]), all, waiting);
+        const outside = await reader.readAll(newestFirst([...repos, ...parents]), all, waiting);
         for (const { sessionId } of outside) {
             for (const { slug, ledgerKey, commonDir } of loadTargetRecord(home, sessionId)?.targets ?? []) {
                 if (commonDir !== null && isCaptureAllowed(home, { worktree: ledgerKey, consent: commonDir }, () => slug))
                     reader.addPlace(slug, commonDir, ledgerKey);
             }
         }
-        const placed = outside.length + before.length === 0 ? { nowhere: 0, failed: 0 } : await reader.placeByCommits([...outside, ...before]);
-        saveProgress(home, { done: all, of: all, failed: failed + placed.failed, nowhere: placed.nowhere });
+        const nowhere = outside.length + before.length === 0 ? 0 : await reader.placeByCommits([...outside, ...before]);
+        reader.save({ done: all, of: all, nowhere, ended: true }, reader.missed.values());
     }
     catch (error) {
         if (!(error instanceof Stopped))

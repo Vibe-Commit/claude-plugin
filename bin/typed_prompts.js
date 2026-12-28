@@ -8,7 +8,9 @@
  */
 import { statSync } from "node:fs";
 import { agentForTranscript, dialectFor } from "./agents/registry.js";
-import { isFromLocal, localEnd } from "./locals_first.js";
+import { isCopyOfDeleted } from "./deleted_copies.js";
+import { deletedPath, readErased } from "./erased_list.js";
+import { isFromLocal, localEnd, wasLocals } from "./locals_first.js";
 import { switchesToCloud, wasLocalOnce } from "./mode.js";
 import { countsTowardCap, isWrittenAfter, isLocalCommand, promptBegins, recordsIn } from "./pending_bound.js";
 import { fileState, loadSessionState } from "./state.js";
@@ -172,11 +174,21 @@ export function isOwnRest(path, from, to, endedAt, timeOf) {
     const latest = (record) => timeOf?.(record) ?? (countsTowardCap(record) ? Infinity : null);
     return timeOf !== null && !promptBegins(path, from, to) && !promptsIn(path, from, to, -Infinity, timeOf).typed && !isWrittenAfter(path, from, to, endedAt + LATE_MS, latest);
 }
+/**
+ * The list of deleted sessions can't be read, so each could be on it (`isDeletedFromLocal`). Not one in which every prompt was typed since the last switch to the
+ * cloud, and that local mode has no record of: that one never was in local mode. One that names an original is held as its copy (`isCopyOfDeleted`).
+ */
+export function isNewWithoutList(home, env, sessionId, transcript) {
+    if (readErased(home, deletedPath(home)) !== "unreadable" || wasLocals(home, sessionId))
+        return false;
+    const { typed, before } = promptsIn(transcript, 0, Infinity, switchesToCloud(home).at(-1) ?? Infinity, timesOf(home, env, transcript));
+    return typed && !before;
+}
 /** Is this session, with nobody's prompt since the last switch to the cloud, still local mode's? For `connect`'s test capture, which no hook speaks for. */
 export function isStillLocals(home, env, { sessionId, repoKey, transcript, size }) {
     if (!wasLocalOnce(home))
         return false;
-    if (isFromLocal(home, sessionId))
+    if (isFromLocal(home, sessionId) || isCopyOfDeleted(home, env, sessionId, transcript))
         return true;
     const { typed, before } = promptsIn(transcript, fileState(loadSessionState(home, { repoKey, sessionId }), "main").sentOffset, size, typedFrom(home, transcript, switchesToCloud(home).at(-1) ?? Infinity), timesOf(home, env, transcript));
     return before && !typed;

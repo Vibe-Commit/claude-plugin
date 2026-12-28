@@ -14,6 +14,7 @@ import { HISTORY } from "../copy/history.js";
 import { LOCAL } from "../copy/local.js";
 import { loadCredential } from "../credential.js";
 import { isErased } from "../erased_list.js";
+import { takeOffDeleted } from "../locals_first.js";
 import { historyView, agreedTo, claimMove, copyName, covers, isSettled, isStillAsked, isUpto, mayWait, moveWaits, noteDone, openPlan, readDone, readNow, readPlan, saveCounted, saveNow, savePlan, stopPlan, troubleSince } from "../history_state.js";
 import { queueCommits, withPaths } from "../history_lines.js";
 import { agentEnds, asker, cloudName, endOf, historyAccount, isChosen, listSessions, localExport, saveMoved } from "../history_moves.js";
@@ -235,6 +236,12 @@ async function movePlan(home, env, plan, now, selfPath) {
     const isDone = (session, repo) => readDone(home).some((one) => one.account === plan.identity && one.id === session.session_id && one.repo === repo && one.kind !== "known" && isUpto(one, plannedEnd(session, repo) ?? 0));
     /** ⛔ It went on in local mode since the yes. Another process could do nothing with it either: `status` counts it as left, and names the command that offers it again. */
     const wentOn = (session) => reposOf(session).some((repo) => !isDone(session, repo) && !covers(planned.get(copyName({ id: session.session_id, repo })), { end: endOf(session), agents: agentEnds(session) }));
+    /** ⛔ All of Local's copy as it is now, for each repository, and by a yes: only then is one that was deleted before a session like any other again. */
+    const takeOffIfDone = (session) => {
+        const done = readDone(home).filter((one) => one.account === plan.identity && one.id === session.session_id && isSettled(one) && isUpto(one, endOf(session))).map(({ repo }) => repo);
+        if (reposOf(session).length > 0 && reposOf(session).every((repo) => done.includes(repo)))
+            takeOffDeleted(home, session.session_id);
+    };
     const reposOf = (one) => one.repos.filter((repo) => repo in plan.repos && plannedEnd(one, repo) !== undefined);
     const goOn = () => {
         if (!may())
@@ -258,6 +265,8 @@ async function movePlan(home, env, plan, now, selfPath) {
         count(false);
         for (const session of sessions) {
             const id = session.session_id;
+            // One that a stop left there.
+            takeOffIfDone(session);
             if (isErased(home, id) || reposOf(session).every((repo) => isDone(session, repo)))
                 continue;
             if (wentOn(session))
@@ -287,6 +296,7 @@ async function movePlan(home, env, plan, now, selfPath) {
             for (const repo of reposOf(session))
                 if (!notYet.has(repo))
                     await moveCopy({ id, repo, slug: plan.repos[repo] }, found.exported);
+            takeOffIfDone(found.exported.session);
         }
         for (const [repo, slug] of Object.entries(plan.repos))
             if (!notYet.has(repo) && isChosen(home, slug)) {

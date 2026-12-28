@@ -14,7 +14,7 @@
  */
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { canonicalHookEvent, dialectFor } from "./agents/registry.js";
-import { isErased } from "./erased_list.js";
+import { deletedLastAt, isErased } from "./erased_list.js";
 import { readFirings } from "./firing.js";
 import { SESSION_END_EVENT } from "./hooks/session_end.js";
 import { cloudName, endOf, historyAccount, localExport, saveMoved } from "./history_moves.js";
@@ -22,9 +22,11 @@ import { isSettled, isUpto, mayWait, readDone, readNow, saveNow } from "./histor
 import { askConversation, uploadCopy, withLabels } from "./history_upload.js";
 import { endPackage } from "./local_package.js";
 import { withPaths } from "./history_lines.js";
+import { isCopyOfDeleted } from "./deleted_copies.js";
 import { hasMoreInLocal, hasRestInLocal, isDeletedFromLocal, isFromLocal, isOlder, letSessionGo, localEnd } from "./locals_first.js";
 import { normalizeSlug } from "./consent.js";
-import { deleteDue, modeChanged, switchesToCloud, wasLocalAt, wasLocalOnce } from "./mode.js";
+import { deleteDue, modeChanged, switchesToCloud, wasLocalAt, wasLocalOnce, wentLocalAfter } from "./mode.js";
+import { HOOK_WAITS_MS } from "./mode_switch.js";
 import { askedAgain } from "./open_turns.js";
 import { onDisk } from "./packed_sessions.js";
 import { isWrittenAfter } from "./pending_bound.js";
@@ -33,10 +35,16 @@ import { overwriteSecretsInSpan } from "./secrets/overwrite.js";
 import { forgetCommits, prependSpool, WIRE_RUNGS } from "./spool.js";
 import { fileState, loadSessionState, saveSessionState, withFileState } from "./state.js";
 import { findSubagentTranscripts, standingNow } from "./session_targets.js";
-import { promptsIn, recordedTo, timesOf, typedFrom } from "./typed_prompts.js";
+import { isNewWithoutList, promptsIn, recordedTo, timesOf, typedFrom } from "./typed_prompts.js";
 /** An agent whose records have no times: that it worked since says that somebody went on. An ending doesn't, unless its log has more. */
 const workedSince = (home, sessionId, hook, since) => hook.event !== SESSION_END_EVENT ||
     readFirings(home, sessionId).firings.some(({ firing }) => firing.at >= since && firing.at <= hook.at && canonicalHookEvent(dialectFor(firing.agent), firing.event) !== SESSION_END_EVENT);
+/**
+ * No switch to the cloud is noted before this hook of a deleted session. Is it really from before local mode? ⛔ Only when a switch to local mode is noted after it,
+ * and it is older than the last delete: the notes are lost with the mode file, and a round through local mode makes new ones. And not when it is older than a note is
+ * kept: then it can be from between two times in local mode.
+ */
+const isFromBeforeLocal = (home, at) => at >= Date.now() - HOOK_WAITS_MS && at < (deletedLastAt(home) ?? -Infinity) && wentLocalAfter(home, at);
 /**
  * ⛔ HAS SOMEBODY GONE ON WITH THE SESSION SINCE THE SWITCH TO THE CLOUD? Only then a hook speaks for all of it, and what local mode recorded goes up with it. That
  * is so when somebody typed a prompt since, before the hook came; the switch is the last one before the hook. No other event says it, `Stop` neither: a turn can
@@ -53,24 +61,27 @@ function mayGo(r, hook) {
     if (wasLocalAt(home, hook.at))
         return [];
     // No switch is noted, or the clock was ahead at the last one: no hook's time says anything then.
-    if ((switches.at(-1) ?? Infinity) > Date.now() && isFromLocal(home, sessionId))
+    const isCopy = isCopyOfDeleted(home, env, sessionId, transcript);
+    if ((switches.at(-1) ?? Infinity) > Date.now() && (isCopy || isFromLocal(home, sessionId)))
         return [];
+    const isDeleted = isDeletedFromLocal(home, sessionId) && !isNewWithoutList(home, env, sessionId, transcript);
     // From before local mode.
     if (since === undefined)
-        return r.targets;
+        return (isDeleted || isCopy) && !isFromBeforeLocal(home, hook.at) ? [] : r.targets;
+    // ⛔ What was deleted lies in front of the new prompt, and an agent can sum it up behind it. So a new prompt doesn't let it go either.
+    if (isDeleted || isCopy)
+        return [];
     const [timeOf, from] = [timesOf(home, env, transcript), typedFrom(home, transcript, since)];
     const size = statSync(transcript, { throwIfNoEntry: false })?.size ?? 0;
     const end = localEnd(home, sessionId);
     const account = historyAccount(home, r.url, env, r.credential);
     const moved = end === null ? [] : readDone(home).filter((one) => one.id === sessionId && one.account === account && isSettled(one) && isUpto(one, end) && (one.agreedMs ?? 0) >= since).map(({ repo }) => normalizeSlug(cloudName(repo)));
-    // ⛔ What local mode recorded is known no more then, so the rest of a turn that went on there looks like the cloud's own.
-    const isDeleted = isDeletedFromLocal(home, sessionId);
     let wentOn = null;
     return r.targets.filter(({ ledgerKey: repoKey, slug }) => {
         const { sentOffset } = fileState(loadSessionState(home, { repoKey, sessionId }), "main");
         if (moved.includes(normalizeSlug(slug)))
             return true;
-        if (!hasRestInLocal(home, { repoKey, sessionId }, size) && !isDeleted && !promptsIn(transcript, sentOffset > size ? 0 : sentOffset, hook.main, from, timeOf).before)
+        if (!hasRestInLocal(home, { repoKey, sessionId }, size) && !promptsIn(transcript, sentOffset > size ? 0 : sentOffset, hook.main, from, timeOf).before)
             return true;
         return (wentOn ??= timeOf === null ? workedSince(home, sessionId, hook, since) : promptsIn(transcript, 0, hook.main, from, timeOf, recordedTo(home, sessionId, size), hook.at).typed);
     });
@@ -172,7 +183,7 @@ export async function localPartFirst(r) {
     const { home, hook, sessionId } = r;
     if (!wasLocalOnce(home))
         return null;
-    const targets = hook === "named" ? r.targets : hook !== null ? mayGo(r, hook) : isFromLocal(home, sessionId) ? [] : r.targets;
+    const targets = hook === "named" ? r.targets : hook !== null ? mayGo(r, hook) : isFromLocal(home, sessionId) || isCopyOfDeleted(home, r.env, sessionId, r.transcript) ? [] : r.targets;
     const isOld = hook !== null && hook !== "named" && isOlder(home, hook.at);
     const only = isOld && targets.length > 0 ? letGoAsSeen(r, targets, hook) : null;
     const going = isOld && only === null ? [] : targets;

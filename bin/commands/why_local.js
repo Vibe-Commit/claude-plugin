@@ -1,9 +1,10 @@
 /** What `why` does more in local mode: before the question it tells the package what git knows about the commits, and with the answer it says what is known about the ones with no session. */
 import { COMMANDS, shortDate } from "../copy/index.js";
 import { LOCAL } from "../copy/local.js";
+import { gitProbe } from "../git.js";
 import { channelCommand } from "../install.js";
 import { looksAtLocal, modeAt } from "../mode.js";
-import { readingNow } from "../old_sessions.js";
+import { neverReadEnds, readIn, readingNow } from "../old_sessions.js";
 import { terminalSafe } from "../printable.js";
 import { resolveProjectKeys } from "../project.js";
 /** The newest ones, so that somebody waits for seconds. The rest come with the next question. */
@@ -23,8 +24,20 @@ const isRecord = (value) => value !== null && typeof value === "object" && !Arra
 const rows = (value) => (Array.isArray(value) ? value.filter(isRecord) : []);
 const short = (sha) => (typeof sha === "string" ? terminalSafe(sha).slice(0, 7) : "?");
 const count = (value) => (typeof value === "number" && value >= 0 ? value : 0);
+/**
+ * How many of the sessions that can't be read could have made this commit: not those that ended before somebody wrote it. ⛔ By the author's date, which an amend and
+ * a rebase keep: the first form of the commit can be in one of them.
+ */
+function couldHold(ctx, root, shas, failed) {
+    if (failed === 0 || shas.length === 0)
+        return () => failed;
+    const ends = neverReadEnds(ctx.home);
+    const out = root === null || ends.length === 0 ? null : gitProbe(root, ["log", "--no-walk", "--no-show-signature", "--format=%H %at", ...shas]);
+    const written = new Map((out ?? "").split("\n").map((line) => [line.slice(0, 40), Number(line.slice(41)) * 1000]));
+    return (sha) => Math.max(0, failed - ends.filter((ms) => ms < (written.get(sha) ?? 0)).length);
+}
 /** The page's `local` part in sentences. The cloud sends none. A part this build can't read is left out. */
-export function localAnswerLines(ctx, page, later = []) {
+export function localAnswerLines(ctx, page, later = [], root = null) {
     const local = isRecord(page) && isRecord(page.local) ? page.local : null;
     if (local === null)
         return { lines: [], said: new Set() };
@@ -33,6 +46,11 @@ export function localAnswerLines(ctx, page, later = []) {
     const reading = readingNow(ctx.home);
     const readOn = looksAtLocal(ctx.home) ? null : channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill);
     const stopped = reading !== null && !reading.running && reading.done < reading.of;
+    // A package that was told how many are left has the last word: it knows which of its own it hasn't looked at yet.
+    const knows = isRecord(local.reading) && typeof local.reading.left === "number" ? local.reading : null;
+    const noSession = rows(local.none).filter((one) => one.why === "no_session" && !later.includes(String(one.sha))).map(({ sha }) => String(sha));
+    const holds = couldHold(ctx, root, noSession, count(knows?.failed));
+    const maybe = noSession.filter((sha) => holds(sha) > 0);
     const oldest = typeof local.oldest_ms === "number" ? shortDate(local.oldest_ms, ctx.now().getTime()) : null;
     // One row for each commit of a squashed branch.
     const copies = new Map();
@@ -41,14 +59,19 @@ export function localAnswerLines(ctx, page, later = []) {
         copies.set(short(one.sha), { of, sources: [...sources, short(one.source)] });
     }
     const said = [
-        [reading?.running === true || stopped ? "" : none("no_session"), LOCAL.noSession],
+        [knows === null && (reading?.running === true || stopped) ? "" : none("no_session"), LOCAL.noSession],
+        [maybe.map(short).join(", "), (shas) => LOCAL.someNeverRead(Math.max(...maybe.map(holds)), shas)],
         [none("older_than_oldest"), (shas) => LOCAL.olderThanOldest(shas, oldest)],
         [none("made_on_github"), LOCAL.madeOnGithub],
         [later.map(short).join(", "), LOCAL.githubLater],
         [none("two_sessions"), LOCAL.twoSessions],
-        reading?.running === true
-            ? [none("still_reading", "no_session"), (shas) => LOCAL.stillReading(shas, reading.done, reading.of)]
-            : [stopped ? none("still_reading", "no_session") : none("still_reading"), (shas) => LOCAL.notAllRead(shas, readOn)],
+        ...(knows !== null ? [[none("not_all_read"), (shas) => LOCAL.notAllRead(shas, readOn)]] : []),
+        // Nobody reads here and the package still does: it reads its own saved sessions again after an update, and only it knows how far that is.
+        knows !== null
+            ? [none("still_reading"), (shas) => (reading?.running === true ? LOCAL.stillReading(shas, readIn(reading), reading.of) : LOCAL.stillReading(shas, count(knows.done), count(knows.of)))]
+            : reading?.running === true
+                ? [none("still_reading", "no_session"), (shas) => LOCAL.stillReading(shas, readIn(reading), reading.of)]
+                : [stopped ? none("still_reading", "no_session") : none("still_reading"), (shas) => LOCAL.notAllRead(shas, readOn)],
         [Array.isArray(local.no_edit_found) ? local.no_edit_found.map(short).join(", ") : "", LOCAL.noEditFound],
     ];
     const unread = reading === null && none("no_session", "older_than_oldest") !== "" ? [LOCAL.neverRead(readOn)] : [];

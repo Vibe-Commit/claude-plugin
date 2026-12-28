@@ -9,8 +9,9 @@
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { hideOutbox } from "./commit_outbox.js";
+import { readErased } from "./erased_list.js";
 import { raiseLines } from "./firing.js";
-import { cloudFile, isFileAt, machineDir, modeNow, readMode, SIGN_IN_FILES } from "./mode.js";
+import { cloudFile, deletedPath, isFileAt, machineDir, modeNow, readMode, SIGN_IN_FILES } from "./mode.js";
 import { changeMode, PERMISSIONS, DELETE_SIGN_IN, HOOK_WAITS_MS, whatIsLeft } from "./mode_switch.js";
 import { endWorkers, endWorkersNow } from "./our_workers.js";
 /** The step is done, and nothing else in the file changes. */
@@ -108,7 +109,7 @@ export async function switchToLocal(home, place) {
     await endWorkers(cloudState(home));
     if (isOver())
         return null;
-    raiseLines(cloudState(home));
+    raiseLines(home, readErased(home, deletedPath(home)));
     moveOwedOutbox(home, isFirst);
     const isSignedOut = deleteSignIn(home);
     await new Promise((resolve) => setTimeout(resolve, STARTS_MS));
@@ -117,7 +118,7 @@ export async function switchToLocal(home, place) {
     await endWorkers(cloudState(home));
     if (isOver())
         return null;
-    raiseLines(cloudState(home));
+    raiseLines(home, readErased(home, deletedPath(home)));
     moveOwedOutbox(home);
     const isGone = deleteThese(home, PERMISSIONS) && isSignedOut;
     if (isGone)
@@ -137,7 +138,7 @@ export function finishSwitch(home) {
             return;
         const stopOlderOnes = () => {
             endWorkersNow(cloudState(home));
-            raiseLines(cloudState(home));
+            raiseLines(home, readErased(home, deletedPath(home)));
             moveOwedOutbox(home);
         };
         stopOlderOnes();

@@ -11,6 +11,7 @@ export const LOCAL = {
     updateCommand: "npm install -g @vibe-commit/capture @vibe-commit/local",
     connectCommand: "vibecommit connect --local",
     addHereCommand: "vibecommit connect .",
+    turnOnCommand: (names) => (names.length === 0 ? "vibecommit connect" : `vibecommit connect ${names.join(" ")}`),
     toCloudCommand: "vibecommit connect --cloud",
     statusCommand: "vibecommit status",
     whyCommand: "vibecommit why",
@@ -23,6 +24,9 @@ export const LOCAL = {
     unwritableWhy: "This computer's mode is saved there.",
     notBoth: "`--local` and `--cloud` can't be used together.",
     recordsWhat: (summary) => `VibeCommit records ${summary} on this computer.`,
+    /** It was off, and the package hasn't taken it back yet. */
+    stillOffWhat: (names) => `Still off: ${names}.`,
+    stillOffWhy: "VibeCommit's local package hasn't confirmed the change, so nothing is recorded there yet.",
     recordsWhy: "Sessions and commits are kept in ~/.vibecommit/local. Nothing is sent anywhere.",
     recordsNothingWhat: "This computer is in local mode, and records nothing yet.",
     /** What stands in for the account (`local_sign_in.ts`). */
@@ -62,8 +66,8 @@ export const LOCAL = {
     deleteDone: "Everything VibeCommit recorded on this computer is deleted.",
     /** Which of the two lists stay. Only IDs are in them. */
     deleteKeepsErased: "One file stays, ~/.vibecommit/erased-sessions: the IDs of the sessions you erased, so that they can't come back. It holds nothing else.",
-    deleteKeepsDeleted: "One file stays, ~/.vibecommit/deleted-local-sessions: the IDs of the sessions this deletes, so that `backfill` doesn't upload them if you use an account later. It holds nothing else.",
-    deleteKeepsBoth: "Two files stay, and they hold only session IDs. ~/.vibecommit/erased-sessions: the ones you erased, so that they can't come back. ~/.vibecommit/deleted-local-sessions: the ones this deletes, so that `backfill` doesn't upload them if you use an account later.",
+    deleteKeepsDeleted: "One file stays, ~/.vibecommit/deleted-local-sessions: the IDs of the sessions this deletes, so that VibeCommit doesn't upload them by itself if you use an account later. It holds nothing else.",
+    deleteKeepsBoth: "Two files stay, and they hold only session IDs. ~/.vibecommit/erased-sessions: the ones you erased, so that they can't come back. ~/.vibecommit/deleted-local-sessions: the ones this deletes, so that VibeCommit doesn't upload them by itself if you use an account later.",
     deleteKeepsPlugin: (command) => `VibeCommit's Claude Code plugin stays, and does nothing now. To take it out: ${command}`,
     deleteNext: (again, toCloud) => `This computer stays in local mode and records nothing. To record here again: ${again}. To use the cloud: ${toCloud}`,
     deleteWaits: (when) => `Everything recorded on this computer is deleted when an agent or a VibeCommit command runs after ${when}. Until then nothing is recorded or shown.`,
@@ -140,6 +144,10 @@ export const LOCAL = {
     kept: (size, sessions) => `${sessions} ${sessions === 1 ? "session" : "sessions"}, ${size}, in ~/.vibecommit/local`,
     earlierLabel: "earlier",
     reading: (done, of) => (of === 0 ? "looking for sessions and their commits" : `${done} of ${of} sessions read, still going`),
+    /** Beside a commit with no session: one of these could have been it. */
+    someNeverRead: (count, shas) => `${count} earlier ${count === 1 ? "session" : "sessions"} couldn't be read, so ${shas} may be in ${count === 1 ? "it" : "one of them"}.`,
+    /** ⛔ No command: another try changes nothing. */
+    neverReadable: (count) => `${count} earlier ${count === 1 ? "session" : "sessions"} can't be read: ${count === 1 ? "its file is" : "their files are"} gone, or VibeCommit can't use what's in ${count === 1 ? "it" : "them"}.`,
     readingStopped: (done, of, command) => `${done} of ${of} earlier sessions are read, and nothing is reading the rest. To go on: ${command}`,
     readNowhere: (count) => `${count} ${count === 1 ? "session" : "sessions"} read that touched nothing you've chosen, so ${count === 1 ? "it isn't" : "they aren't"} kept`,
     readingFailed: (count, command) => `${count} earlier ${count === 1 ? "session" : "sessions"} couldn't be read. To try again: ${command}`,

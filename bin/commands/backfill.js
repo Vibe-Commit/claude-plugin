@@ -58,7 +58,8 @@ import { fileSize, recordCutter } from "../hooks/entry.js";
 import { fileState, loadSessionState, sealIsCurrent, sentStreams } from "../state.js";
 import { HISTORY } from "../copy/history.js";
 import { LOCAL } from "../copy/local.js";
-import { isDeletedFromLocal, isLocals } from "../locals_first.js";
+import { isCopyOfDeleted } from "../deleted_copies.js";
+import { isAllInCloud, isDeletedFromLocal, isLocals, subagentsInLocal } from "../locals_first.js";
 import { isSettled, readDone } from "../history_state.js";
 import { deletedPath, isErased, readErased } from "../erased_list.js";
 import { modeAt, readMode } from "../mode.js";
@@ -176,7 +177,13 @@ export function planBackfill(ctx, scanFn = scanMachine) {
     const isHeld = (sessionId) => !local && wasLocal && isLocals(ctx.home, sessionId) && heldHere.add(sessionId) !== undefined;
     const deletedHere = new Set();
     const isDeletedHere = (sessionId) => sessionId !== null && isDeletedFromLocal(ctx.home, sessionId) && deletedHere.add(sessionId) !== undefined;
-    const isGone = (sessionId) => erased === "unreadable" || (sessionId !== null && (erased.has(sessionId) || isHeld(sessionId)));
+    // A Codex sub-agent goes with its session, so it stays with it too. That one is counted, this one isn't.
+    const parentOf = !local && wasLocal ? subagentsInLocal(ctx.home) : new Map();
+    const staysWithParent = (sessionId) => {
+        const parentId = !local && wasLocal ? (notes.get(sessionId)?.parent ?? parentOf.get(sessionId)) : undefined;
+        return parentId !== undefined && (isDeletedFromLocal(ctx.home, parentId) || (isLocals(ctx.home, parentId) && !isAllInCloud(ctx.home, parentId)));
+    };
+    const isGone = (sessionId) => erased === "unreadable" || (sessionId !== null && (erased.has(sessionId) || isHeld(sessionId) || staysWithParent(sessionId)));
     const sentWhole = [];
     for (const repo of local ? [...scanned.repos, ...(scanned.withoutRemote ?? [])] : scanned.repos) {
         const candidates = [];
@@ -654,10 +661,10 @@ function classify(outcome, open) {
                 }
                 // A 400 that may not be final is about this session's bytes, not about the server: this session failed for now, and the run goes on.
                 if (delivery.refusalHeld === true)
-                    return { kind: "failed", reason: BACKFILL.refusedByServer };
+                    return { kind: "failed", reason: BACKFILL.refusedByServer, refused: true };
                 return { kind: "stopped", unreachable: delivery.unreachable === true };
             }
-            return { kind: "failed", reason: BACKFILL.refusedByServer };
+            return { kind: "failed", reason: BACKFILL.refusedByServer, refused: true };
         }
     }
 }
@@ -743,7 +750,7 @@ function codexChildResult(run, child, parentClose) {
     return { kind: "skipped", reason: CODEX_CHILD_SKIP_REASON[verdict] };
 }
 /** Somebody turned it off, erased it or deleted it since the yes. */
-const isNoNow = (result) => result.kind === "skipped" && [BACKFILL.turnedOff, BACKFILL.erased, BACKFILL.deletedHere].some((reason) => reason === result.reason);
+const isNoNow = (result) => result.kind === "skipped" && [BACKFILL.turnedOff, BACKFILL.erased, BACKFILL.deletedHere, BACKFILL.deletedCopy].some((reason) => reason === result.reason);
 /** Is there more to send after `sent`? Not a last line that was never finished and is longer than a request may be: it never goes. Nor a file that is gone. */
 function recordsAfter(path, sent) {
     const size = fileSize(path) ?? 0;
@@ -881,6 +888,8 @@ export function admitSession(run, candidate) {
     const found = readableFile(run.ctx.home, candidate.path);
     if ("kind" in found)
         return found;
+    if (isCopyOfDeleted(run.ctx.home, run.ctx.env, asked.sessionId, candidate.path))
+        return { kind: "skipped", reason: BACKFILL.deletedCopy };
     // Exception 1. A session of Claude Code or Pi says where it started inside its own transcript; Codex's index already did.
     if (candidate.byCommit !== true && (candidate.agent === "claude-code" || candidate.agent === "pi")) {
         const recorded = run.readCwd(candidate.path);
@@ -1003,6 +1012,8 @@ async function uploadFromOutside(run, candidate) {
     const found = readableFile(ctx.home, candidate.path);
     if ("kind" in found)
         return found;
+    if (isCopyOfDeleted(ctx.home, ctx.env, candidate.sessionId, candidate.path))
+        return { kind: "skipped", reason: BACKFILL.deletedCopy };
     // Exception 2, as in `uploadOne`.
     if (candidate.agent === "codex-cli") {
         const codex = codexAdmission(run, candidate.path, (path, sessionId) => uploadParent(run, { ...candidate, path, sessionId }), (path, sessionId) => refusalOutside(run, { ...candidate, path, sessionId }));

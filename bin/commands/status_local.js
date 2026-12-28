@@ -5,7 +5,7 @@ import { LOCAL } from "../copy/local.js";
 import { channelCommand } from "../install.js";
 import { lookForOldCopies } from "../client_copies.js";
 import { greetPackage, historyPath, packageFault } from "../local_package.js";
-import { readingNow } from "../old_sessions.js";
+import { readIn, readingNow } from "../old_sessions.js";
 import { deleteDue, personsEnv } from "../mode.js";
 import { labelled, renderErrorBlock, tildePath, wrap } from "../term.js";
 import { terminalSafe } from "../printable.js";
@@ -48,12 +48,13 @@ export async function localView(ctx) {
     const { read, unreadable } = said.sessions;
     const reading = readingNow(ctx.home);
     const goOn = channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill);
-    const left = reading === null || reading.running ? null : reading.done < reading.of ? LOCAL.readingStopped(reading.done, reading.of, goOn) : reading.failed > 0 ? LOCAL.readingFailed(reading.failed, goOn) : null;
-    const earlier = reading === null ? null : reading.running ? LOCAL.reading(reading.done, reading.of) : reading.nowhere > 0 ? LOCAL.readNowhere(reading.nowhere) : null;
+    // `backfill` tries the failed ones again with the rest.
+    const left = reading === null || reading.running ? null : reading.done < reading.of ? LOCAL.readingStopped(readIn(reading), reading.of, goOn) : reading.failed > 0 ? LOCAL.readingFailed(reading.failed, goOn) : null;
+    const earlier = reading === null ? null : reading.running ? LOCAL.reading(readIn(reading), reading.of) : reading.nowhere > 0 ? LOCAL.readNowhere(reading.nowhere) : null;
     return {
         fault: old.length > 0 ? "old-copy" : null,
         rows: [mode, labelled(INDENT, LOCAL.keptLabel, LOCAL.kept(size(said.bytes ?? 0), read)), ...(earlier === null ? [] : [labelled(INDENT, LOCAL.earlierLabel, earlier)])],
-        problem: [...copies, ...(left === null ? [] : ["", ...wrap(left, 2)]), ...(unreadable > 0 ? ["", ...wrap(LOCAL.unreadable(unreadable), 2)] : []), ...token],
+        problem: [...copies, ...(left === null ? [] : ["", ...wrap(left, 2)]), ...((reading?.never ?? 0) > 0 ? ["", ...wrap(LOCAL.neverReadable(reading.never), 2)] : []), ...(unreadable > 0 ? ["", ...wrap(LOCAL.unreadable(unreadable), 2)] : []), ...token],
         json: { problem: old.length > 0 ? "old-copy" : null, old_copies: old.map(({ path }) => path), bytes: said.bytes, sessions: said.sessions, reading },
     };
 }

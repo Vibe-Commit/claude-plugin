@@ -33,6 +33,8 @@ class RequestRefused extends TypeError {
     }
 }
 const askPackage = async (home, request, signal) => (await import("./local_package.js")).askPackage(home, request, signal);
+/** How many old sessions nobody has read yet (`oldSessionsLeft`). The package knows only the ones it was given. */
+const LEFT_HEADER = "x-old-sessions-left";
 const urlOf = (input) => new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
 async function answerLocally(home, url, init, ask) {
     if (deleteDue(home) !== null)
@@ -47,12 +49,22 @@ async function answerLocally(home, url, init, ask) {
     const signal = init?.signal ?? undefined;
     signal?.throwIfAborted();
     const body = init?.body == null ? new Uint8Array() : new Uint8Array(await new Response(init.body).arrayBuffer());
+    headers.delete(LEFT_HEADER);
     const request = { method, path: `${url.pathname}${url.search}`, headers: Object.fromEntries(headers), body };
-    let answer = await ask(home, request, signal);
-    const first = url.pathname === "/mcp" ? answer.headers["x-read-first"] : undefined;
+    if (url.pathname !== "/mcp")
+        return asResponse(await ask(home, request, signal));
+    const { oldSessionsLeft, readFirst } = await import("./old_sessions.js");
+    // Worked out for each question: a reading goes on between two of them.
+    const question = () => {
+        const left = oldSessionsLeft(home);
+        return left === null ? request : { ...request, headers: { ...request.headers, [LEFT_HEADER]: left } };
+    };
+    const answer = await ask(home, question(), signal);
+    const first = answer.headers["x-read-first"];
     // The first answer stands when the second can't be had.
-    if (first !== undefined && (await (await import("./old_sessions.js")).readFirst(home, process.env, first)))
-        answer = await ask(home, request, signal).catch(() => answer);
+    return asResponse(first !== undefined && (await readFirst(home, process.env, first)) ? await ask(home, question(), signal).catch(() => answer) : answer);
+}
+function asResponse(answer) {
     return new Response(answer.status === 204 || answer.status === 304 ? null : new Uint8Array(answer.body), { status: answer.status, headers: { ...answer.headers } });
 }
 export function guardedFetch(home, real, ask = askPackage) {

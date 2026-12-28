@@ -34,7 +34,7 @@ export const ERROR_CODES = {
     NOT_CONNECTED: { summary: "This repository is not allowed to be captured." },
     NO_CREDENTIAL: { summary: "This machine has no ingest credential." },
     MODE_FILE_UNUSABLE: { summary: "The file that says whether this computer is in local mode is missing or damaged, or other users can change it." },
-    LOCAL_PACKAGE_UNUSABLE: { summary: "The package that keeps sessions on this computer is missing or does not work." },
+    LOCAL_PACKAGE_UNUSABLE: { summary: "The package that keeps sessions on this computer is missing, does not work, or did not confirm a change." },
     STATE_FOLDER_UNWRITABLE: { summary: "VibeCommit cannot write to its own folder." },
     GRANTS_UNREADABLE: { summary: "The grants file exists but cannot be read, so capture is stopped." },
     // Both retired: where nobody can be asked, running the command is the yes (`terminal.ts`). Released versions still print them.
@@ -120,7 +120,7 @@ export const ERROR_CODES = {
     FINALIZE_OTHER_ACCOUNT: { summary: "The session was recorded under another account than the one signed in." },
     FINALIZE_STILL_WRITING: { summary: "The session's transcript changed a moment ago." },
     FINALIZE_SUBAGENT_HELD: { summary: "A sub-agent's work could not be read or sent, so the session was not closed." },
-    FINALIZE_LOCAL_SESSION: { summary: "The session is from local mode, and nobody named it or typed in it since." },
+    FINALIZE_LOCAL_SESSION: { summary: "The session, or the one it was copied from, may be from local mode, so it stays on this computer." },
     FINALIZE_REFUSED: { summary: "The server declined to close the session on this attempt." },
     DELIVERY_FAILED: { summary: "The session could not be delivered; nothing was closed." },
     INGEST_URL_UNAVAILABLE: { summary: "The ingest address from the environment is unusable." },

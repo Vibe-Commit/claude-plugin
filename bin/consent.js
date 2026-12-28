@@ -618,7 +618,9 @@ export function updateGrants(home, change, patch) {
     const { read, extras } = readGrantsWithExtras(home);
     if (read.kind === "unreadable")
         throw new GrantsUnreadableError();
-    const next = change(read.kind === "ok" ? read.grants : EMPTY_GRANTS);
+    // ⛔ A lost list takes every "off" with it, and the package still has them. A new one begins with those, or `connect` would take what isn't on it for chosen again.
+    const lost = modeAt(home) === "local" ? { ...EMPTY_GRANTS, excluded: readAccountState(home).account?.excluded ?? [] } : EMPTY_GRANTS;
+    const next = change(read.kind === "ok" ? read.grants : lost);
     const clean = {
         disclosed_at: next.disclosed_at,
         owners: [...new Set(next.owners.map(normalizeOwner).filter((o) => o !== ""))],

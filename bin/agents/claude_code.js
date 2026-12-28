@@ -33,16 +33,19 @@ const CLAUDE_CLIENT_BUDGET_MS = 5_000;
  * be asserted at all — see `test/agent-registry.test.ts`, which also states what
  * the assertion cannot see: a drift in the file itself.
  *
- * Its own timeouts are in SECONDS (8, 8, 10). Every value is above the client
+ * ⚠ The agent counts from the start of the process, the client from the start of its own code. On a very busy computer seconds lie between the two, so 8 was too
+ * few for a budget of 5: of 5,320 ends of a turn in 30 days, 8 were cut off before they had left their line, after 8.5 to 9.7 seconds and one after 50.
+ *
+ * Its own timeouts are in SECONDS (15, 15, 10). Every value is above the client
  * budget above, which is the relation that lets the client's watchdog fire
  * first; below that line the agent kills the process and the exit-0 contract
  * goes with it.
  */
-const CLAUDE_REGISTERED_STOP_MS = 8_000;
-const CLAUDE_REGISTERED_PRECOMPACT_MS = 8_000;
+const CLAUDE_REGISTERED_STOP_MS = 15_000;
+const CLAUDE_REGISTERED_PRECOMPACT_MS = 15_000;
 const CLAUDE_REGISTERED_SESSION_END_MS = 10_000;
 /**
- * `SessionStart` reuses `Stop`'s two clocks and has no fast path of its own.
+ * `SessionStart` has `Stop`'s client budget and no fast path of its own. What Claude Code gives it didn't grow with `Stop`'s: somebody waits for it.
  *
  * ⛔ **A logged shortcut** — gstack-shortcut(dec-e650afbf), eng review D7 · B,
  * Alexander's choice over a 1.5 s cap. The ceiling: a hung `SessionStart` can
@@ -50,7 +53,7 @@ const CLAUDE_REGISTERED_SESSION_END_MS = 10_000;
  * Upgrade when a measurement or a user report shows session-start delay, or
  * before slice 2's grants fetch is built into this handler.
  */
-const CLAUDE_REGISTERED_SESSION_START_MS = CLAUDE_REGISTERED_STOP_MS; // gstack-shortcut(dec-e650afbf)
+const CLAUDE_REGISTERED_SESSION_START_MS = 8_000; // gstack-shortcut(dec-e650afbf)
 /**
  * The longest folder name Claude Code writes verbatim.
  *
