@@ -6,8 +6,7 @@ All notable changes to this plugin will be documented here.
 
 ### Changed
 
-- **The bundled client is capture 0.32.0.** What changed in it is in [the client's README](https://www.npmjs.com/package/@vibe-commit/capture),
-  under "Searching with a question (0.32.0)".
+- **The bundled client is capture 0.32.0.**
 - **Your agent can look for earlier sessions with a question or a few words.** The best match comes first. Before, every word had to stand in
   one message. In local mode the search stays as it is until the next version of `@vibe-commit/local`.
 - If the npm package is installed on the same computer, update it too, and restart your coding agents.
@@ -16,8 +15,7 @@ All notable changes to this plugin will be documented here.
 
 ### Changed
 
-- **The bundled client is capture 0.31.2.** What changed in it is in [the client's README](https://www.npmjs.com/package/@vibe-commit/capture),
-  under "(0.31.2)".
+- **The bundled client is capture 0.31.2.**
 - **If you turn off a whole owner (`vibecommit off <owner>/`) on another computer or in Settings, this one now stops too, once your account
   has refused an upload from the repository.** Before, it went on sending those sessions; your account refused them and stored nothing. If you
   turn the owner on again, what waited here is uploaded by itself. An older copy of VibeCommit goes on sending, so update it on all your
@@ -39,8 +37,7 @@ All notable changes to this plugin will be documented here.
   Before, if the repository had been turned off on another computer and this one knew it only from a refused upload, nothing was recorded
   here. When you turned it on again elsewhere, it could go on here too, and what you did in the meantime could be uploaded.
 - **`vibecommit connect <owner/repo>` turns a repository on again that was turned off on another computer.** Before, if you had chosen its owner on
-  this computer, it said that the repository is already on, but it stayed off. What else changed is in
-  [the client's README](https://www.npmjs.com/package/@vibe-commit/capture), under "(0.31.1)".
+  this computer, it said that the repository is already on, but it stayed off.
 - A known limit is now written down: Claude Code gives this plugin 1.5 seconds at the end of a session. On a very busy computer that can be too short,
   and the last turn stays open until you go on with the session or run `vibecommit finalize --session <ID>`.
 - If the npm package is installed on the same computer, update it too.
@@ -52,7 +49,7 @@ All notable changes to this plugin will be documented here.
 - **The bundled client is capture 0.31.0. With this plugin alone, a commit that your session makes in another repository you chose is now linked to
   that session.** Until now such a commit had no link, because this plugin installs no commit hooks. The session is then uploaded to that repository
   too, and everyone who can read that repository's sessions can read all of it. If VibeCommit can't be sure that the session made the commit, it
-  makes no link. What else changed is in [the client's README](https://www.npmjs.com/package/@vibe-commit/capture), under "(0.31.0)".
+  makes no link.
 - **A session that was started in a folder you chose is no longer left out because something about it can't be told,** such as where a part of it
   ran. So its copy can hold work from outside the folder. That copy is private to you.
 - `vibecommit backfill` can now link some commits of earlier sessions too. For those, the commit's ID and the paths of the files it changed go up as
@@ -65,8 +62,7 @@ All notable changes to this plugin will be documented here.
 ### Changed
 
 - **The bundled client is capture 0.30.3. Two `vibecommit off` or `vibecommit connect` commands at the same moment no longer undo each other.**
-  Until now both said it was done, and a repository you had turned off could go on being recorded. What else changed is in
-  [the client's README](https://www.npmjs.com/package/@vibe-commit/capture), under "(0.30.3)".
+  Until now both said it was done, and a repository you had turned off could go on being recorded.
 - **When your agent saves a session itself with `commit_conversation`, known secrets in it are now overwritten on your machine too.** Before, only
   our server removed them.
 - If the npm package is installed on the same computer, update it too. An older copy doesn't wait for the others and can still undo a choice.
@@ -77,8 +73,7 @@ All notable changes to this plugin will be documented here.
 
 - **The bundled client is capture 0.30.2. A session you deleted from local mode is no longer uploaded by itself if you use an account later, even
   if you type in it again.** Until now, a new prompt in a session you had deleted with `vibecommit off --local --delete` uploaded it to your
-  account from its start. This holds for what you deleted with 0.30.1 or later. What else changed is in
-  [the client's README](https://www.npmjs.com/package/@vibe-commit/capture), under "(0.30.2)".
+  account from its start. This holds for what you deleted with 0.30.1 or later.
 - **This plugin's hooks can take up to 15 seconds at the end of a turn and before a compaction, not 8.** On a very busy computer 8 were sometimes
   too few, and the turn was uploaded only some minutes later. Hooks that the npm package has already set up for an account keep 8.
 - In local mode, a repository you had turned off is recorded again once you choose it again. If you chose it again with an earlier version, run
@@ -93,8 +88,7 @@ All notable changes to this plugin will be documented here.
 ### Changed
 
 - **The bundled client is capture 0.30.1. It repairs ways in which a session from local mode could be uploaded although you hadn't said yes.**
-  This matters only if you use local mode or have used it. What each of them was, and what still can happen, is in
-  [the client's README](https://www.npmjs.com/package/@vibe-commit/capture), under "(0.30.1)".
+  This matters only if you use local mode or have used it.
 - Going on with a session in another agent, with `resume_session`, no longer uploads what local mode recorded of it after a no.
 - `vibecommit backfill` leaves out the sessions you deleted with `vibecommit off --local --delete`, and says how many. This doesn't cover what
   you deleted with 0.30.0.
@@ -180,8 +174,7 @@ All notable changes to this plugin will be documented here.
 
 ### Changed
 
-- **The bundled client is capture 0.28.1. It finds more secrets.** A password or key named by a quoted name is now also overwritten before
-  upload when it stands inside another quoted value, or right behind one.
+- **The bundled client is capture 0.28.1. It finds more secrets** and overwrites them before upload.
 - `vibecommit backfill` no longer stops its whole run at one old session that the server refuses. It goes on with the others.
 - The wait before a refused upload is sent again now runs from the server's answer. After a long upload the next try could come at once.
 - If the npm package is installed on the same computer, update it too.
@@ -191,7 +184,7 @@ All notable changes to this plugin will be documented here.
 ### Changed
 
 - **The bundled client is capture 0.28.0. It also records Pi,** the terminal agent from earendil-works/pi. This plugin sets up Claude Code
-  only: to record Pi, install the CLI and run `vibecommit connect`. See the capture client's README, in the section "Pi (0.28.0)".
+  only: to record Pi, install the CLI and run `vibecommit connect`. [What isn't recorded in Pi](https://vibecommit.ai/docs#pi) is on the website.
 - **If you use Pi on this computer, update this plugin and the npm package both.** An older copy of the client leaves Pi's turns alone, and
   later turns of that session with them.
 - `vibecommit resume` can go on with a session in Pi, and with one from Pi in Claude Code.
@@ -208,8 +201,8 @@ All notable changes to this plugin will be documented here.
   They are now uploaded with the session. Everyone who can read a repository's sessions sees all of a session that touched it.
 - **What counts for a repository doesn't change.** The client marks the records from elsewhere, and VibeCommit links no commit, edit or other
   work from them.
-- **More secrets are overwritten before upload:** PyPI, Vault and Terraform tokens, and the passwords and keys in `.netrc`, `.pgpass`, `.ini`
-  files such as `.pypirc`, and a kubeconfig. It is still a list of patterns: a secret it has no pattern for is uploaded.
+- **More secrets are overwritten before upload,** PyPI, Vault and Terraform tokens among them. A secret the scrubber doesn't know is still
+  uploaded.
 - **Two things still stay out:** a conversation VibeCommit already recorded, when `vibecommit resume` or `resume_session` loads it or Claude
   opens the file that `vibecommit read` wrote, and Claude Code's internal records, such as the summary it writes when it compacts a
   conversation.
@@ -256,8 +249,7 @@ All notable changes to this plugin will be documented here.
 
 - **The bundled client is capture 0.25.0, which overwrites secrets on your machine before it uploads a transcript.** Earlier versions
   uploaded them, and our server replaced them. The server still checks everything it receives, and your record looks the same:
-  `[REDACTED:<kind>]`. It works from a list of patterns, so a secret that matches none of them is still uploaded. See the capture
-  client's README, in the section "Secrets are overwritten on your machine, before upload (0.25.0)".
+  `[REDACTED:<kind>]`. A secret the scrubber doesn't know is still uploaded.
 
 ## [1.1.11]
 
@@ -266,8 +258,7 @@ All notable changes to this plugin will be documented here.
 - **The bundled client is capture 0.24.2, which uploads plans.** Claude Code saves a plan in `~/.claude/plans`, outside the
   repository, so earlier versions withheld the file. A `.md` file directly in that folder (or in `$CLAUDE_CONFIG_DIR/plans`) is now
   treated as if it were in the repository. The folder holds plans for all your projects, so if the agent opens one written for
-  another project, that text is uploaded with the session. See the capture client's README, in the section
-  "Plans are uploaded (0.24.2)".
+  another project, that text is uploaded with the session.
 
 ## [1.1.10]
 
@@ -284,8 +275,7 @@ All notable changes to this plugin will be documented here.
 ### Changed
 
 - **The bundled client is capture 0.24.0.** It also records Google Antigravity's terminal, `agy`. This plugin sets up Claude Code
-  only: to record Antigravity, install the CLI and run `vibecommit connect`. See the capture client's README, in the section
-  "Google Antigravity (0.24.0)".
+  only: to record Antigravity, install the CLI and run `vibecommit connect`.
 
 ## [1.1.8]
 
@@ -303,34 +293,27 @@ All notable changes to this plugin will be documented here.
 
 - **The bundled client is capture 0.22.0.** Each repository gets its own CodeRabbit connection, with its own
   token and Review scope. `integrations disconnect coderabbit` takes one `--repo`, and `--scope-removed` is
-  gone. See the capture client's README, in the section "One CodeRabbit connection per repository (0.22.0)".
+  gone.
 
 ## [1.1.6]
 
 ### Changed
 
 - **The bundled client is capture 0.21.1.** `integrations connect coderabbit` says what to do when CodeRabbit
-  answers 401 or 403 before anything is made there. See the capture client's README, in the section "What to
-  do when CodeRabbit refuses the key (0.21.1)".
+  answers 401 or 403 before anything is made there.
 
 ## [1.1.5]
 
 ### Changed
 
 - **The bundled client is capture 0.21.0.**
-- **One more thing a copy of a session keeps readable.** A copy of a session made for a repository other than
-  the one a record ran in withholds that record's text. The id of a message passed between two sessions (a
-  lowercase version-4 UUID) now stays readable in two places, and only in such a record: the received record's
-  `origin.msg_id`, and the `msg_id` in the text of a result that is exactly
-  `{"success":true,"message":…,"msg_id":<UUID>}`. In that result `success: true` stays readable and the
-  `message` is withheld. The rule goes by the shape of the result and not by the tool's name, so any tool whose
-  result has that shape keeps its id the same way. Nothing else of those records is kept, and an id that is
-  not such a UUID is withheld as before.
-- **Commit observation and keyed line hashes need the git hooks that `vibecommit connect` installs.** This
-  plugin installs no git hooks, so a plugin-only install observes no commits: that part of capture 0.21.0
-  does nothing for you until you install the CLI and connect a repository. What it collects, what it leaves
-  out and how to stop it are in the capture client's README, in the section "Commits are observed whether or
-  not a session is recording, and linked to sessions by keyed line hashes (0.21.0)".
+- **One more thing a copy of a session keeps readable.** A copy made for another repository than the one a
+  record ran in withholds that record's text. The ID of a message passed between two sessions now stays
+  readable in it.
+- **Recording commits needs the git hooks that `vibecommit connect` installs.** This plugin installs no git
+  hooks, so with the plugin alone VibeCommit doesn't see commits you make while no session is recording. For
+  that, install the CLI and connect a repository. [What we upload](https://vibecommit.ai/docs/what-we-upload)
+  says what is sent with a commit.
 
 ## [1.1.4]
 
@@ -517,7 +500,7 @@ changes, so this one brings everything below, and the bundled client, to install
   Hits and entries carrying `in_this_pr` are described as having no label, prompts or `read`, and
   the tools explain code "from the sessions behind it". The file-lane paragraph says git ignores the
   `.vibecommit/conversations/` folder (never `git add -f` it), and that your capture leaves out what a
-  command naming that folder returns except in the cases the capture client's README lists. The hooks-installed check that
+  command naming that folder returns, with a few exceptions. The hooks-installed check that
   asked a retired tool is gone; the successor bullet now says the assertion lets `explain_code` follow
   the new sha back. The SKILL.md frontmatter, README, `plugin.json` and `marketplace.json` name the new
   tools. Canonical here; `vibecommit-mcp`'s `rules_body.ts` and `claude_code.ts` mirror it (D117 §2),
