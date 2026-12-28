@@ -2,6 +2,23 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.25]
+
+### Changed
+
+- **The bundled client is capture 0.30.2. A session you deleted from local mode is no longer uploaded by itself if you use an account later, even
+  if you type in it again.** Until now, a new prompt in a session you had deleted with `vibecommit off --local --delete` uploaded it to your
+  account from its start. This holds for what you deleted with 0.30.1 or later. What else changed is in
+  [the client's README](https://www.npmjs.com/package/@vibe-commit/capture), under "(0.30.2)".
+- **This plugin's hooks can take up to 15 seconds at the end of a turn and before a compaction, not 8.** On a very busy computer 8 were sometimes
+  too few, and the turn was uploaded only some minutes later. Hooks that the npm package has already set up for an account keep 8.
+- In local mode, a repository you had turned off is recorded again once you choose it again. If you chose it again with an earlier version, run
+  `vibecommit connect <owner/repo>` once more. That alone may not save what you did there in the meantime; `vibecommit backfill` reads those
+  sessions.
+- In local mode, your agent is told how many earlier sessions are left to read, and no longer hears "still being read" for good. This also needs
+  `@vibe-commit/local` 1.0.2 or later.
+- If the npm package is installed on the same computer, update it too. What concerns deleted sessions holds only once both are updated.
+
 ## [1.1.24]
 
 ### Changed
