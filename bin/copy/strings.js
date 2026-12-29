@@ -256,7 +256,7 @@ export const HELP = {
                 ["1", "Failed."],
                 ["2", "Bad arguments."],
                 ["3", "Not connected."],
-                ["4", "No conversation recorded for those lines."],
+                ["4", "No conversation recorded for those lines, or they weren't looked up."],
             ],
         },
         report: {
@@ -463,6 +463,8 @@ export const STATUS = {
     },
     /** A 404 (an older server), a timeout, a 5xx or an answer off the contract: never a guess at a reason. */
     routeUnavailable: "Couldn't check where this repository's captures go.",
+    /** On here, and turned off elsewhere in a way that leaves the account without a yes: the server takes nothing. */
+    onHereOnly: (command) => `It's on here but not in your account, so your account takes nothing from it. To turn it on there too: ${command}`,
     /**
      * Slice 2 (S4), brief §3.3: the machine screen's account rows, after `off` and before `held`. `on account` lists what the
      * user's account grants that THIS machine has not named (an owner as `owner/`); the second line says what to do about it.
@@ -1586,6 +1588,8 @@ export const PICKER = {
     noChangesPlain: "No choice was saved.",
     /** CR-PRB T12 (4.11): a name that is already on. Verbatim from the plan. */
     namedAlreadyOn: (name) => `${name} is already on.`,
+    /** The account had no yes for it: turned off on another computer, or never told. */
+    onInAccountNow: (names, count) => `${names} ${count === 1 ? "wasn't on in your account. It is now." : "weren't on in your account. They are now."}`,
     /** The enter-with-nothing lines (D5). */
     nothingGranted: (connect) => `Nothing granted. Run \`${connect}\` again any time.`,
     noChanges: (summary) => `No choice was saved. Capture stays on for ${summary}.`,
@@ -1679,6 +1683,8 @@ export const PICKER = {
     onFor: (summary) => `Capture is on for ${summary} on this machine.`,
     stopOne: "To stop one repo, run inside it:",
     onNewLaptop: (names) => `Capture is on for ${names} on this machine.`,
+    /** An `off` that ran at the same time turned off what this run had turned on, and its word is the later one. */
+    offAgain: (names, count) => `${names} ${count === 1 ? "is off again: another command turned it" : "are off again: another command turned them"} off while this one was running.`,
     onNewLaptopProof: "No clone of it is here yet. Clone one and open a coding agent in it; that session is captured.",
     // --- Slice 2 (S4 part 3, capture 0.8.0): the account's grants in `connect`. Brief §2-§3, VQ's rulings 2026-10-24. ---
     /** The group of account grants this machine has not named (§2): numbered, unticked until chosen, like any other row. */
@@ -1771,12 +1777,19 @@ export const OFF = {
     grantsUnreadableWhy: "Capture is already stopped for this repository while the file can't be read, and this clone's own consent was withdrawn.",
     grantsUnreadableFixLabel: "Fix the file or move it aside, then run:",
     alreadyOff: "Capture was already off for this repository.",
+    /** It was off on this machine, and the account has been told once more: it may have had it on. */
+    alreadyOffTold: (name) => `${name} was already off on this machine. It's off on your account too.`,
+    alreadyOffHere: (name) => `${name} was already off on this machine.`,
     /**
      * Slice 2 (S4), brief §2 and §5. On a machine with a credential the exclusion is also queued for the account and synced
      * (3 s), so the success line says where else it reaches; `unsyncedOthers` says who keeps capturing until they sync; and
      * `notSentYet` is the design's sentence for a write that could not reach the server (it stays queued).
      */
     doneSlugAccount: (slug) => `Turned off ${slug} for every clone on this machine, and on your other machines running VibeCommit 0.8.0 or later once they sync.`,
+    /** A whole owner: other machines go on sending, because the account's list of what is off names repositories only. */
+    doneOwnerAccount: (name) => `Turned off ${name} for every clone on this machine. A machine where ${name} is still on goes on sending until you turn it off there too. Your account refuses what it sends, except from repositories you chose by name, or if that machine has never synced.`,
+    ownerNotSentYet: "Stopped here. Your account doesn't know yet; it will retry.",
+    ownerNotSentStopped: "Stopped here. Your account doesn't know yet.",
     // ⛔ A 0.6.x/0.7.0 machine never syncs, so every sentence about "your other machines" names the version that does (VQ, on #87).
     unsyncedOthers: (n) => n === 1
         ? "1 of your machines hasn't synced and keeps capturing it until it syncs on VibeCommit 0.8.0 or later."
@@ -1784,6 +1797,9 @@ export const OFF = {
     notSentYet: "Stopped here. Your other machines running VibeCommit 0.8.0 or later don't know yet; it will retry.",
     /** The write was stopped, not just unsent (a 400, a 401, too large, unreadable): "it will retry" would be false, so it does not say so. */
     notSentStopped: "Stopped here. Your other machines running VibeCommit 0.8.0 or later don't know yet.",
+    /** For an `off` that repeats one: the first may have reached the account long ago. */
+    repeatNotSentYet: "Stopped here. Your other machines running VibeCommit 0.8.0 or later may not know yet; it will retry.",
+    repeatNotSentStopped: "Stopped here. Your other machines running VibeCommit 0.8.0 or later may not know yet.",
     /** The account already had it turned off (another machine, or the dashboard); this machine now agrees. */
     alreadyOffAccount: "Already off on your account; now off on this machine too.",
     /** 4.15 (T15): a name the account already turned off. The name is the owner/repo as given (normalised). */
@@ -1791,6 +1807,9 @@ export const OFF = {
     /** 4.15 (T15): a name this machine is not capturing. Nothing is written; exit 0. */
     nameNotOn: (name) => `${name} isn't being captured on this machine.`,
     note: "Sessions already recorded are unaffected.",
+    /** A `connect` that ran at the same time turned it on again, and its word is the later one. */
+    onAgain: (name) => `${name} is on again: another command turned it on while this one was running.`,
+    offOnceMore: (command) => `To turn it off: ${command}`,
     /** D-OFFBACK (3G, 4.15): the way back, after every success. `command` is `vibecommit connect <owner/repo>`, through `channelCommand`. */
     wayBack: (command) => `To turn it back on: ${command}`,
     /** D-OFFBACK: a `local:` clone has no repository name to give, so the way back runs inside it. `command` is `vibecommit connect .`. */
@@ -1879,6 +1898,8 @@ export const WHY = {
     /** Exit 4: every line named is an uncommitted edit, so there is no commit to ask about. Nothing was looked up. */
     uncommittedWhat: "Those lines are not committed yet, so no conversation is recorded against them.",
     uncommittedFix: "Commit them, then run this again.",
+    /** Exit 4: the path itself can't be sent. ⛔ It repeats neither the path nor the secret. */
+    secretPath: "This file's path holds something that looks like a secret, such as a token, so nothing was sent and nothing was looked up. To find the sessions behind it, take a commit from `git log` on the file and have your agent call `find_conversations` with it.",
     usageWhat: "This command needs a file and a line number.",
     usageWhy: "`why` answers for one line or a range of lines, as <file>:<line> or <file>:<start>-<end>, so it cannot run without one. Nothing was looked up.",
     usageFix: "Name the file and the line:",
@@ -3012,6 +3033,11 @@ export const REDACTION = {
     tail: "]",
     /** For spans too short for the counted form. */
     short: "[OUT-OF-TREE]",
+};
+/** What a person who watches is told when a command waits for longer than a second. */
+export const WAITS = {
+    whoRunsThis: "Checking whether an agent runs this command. On a busy computer this can take up to 10 seconds.",
+    stillSaving: "A session is still being saved. Waiting for it, 5 seconds at most.",
 };
 /** Commands the copy points at. One definition, so a rename cannot half-land. */
 export const COMMANDS = {

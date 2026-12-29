@@ -47,6 +47,7 @@ import { agentHookVerdicts, installAgentHooks } from "../agent_install.js";
 import { staysPut } from "../history_tools.js";
 import { noteHookClones } from "../hook_clones.js";
 import { authCommandFor, channelCommand, classifyInstall, connectCommandFor, installChannel, installPostCommitHook } from "../install.js";
+import { clientAt } from "../client_copies.js";
 import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { replayDecision } from "../policy.js";
 import { readSpoolUnion } from "../spool_union.js";
@@ -1434,7 +1435,8 @@ export function installOneCommitHook(ctx, projectKey) {
  */
 function pathClash(ctx) {
     const verdict = classifyInstall(ctx.env, ctx.selfPath);
-    if (verdict.kind === "ours")
+    // Another copy of ours, such as the npm package when the plugin's copy runs this: nothing clashes.
+    if (verdict.kind === "ours" || (verdict.kind === "foreign" && clientAt(verdict.resolved) !== null))
         return EXIT.ok;
     writeLines(ctx.stderr, renderErrorBlock({
         kind: "bad",

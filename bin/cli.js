@@ -61,7 +61,7 @@ import { uploaderView } from "./uploader_view.js";
 import { deleteOldSignIn } from "./old_sign_in.js";
 import { whatWasLeft } from "./to_local.js";
 import { renderJsonError } from "./json.js";
-import { readAncestry } from "./process_ancestry.js";
+import { commandAncestry } from "./command_ancestry.js";
 import { readPiped, readStdin } from "./stdin.js";
 import { LABEL_GUTTER, renderErrorBlock, resolveColour, wrap } from "./term.js";
 import { askLine, screenFor } from "./terminal.js";
@@ -441,7 +441,7 @@ async function runVerb(verb, argv, ctx) {
             }, 
             // `D14`/`D15`: the backfill offer after "Capture is on" (PR 5's `backfillForConnect`).
             // Slice 2: `account` is the network for the sync, the "on your account" group, `g` and the joining-machine question.
-            { browser: realBrowser, backfill: backfillForConnect, account: { fetch: globalThis.fetch }, tools: { ancestry: readAncestry } });
+            { browser: realBrowser, backfill: backfillForConnect, account: { fetch: globalThis.fetch }, tools: { ancestry: commandAncestry } });
         case "scan":
             // `D33 · 27A`. Read-only, no network, and a public verb so an agent can list capturable repos
             // without entering a consent flow. Reads its own `--json` like `status`.
@@ -460,10 +460,10 @@ async function runVerb(verb, argv, ctx) {
             // landing here by accident) can no longer silently revoke consent.
             // Slice 2 (S4): the turn-off is local first; with a credential it is then queued for the account and synced once.
             if (["--local", "--delete", "--cancel"].some((flag) => argv.includes(flag)) && !argv.includes("--help") && !argv.includes("-h"))
-                return await offLocalDelete(ctx, argv.slice(1), { ancestry: readAncestry });
+                return await offLocalDelete(ctx, argv.slice(1), { ancestry: commandAncestry });
             return await offVerb(ctx, argv.slice(1), { fetch: globalThis.fetch });
         case "erase":
-            return await erase(ctx, argv.slice(1), { fetch: globalThis.fetch, ancestry: readAncestry });
+            return await erase(ctx, argv.slice(1), { fetch: globalThis.fetch, ancestry: commandAncestry });
         case "machines":
             return await machines(ctx, argv.slice(1), { fetch: globalThis.fetch });
         case "integrations":
@@ -479,7 +479,7 @@ async function runVerb(verb, argv, ctx) {
             // PR-a (the file lane, plan section 2.6): a recorded conversation written to a file, read through `read_conversation` on `why`'s session path.
             return await readVerb(ctx, argv.slice(1));
         case "resume":
-            return await resumeVerb(ctx, argv.slice(1), { ancestry: readAncestry });
+            return await resumeVerb(ctx, argv.slice(1), { ancestry: commandAncestry });
         case "report":
             // CR-108, W10. Same shape as `why`: `argv.slice(1)` is everything after
             // the verb, and the verb reads its own two flags rather than adding an

@@ -385,6 +385,17 @@ function accountGrants(state, name) {
     const a = state.account;
     return a !== null && (a.repos.includes(name) || a.owners.includes(ownerOfSlug(name)));
 }
+/** Does the account, as last heard, have no yes for this repository, or for an owner spelled `owner/`? False while nothing is known of it. */
+export function accountLacks(home, name) {
+    const state = readAccountState(home);
+    return state.account !== null && !accountGrants(state, name);
+}
+/** On by this machine's choices, and the account has no yes for it: it was turned off elsewhere. The server takes nothing then. Not while the word is on its way. */
+export function onHereOnly(home, slug) {
+    const read = readGrants(home);
+    const name = normalizeSlug(slug);
+    return !isLocalSlug(name) && read.kind === "ok" && read.grants.synced_at !== null && accountLacks(home, name) && !grantPendingFor(read.grants.pending, name);
+}
 /** True when a queued `grant` op names this slug, or its owner. */
 function grantPendingFor(pending, name) {
     const owner = ownerOfSlug(name);

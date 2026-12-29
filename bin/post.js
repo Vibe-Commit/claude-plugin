@@ -1295,6 +1295,29 @@ export function stickyBudget(mayContinue) {
  * two of them. What is held stays owed.
  */
 const stillAllowed = ({ home, sessionId, repoKey, repoSlug, credential, unasked }) => () => !isErased(home, sessionId) && isRecordedCredential(home, credential) && (unasked === true || standingNow(home, sessionId, repoKey, repoSlug ?? "") === "granted");
+/** Does the session end where the conversation that `vibecommit resume` loaded ends? Nobody has opened it yet, or nothing was said in it, and no commit waits. */
+const nothingOfItsOwn = (ctx, { held, until }, eof) => ctx.fileKey === "main" && held !== null && held.damaged !== true && until === undefined && held.to >= eof &&
+    (ctx.commits?.count ?? 0) + (ctx.rewrites?.length ?? 0) + (ctx.inferredRewrites?.length ?? 0) === 0;
+/**
+ * ⛔ SUCH A SESSION IS NOT CLOSED. It has no turn to close, and a closing request would carry nothing, right behind bytes that are never sent. What stands before the
+ * loaded part goes as usual. That nothing is open is noted here, or `backfill` would offer the session again each time; the next delivery takes that back, as after any close.
+ */
+async function deliverUnopened(given, eof, readBody, cutter) {
+    const sent = await deliver({ ...given, final: false }, eof, readBody, cutter);
+    if (sent.kind === "attempted" ? sent.disposition !== "ok" || sent.more === true || sent.stuck !== undefined : sent.kind !== "nothing-to-send" || sent.why !== undefined)
+        return sent;
+    if (given.beforeRequest !== undefined && !given.beforeRequest())
+        return { kind: "nothing-to-send", why: "lock-lost" };
+    const key = { repoKey: given.repoKey, sessionId: given.sessionId };
+    const session = loadSessionState(given.home, key);
+    if (fileState(session, given.fileKey).sentOffset < eof)
+        return sent;
+    if (!saveSessionState(given.home, key, { ...session, finalized: { at: given.nowMs, ack: "already" } }))
+        return { kind: "nothing-to-send", why: "unwritable" };
+    if (sent.kind === "attempted")
+        return { ...sent, finalAck: "already" };
+    return { kind: "attempted", disposition: "ok", detail: null, finalAck: "already", inferredStored: null, inferredSetAsidePairs: 0 };
+}
 /**
  * Send the undelivered span of one transcript file, in deltas — PR 4a.
  *
@@ -1339,6 +1362,8 @@ export async function deliver(given, eof, readBody, cutter) {
     catch {
         return { kind: "nothing-to-send", why: "read-failed" };
     }
+    if (ctx.final === true && nothingOfItsOwn(ctx, over, eof))
+        return deliverUnopened(given, eof, readBody, cutter);
     if (cutter === undefined)
         return deliverChunk(ctx, eof, readBody, undefined, over, now);
     let chunkCtx = ctx;

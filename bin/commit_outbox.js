@@ -16,6 +16,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
+import { writtenSince } from "./firing.js";
 import { withMachineLock } from "./machine_lock.js";
 import { cloudFile, hasModeFile, machineDir, usesLocalRoot } from "./mode.js";
 import { commitObservedPath, commitOutboxDir, OUTBOX, outboxRoot, stateDir } from "./paths.js";
@@ -99,7 +100,8 @@ export function hideOutbox(home, upToMs) {
         for (const name of names(join(state, OUTBOX, identity))) {
             const path = join(state, OUTBOX, identity, name);
             try {
-                if (statSync(path).mtimeMs > upToMs)
+                // A file's time has parts of a millisecond, and `upToMs` has none.
+                if (Math.floor(statSync(path).mtimeMs) > upToMs)
                     continue;
                 const dir = join(state, cloudFile(OUTBOX), identity);
                 mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -386,6 +388,19 @@ export function outboxWaiting(home, identity) {
     }
     catch {
         return 0;
+    }
+}
+/** The records waiting for this account that were written between `since` and now. A directory read and one `stat` each, no parse. Never throws. */
+export function outboxWrittenSince(home, identity, since) {
+    try {
+        const dir = dirOf(home, identity);
+        if (dir === null)
+            return [];
+        const paths = readdirSync(dir).filter((name) => name.endsWith(".json")).map((name) => join(dir, name));
+        return paths.filter((path) => writtenSince(statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0, since));
+    }
+    catch {
+        return [];
     }
 }
 /** Is anything waiting for this account? A directory read, no parse. Never throws. */

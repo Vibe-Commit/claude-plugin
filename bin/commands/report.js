@@ -92,11 +92,14 @@ function asCountOrNull(value) {
     const n = asCount(value);
     return n === null ? undefined : n;
 }
-/** The whole document. `null` means malformed, and malformed renders as malformed. */
-export function parseCoveragePayload(document) {
+/**
+ * The whole document. `null` means malformed, and malformed renders as malformed. `asked` is the branch as it is called here: the answer names none when none was sent,
+ * and a name that holds a secret isn't (`scrub_call.ts`).
+ */
+export function parseCoveragePayload(document, asked) {
     if (!isRecord(document))
         return null;
-    const ref = document.ref;
+    const ref = document.ref ?? asked;
     if (typeof ref !== "string" || ref.trim() === "")
         return null;
     const edgesHeld = asCount(document.edges_held);
@@ -429,7 +432,7 @@ function render(ctx, outcome, projectKey, ref, window, windowCommits, opts) {
             // M-a answers in three shapes (src/oauth/org_answers.ts): the legacy body, a body plus `org`, and `{ org: null, results: [...] }` when several
             // organizations answer. Each organization's BODY goes through the unchanged parser; one unreadable body makes the whole answer unreadable.
             const answers = orgAnswers(outcome.document);
-            const payloads = answers === null ? null : answers.map((a) => parseCoveragePayload(a.body));
+            const payloads = answers === null ? null : answers.map((a) => parseCoveragePayload(a.body, ref));
             if (answers === null || payloads === null || payloads.some((p) => p === null)) {
                 return fail(ctx, opts.json, errorCopy("RECORD_ANSWER_UNREADABLE", WHY.malformedWhat, WHY.malformedWhy, WHY.readFix, opts.rerun), EXIT.failure);
             }

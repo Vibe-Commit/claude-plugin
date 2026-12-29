@@ -369,13 +369,15 @@ const CURSOR_SUFFIX = ".firings.cursor";
 /**
  * Every session that has a firing log: the file stems, oldest-modified first (so a session that has waited longest is served first). A
  * stem is `sanitise(sid)`; it names the log and cursor files and nothing else, because the id to SEND is `Firing.sid`. Never throws.
+ * `since`: only the logs written between then and now.
  */
-export function firingSessions(home) {
+export function firingSessions(home, since) {
     try {
         const dir = targetsDir(home);
         return readdirSync(dir)
             .filter((name) => name.endsWith(LOG_SUFFIX) && name.length > LOG_SUFFIX.length)
             .map((name) => ({ stem: name.slice(0, -LOG_SUFFIX.length), at: modifiedAt(`${dir}/${name}`) }))
+            .filter(({ at }) => since === undefined || writtenSince(at, since))
             .sort((a, b) => a.at - b.at || (a.stem < b.stem ? -1 : 1))
             .map((entry) => entry.stem);
     }
@@ -409,6 +411,8 @@ export function firingStamp(home) {
         return null;
     }
 }
+/** A time later than now is a clock that was set back, and says nothing about how long ago it was. */
+export const writtenSince = (at, since) => at >= since && at <= Date.now() + 1_000;
 function modifiedAt(path) {
     try {
         return statSync(path).mtimeMs;

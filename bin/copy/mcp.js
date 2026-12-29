@@ -20,9 +20,14 @@ export const MCP = {
     lastTurnMissing: "The newest turn of this session is still open and could not be recorded yet, so it is not in this answer. Tell the person, because it holds what was said last.",
     /** ⛔ No command: the agent would run it, and that uploads. */
     lastTurnLocal: "The newest part of this session is not in this answer. Some of it may be from local mode, so it was not uploaded. Tell the person, because it holds what was said last.",
-    /** `scrub_save.ts` could not read it. ⛔ Nothing about the record itself: what can't be read can hold a secret. */
+    /** `scrub_call.ts` could not read it. ⛔ Nothing about the record itself: what can't be read can hold a secret. */
     saveUnread: "VibeCommit couldn't check this save for secrets on this machine, so the session wasn't saved and nothing was sent. " +
         "One of its records couldn't be read, for example because it's nested too deeply. Leave that record out and save again, or tell the person.",
+    questionUnread: "VibeCommit couldn't check this call for secrets on this machine, so nothing was sent. One of its arguments couldn't be read, for example because it's nested too deeply. " +
+        "Call it again with simpler arguments, or tell the person.",
+    /** ⛔ It repeats neither the path nor the secret. */
+    secretPath: "This file's path holds something that looks like a secret, such as a token, so VibeCommit sent nothing and didn't look the file up. " +
+        "To find the sessions behind it, take a commit from `git log` on the file and call `find_conversations` with `commit`.",
     unreachable: "VibeCommit's server can't be reached right now, so this tool has no answer. Try again in a minute.",
     // ⛔ Never "nothing was changed": some of the tools write, and the server may have finished after the agent stopped waiting.
     noAnswerInTime: (seconds) => `VibeCommit's server didn't answer within ${seconds} seconds. If this tool saves something, it may have been saved, so check before you call it again.`,

@@ -96,7 +96,7 @@ export const UNASKED = {
     name: "<name>",
     repository: "<owner/repo>",
     stop: (what, command) => `To stop capturing ${what}: ${command}`,
-    staysOff: (slug, command) => `${slug} was turned off on this machine, so it stays off. To turn it on again: ${command}`,
+    staysOff: (slug, command) => `${slug} was turned off, so it stays off. To turn it on again: ${command}`,
     notAdded: (slug, command) => `VibeCommit is already set up on this machine, and ${slug} is not captured. To add it: ${command}`,
     found: "No repository was named, so none is captured yet. These are on this machine:",
     more: (count, command) => `and ${count} more. ${command} lists them all.`,

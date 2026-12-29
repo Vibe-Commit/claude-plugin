@@ -567,6 +567,10 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
         stampLive(ctx.home, { repoKey: key, sessionId: input.sessionId }, firedAt, stampAgent === UNKNOWN_AGENT_ID ? undefined : stampAgent);
     // --- NOTICES come from the worker's status file (plan §3.7): the hook cannot see this firing's outcome, only earlier ones. ---
     const status = readUploaderStatus(ctx.home, identity);
+    // Spawn the worker if none is alive for this identity. A failed spawn is silent and leaves the firing for the next hook. ⛔ Ahead of the notices: local mode loads
+    // a module for them, and a signal that has waited since git was asked ends the hook then.
+    if (!uploaderAlive(ctx.home, identity))
+        spawnWorker(ctx);
     const waiting = await savesNothing();
     const payload = (() => {
         if (waiting !== null)
@@ -591,9 +595,6 @@ async function hookBody(ctx, budgetMs, hookStartedAt) {
         }
         return null;
     })();
-    // Spawn the worker if none is alive for this identity. A failed spawn is silent and leaves the firing for the next hook.
-    if (!uploaderAlive(ctx.home, identity))
-        spawnWorker(ctx);
     return payload;
 }
 /**

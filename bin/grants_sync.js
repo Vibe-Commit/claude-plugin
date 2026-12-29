@@ -176,6 +176,30 @@ function requestBodies(plan, keyRepos) {
     }
     return bodies;
 }
+/** So often a command sends once more because another one changed what it had sent, or had an answer first. */
+const SYNC_ROUNDS = 4;
+const holds = ({ op, kind, value }, grants) => {
+    if (axisOf(op) === "exclude")
+        return grants.excluded.includes(value) === (op === "exclude");
+    return (kind === "owner" ? grants.owners : grants.repos).includes(value) === (op === "grant");
+};
+const OPPOSITE = { grant: "revoke", revoke: "grant", exclude: "include", include: "exclude" };
+/** What was sent and has been taken back here since, as it is now. ⛔ Only what the choices said when it was sent: a clone's own consent is granted by name too, and stands in no list. */
+const takenBack = ({ ops, from }, now) => ops.filter((one) => holds(one, from) && !holds(one, now)).map((one) => ({ ...one, op: OPPOSITE[one.op] }));
+/**
+ * Two commands at once, `off` and `connect` of one repository, each send their own word, and the earlier one can arrive last. So whoever sent something that doesn't
+ * hold here any more queues what does, behind it. True when there was something. ⛔ Also when no answer came: the account may have it all the same.
+ */
+function queueWhatHolds(deps, sent) {
+    const read = readGrants(deps.home);
+    if (read.kind !== "ok" || takenBack(sent, read.grants).length === 0)
+        return false;
+    updateGrants(deps.home, (g) => {
+        const missing = takenBack(sent, g).filter((one) => !g.pending.some((p) => p.op === one.op && p.kind === one.kind && p.value === one.value));
+        return missing.length === 0 ? g : { ...g, pending: mergePending(g.pending, missing, deps.now()) };
+    });
+    return true;
+}
 /**
  * One sync. Reads `grants.json`, sends its `pending` queue (and, the first time, what this machine already named), and on a 200
  * records the answer:
@@ -184,10 +208,35 @@ function requestBodies(plan, keyRepos) {
  *     stays.
  * Anything else leaves both files as they were.
  *
- * **NEVER THROWS**, and it is bounded by `timeoutMs` per request (3 s). `consentedSlugs` is the caller's: the slug of every clone
+ * When another command changed meanwhile what this one had sent, or its answer came first, it is done again: "synced" means that the account has what holds here.
+ *
+ * **NEVER THROWS**, and it is bounded by `timeoutMs` in all (3 s). `consentedSlugs` is the caller's: the slug of every clone
  * with a per-clone consent, because only the caller can afford the git spawns to know them.
  */
 export async function syncGrants(ingestUrl, credential, consentedSlugs, deps) {
+    // ⛔ ONE deadline for the whole sync, shared by every chunk and every round: a verb "never feels hung on it" (brief §2) however many
+    // requests more than 500 ops make. A sync that runs out of time is `unavailable`, `pending` untouched, and the next verb
+    // sends it again (every op is idempotent on the server).
+    const deadline = Date.now() + (deps.timeoutMs ?? GRANTS_TIMEOUT_MS);
+    try {
+        for (let round = 1;; round += 1) {
+            const sent = [];
+            const result = await syncOnce(ingestUrl, credential, consentedSlugs, deps, deadline, (what) => sent.push(what));
+            // A refused request changed nothing in the account.
+            const isRefused = result !== "overtaken" && result.kind !== "synced" && result.kind !== "unavailable";
+            const isTakenBack = !isRefused && sent[0] !== undefined && queueWhatHolds(deps, sent[0]);
+            if (result !== "overtaken" && !isTakenBack)
+                return result;
+            if (round === SYNC_ROUNDS || Date.now() >= deadline)
+                return { kind: "unavailable" };
+        }
+    }
+    catch {
+        return { kind: "unavailable" };
+    }
+}
+/** One round of it. "overtaken": the server answered, and the answer wasn't recorded here because another one came first or something was turned off meanwhile. */
+async function syncOnce(ingestUrl, credential, consentedSlugs, deps, deadline, onSend) {
     try {
         // ⛔ THE CREDENTIAL MUST BE THE ACCOUNT RECORD'S OWN. Between the two writes of a switch (or after a crash between them) the record names one account and the credential another; a reply
         // authenticated as the one must change nothing of the other's. No request is made.
@@ -212,16 +261,14 @@ export async function syncGrants(ingestUrl, credential, consentedSlugs, deps) {
             return { kind: "too-large" };
         const derivedCount = plan.ops.length - grants.pending.length;
         let last = null;
-        // ⛔ ONE deadline for the whole sync, shared by every chunk: a verb "never feels hung on it" (brief §2) however many
-        // requests more than 500 ops make. A sync that runs out of time is `unavailable`, `pending` untouched, and the next verb
-        // sends it again (every op is idempotent on the server).
-        const deadline = Date.now() + (deps.timeoutMs ?? GRANTS_TIMEOUT_MS);
         for (const [index, body] of bodies.entries()) {
             const remaining = deadline - Date.now();
             if (remaining <= 0)
                 return { kind: "unavailable" };
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), remaining);
+            if (index === 0)
+                onSend({ ops: plan.ops, from: grants });
             try {
                 const res = await deps.fetch(grantsUrl(ingestUrl, GRANTS_SYNC_PATH), {
                     method: "POST",
@@ -297,7 +344,7 @@ export async function syncGrants(ingestUrl, credential, consentedSlugs, deps) {
         if (failed !== null)
             return failed;
         if (!applied)
-            return { kind: "unavailable" };
+            return "overtaken";
         return { kind: "synced", unsyncedMachines: unsynced, account };
     }
     catch {
