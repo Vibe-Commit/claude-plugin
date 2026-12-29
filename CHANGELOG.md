@@ -2,6 +2,22 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.28]
+
+### Changed
+
+- **The bundled client is capture 0.31.1. Known secrets in what your agent looks up with VibeCommit's history tools are now overwritten on your
+  machine first.** Before, they went to our server as they were typed. If the path of a file holds one, the tool doesn't look that file up, and says so.
+- **`vibecommit off <owner/repo>` now records your choice on this computer also when another computer had turned the repository off already.**
+  Before, if the repository had been turned off on another computer and this one knew it only from a refused upload, nothing was recorded
+  here. When you turned it on again elsewhere, it could go on here too, and what you did in the meantime could be uploaded.
+- **`vibecommit connect <owner/repo>` turns a repository on again that was turned off on another computer.** Before, if you had chosen its owner on
+  this computer, it said that the repository is already on, but it stayed off. What else changed is in
+  [the client's README](https://www.npmjs.com/package/@vibe-commit/capture), under "(0.31.1)".
+- A known limit is now written down: Claude Code gives this plugin 1.5 seconds at the end of a session. On a very busy computer that can be too short,
+  and the last turn stays open until you go on with the session or run `vibecommit finalize --session <ID>`.
+- If the npm package is installed on the same computer, update it too.
+
 ## [1.1.27]
 
 ### Changed
