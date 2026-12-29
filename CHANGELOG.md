@@ -2,6 +2,23 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.29]
+
+### Changed
+
+- **The bundled client is capture 0.31.2.** What changed in it is in [the client's README](https://www.npmjs.com/package/@vibe-commit/capture),
+  under "(0.31.2)".
+- **If you turn off a whole owner (`vibecommit off <owner>/`) on another computer or in Settings, this one now stops too, once your account
+  has refused an upload from the repository.** Before, it went on sending those sessions; your account refused them and stored nothing. If you
+  turn the owner on again, what waited here is uploaded by itself. An older copy of VibeCommit goes on sending, so update it on all your
+  computers.
+- **What another account has turned off no longer stops your sessions on the same computer.** If another account's token was used there
+  (`VIBECOMMIT_TOKEN`) and that account had a repository turned off, your own sessions in that repository stopped being uploaded too, and
+  nothing said so. That lasted until you ran a command such as `vibecommit status` with your own sign-in. If this may have happened to you,
+  run `vibecommit status` once with your own sign-in after the update. Sessions you go on with are then completed by themselves. For sessions
+  that had already ended, run `vibecommit backfill` (it doesn't offer Cursor's).
+- If the npm package is installed on the same computer, update it too.
+
 ## [1.1.28]
 
 ### Changed
