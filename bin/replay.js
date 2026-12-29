@@ -43,7 +43,7 @@ import { SESSION_END_EVENT, settleDelayMs, settledSize } from "./hooks/session_e
 import { isOlder } from "./locals_first.js";
 import { wasLocalOnce } from "./mode.js";
 import { onDisk } from "./packed_sessions.js";
-import { CAPTURE_NOT_APPROVED, credentialFingerprint } from "./post.js";
+import { credentialFingerprint, isWaiting } from "./post.js";
 import { sessionFileStem } from "./paths.js";
 import { promptBegins } from "./pending_bound.js";
 import { CommitListBusyError, LockLostError, dialectIsolates, resolveTargets } from "./session_targets.js";
@@ -198,9 +198,9 @@ async function stepUnderLock(cfg, stem, lock, sealAtEnd) {
         case "done":
             return finish(outcome.class, outcome);
         case "more":
-            return { kind: "more", elapsedMs: elapsed(), ...(outcome.skippedOnly === true ? { skippedOnly: true } : {}) };
+            return { kind: "more", elapsedMs: elapsed(), ...(outcome.skippedOnly === true ? { skippedOnly: true } : {}), ...(outcome.held === true ? { held: true } : {}) };
         case "later":
-            return { kind: "later", elapsedMs: elapsed(), ...(outcome.retryAfterMs === undefined ? {} : { retryAfterMs: outcome.retryAfterMs }), ...(outcome.refusalHeld === true ? { refusalHeld: true } : {}) };
+            return { kind: "later", elapsedMs: elapsed(), ...(outcome.retryAfterMs === undefined ? {} : { retryAfterMs: outcome.retryAfterMs }), ...(outcome.refusalHeld === true ? { refusalHeld: true } : {}), ...(outcome.held === undefined ? {} : { held: outcome.held }), ...(outcome.requested === true ? { requested: true } : {}) };
         case "fatal":
             return { kind: "fatal", why: outcome.why, elapsedMs: elapsed(), ...(outcome.fingerprint === undefined ? {} : { fingerprint: outcome.fingerprint }) };
         case "lost":
@@ -312,24 +312,43 @@ async function deliverOne(cfg, read, heartbeat, rememberHoles, isLastLine, sealS
         return { kind: "lost" };
     if (holes === "unwritable")
         return { kind: "threw", class: CURSOR_UNWRITABLE };
+    /** The account has none of this turn's repositories (`holds.ts`). */
+    const waiting = (step) => {
+        // The turn behind it can be another one's. What this one owes stays in the ledgers and goes before anything later of the same repository. Only the last turn keeps asking.
+        if (!isLastLine)
+            return { kind: "done", class: "held" };
+        // ⛔ One look reads 8 MiB of a file, and the repository that the account has can be named behind that: it doesn't wait for the others.
+        if (resolution.gotFurther)
+            return { kind: "more", held: true };
+        // Nor for a commit that couldn't be listed, which keeps the search where it was, for a few tries.
+        return resolution.record.unlisted === undefined ? step : { ...step, held: [] };
+    };
     // A computer that was in local mode: a session from then that went on takes its first part along, with its commits.
     let only = null;
     if (wasLocalOnce(cfg.home)) {
         const { localPartFirst } = await import("./history_first.js");
         const first = await localPartFirst({ home: cfg.home, env: cfg.env, url: cfg.url, credential: load.credential, sessionId: f.sid, transcript: f.transcript, targets: resolution.targets, agent: agentForTranscript(cfg.home, cfg.env, f.transcript), timeoutMs: cfg.requestTimeoutMs ?? REQUEST_TIMEOUT_MS, heartbeat, hook: { at: f.at, event: named, main: f.eof, rest: eof, sub: f.sub } });
+        const isHeld = first?.kind === "later" && first.held === true;
+        // This hook's commits belong to its turn. At the next prompt they would count as from an earlier one, and be dropped. Where the account has to have the
+        // repository first, they would be given up after a week.
+        const isLeft = ({ ledgerKey }) => isHeld || (first?.kind === "some" && (first.waits.has(ledgerKey) || first.held.has(ledgerKey)));
+        for (const target of resolution.targets)
+            if (isLeft(target))
+                promoteFor(cfg.home, input, target, { at: f.at, prior: f.prior });
         if (first?.kind === "some") {
-            const { waits, held } = first;
-            // This hook's commits belong to its turn. At the next prompt they would count as from an earlier one, and be dropped.
-            for (const target of resolution.targets)
-                if (waits.has(target.ledgerKey))
-                    promoteFor(cfg.home, input, target, { at: f.at, prior: f.prior });
-            resolution = { ...resolution, targets: resolution.targets.filter(({ ledgerKey }) => !waits.has(ledgerKey) && !held.has(ledgerKey)) };
+            resolution = { ...resolution, targets: resolution.targets.filter((target) => !isLeft(target)) };
             if (resolution.targets.length === 0)
                 return { kind: "done", class: "noop", ...(rootsNote === undefined ? {} : { roots: rootsNote }) };
             only = first.only?.sub ?? null;
         }
-        else if (first !== null)
+        else if (isHeld) {
+            // As below: it stays owed, and the turns behind it go.
+            return waiting({ kind: "later", held: resolution.targets.map(({ slug }) => slug) });
+        }
+        else if (first?.kind === "lost")
             return first;
+        else if (first !== null)
+            return { kind: "later", ...(first.retryAfterMs === undefined ? {} : { retryAfterMs: first.retryAfterMs }) };
     }
     const results = await deliverFiring({
         ctx,
@@ -351,6 +370,8 @@ async function deliverOne(cfg, read, heartbeat, rememberHoles, isLastLine, sealS
     // A sub-agent's file that fails holds the firings behind this one no longer than it holds the main file (`mainWaits`): it stays owed and goes first with
     // the next one. With none behind it, this firing keeps asking.
     const folded = foldResults(results, !isLastLine && subagentWaitOver(f.at, Date.now()));
+    if (folded.kind === "later" && folded.held !== undefined)
+        return waiting(folded);
     const refused = results.flatMap((r) => [r.delivery, ...r.subagents.deliveries]).some((d) => d.kind === "attempted" && d.disposition === "never");
     const withNote = (o) => (o.kind === "done" ? { ...o, ...(rootsNote === undefined ? {} : { roots: rootsNote }), ...(refused ? { refused } : {}) } : o);
     // ⛔ THE SEAL PHASE (last-turn seal plan, D2): a settled last-line SessionEnd says THIS process wrote its last record, so the worker asks the server to
@@ -442,7 +463,7 @@ export function sealOutcome(closed) {
                 return { kind: "fatal", why: "rejected" };
             // A sub-agent stream the server has not APPROVED is a recorded hold, not a failure to back off from (as `foldResults` reads it): retrying it for ever would
             // keep the SessionEnd line, and every firing behind it, from being consumed. No seal now; the drain seals it once the hold clears.
-            if (d.kind === "attempted" && d.disposition === "later" && d.detail?.code === CAPTURE_NOT_APPROVED)
+            if (isWaiting(d))
                 return null;
             return { kind: "later", ...(d.kind === "attempted" && d.retryAfterMs !== undefined ? { retryAfterMs: d.retryAfterMs } : {}) };
         }
@@ -450,7 +471,7 @@ export function sealOutcome(closed) {
             const d = closed.delivery;
             if (d.kind === "attempted") {
                 if (d.disposition === "later")
-                    return d.detail?.code === CAPTURE_NOT_APPROVED ? null : { kind: "later", ...(d.retryAfterMs === undefined ? {} : { retryAfterMs: d.retryAfterMs }) };
+                    return isWaiting(d) ? null : { kind: "later", ...(d.retryAfterMs === undefined ? {} : { retryAfterMs: d.retryAfterMs }) };
                 if (d.disposition === "fatal")
                     return { kind: "fatal", why: "rejected" };
                 return null;
@@ -612,9 +633,14 @@ export function foldResults(results, leaveFailingSubagents = false) {
     const subFatal = subagents.some((d) => d.kind === "attempted" && d.disposition === "fatal");
     if (reasons.includes("fatal") || subFatal)
         return { kind: "fatal", why: "rejected" };
-    // A sub-agent file the server has not approved is a RECORDED hold (its bytes stay owed), not a failure to back off from.
+    // The account has none of this session's repositories: all of it stays owed, as when the server can't be reached. One that it has goes on, and what waits
+    // follows with the session's next hook or the idle drain.
     const every = [...results.map((r) => r.delivery), ...subagents];
-    const later = every.some((d) => d.kind === "attempted" && d.disposition === "later" && d.refusalHeld !== true && d.detail?.code !== CAPTURE_NOT_APPROVED);
+    if (results.length > 0 && results.every((r) => [r.delivery, ...r.subagents.deliveries].some((d) => d.kind === "attempted" && d.held === true))) {
+        return { kind: "later", held: results.map((r) => r.target.slug), ...(every.some((d) => d.kind === "attempted" && d.asked === true) ? { requested: true } : {}) };
+    }
+    // A sub-agent file the server has not approved is a RECORDED hold (its bytes stay owed), not a failure to back off from.
+    const later = every.some((d) => d.kind === "attempted" && d.disposition === "later" && d.refusalHeld !== true && !isWaiting(d));
     const refusedMs = refusalHolds(every);
     // `more` on any delivery, main included: a `never` that skipped one range (too large, or refused to the last try) says so when bytes follow it.
     const more = reasons.includes("more-owed") || every.some((d) => d.kind === "attempted" && d.more === true);
@@ -642,7 +668,7 @@ export function foldResults(results, leaveFailingSubagents = false) {
     if (subStuck !== undefined && subStuck.kind === "nothing-to-send")
         return { kind: "threw", class: `not-progressed:sub-${subStuck.why}` };
     // Nothing was attempted anywhere (main or sub-agent) => this firing delivered nothing new.
-    const attempted = every.some((d) => d.kind === "attempted");
+    const attempted = every.some((d) => d.kind === "attempted" && d.held !== true);
     if (reasons.length > 0 && reasons.every((kind) => kind === "held"))
         return { kind: "done", class: "held", ...(attempted ? { requested: true } : {}) };
     if (!attempted)

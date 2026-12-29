@@ -1284,8 +1284,10 @@ function settleInferred(tomb, original, nowMs) {
  * `recordInferredSkipped(..., "pruned", ..., pairs)` so a discard still shows up in `status` after this function's
  * own rename-then-delete removes the file the live gauges read. `lines` (group count) is kept as `pruneExpiredInferred`
  * already returned it and an existing test pins that shape; `pairs` is the one the tally wants.
+ *
+ * `waits`: as in `pruneOrphanPending`.
  */
-export function pruneExpiredInferred(home, repoKey, nowMs) {
+export function pruneExpiredInferred(home, repoKey, nowMs, waits = () => false) {
     let files = 0;
     let lines = 0;
     let pairs = 0;
@@ -1316,7 +1318,7 @@ export function pruneExpiredInferred(home, repoKey, nowMs) {
                     continue;
                 const path = join(dir, entry);
                 const mtimeMs = statSync(path).mtimeMs;
-                if (!(nowMs - mtimeMs > INFERRED_PRUNE_TTL_MS))
+                if (!(nowMs - mtimeMs > INFERRED_PRUNE_TTL_MS) || waits(entry.slice(0, -".inferred.jsonl".length)))
                     continue;
                 budget -= 1;
                 const tomb = `${path}.expired-${nowMs}`;

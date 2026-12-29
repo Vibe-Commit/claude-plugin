@@ -25,10 +25,11 @@ import { readErased } from "./erased_list.js";
 import { noteGrantEpoch, queuedRecordStanding, readAccountState, writeAccountState } from "./consent.js";
 import { loadCredential } from "./credential.js";
 import { clearOutboxFor, outboxHasWork, readOutboxIndex, readOutboxRecord, removeObservations } from "./commit_outbox.js";
+import { noteTaken, REPOSITORY_NOT_GRANTED } from "./holds.js";
 import { dropLineKey } from "./line_keys.js";
 import { withMachineLockOrProceed } from "./machine_lock.js";
 import { modeAt } from "./mode.js";
-import { MAX_ERROR_BODY_BYTES, readCappedJson, credentialFingerprint } from "./post.js";
+import { MAX_ERROR_BODY_BYTES, noteNotGranted, readCappedJson, credentialFingerprint } from "./post.js";
 import { boundIdentity } from "./upload_account.js";
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from "./version.js";
 export const COMMITS_PATH = "/ingest/v1/commits";
@@ -307,6 +308,7 @@ async function send(cfg, credential, sendable, elapsed) {
                     tagsDropped += 1;
             }
             removeObservations(paths);
+            noteTaken(cfg.home, next.repo);
             if (receipt.refreshKeys)
                 markKeysStale(cfg.home);
             return { kind: "delivered", elapsedMs: elapsed(), sent: paths.length, rejected, tagsDropped, repo: next.repo };
@@ -334,6 +336,8 @@ async function send(cfg, credential, sendable, elapsed) {
                 // Every record removed is counted, not only the request's.
                 return { kind: "dropped", elapsedMs: elapsed(), count: Math.max(removed, paths.length), repo: next.repo };
             }
+            if (code === REPOSITORY_NOT_GRANTED)
+                noteNotGranted({ home: cfg.home, env: cfg.env, credential }, next.repo, (cfg.now ?? Date.now)());
             return { kind: "later", elapsedMs: elapsed(), retryAfterMs: retryAfterOf(res), repo: next.repo };
         }
         return { kind: "later", elapsedMs: elapsed(), retryAfterMs: retryAfterOf(res), repo: next.repo };

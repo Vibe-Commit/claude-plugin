@@ -44,13 +44,13 @@
  * rows (`project_pre_launch_no_data`), so there is nothing to migrate. See
  * `resolveProjectKeys`.
  */
-import { chmodSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { inTurn } from "./choices_lock.js";
 import { modeAt } from "./mode.js";
 import { grantedFolders } from "./folder_grants.js";
-import { grantsAccountPath, grantsPath, projectsPath, rootDir } from "./paths.js";
+import { credentialsPath, grantsAccountPath, grantsPath, projectsPath, rootDir, savedAccountPath } from "./paths.js";
 import { stripTrailing } from "./text_tail.js";
 import { isPrintableName } from "./printable.js";
 /**
@@ -291,10 +291,23 @@ function parseAccountGrants(value) {
         return undefined;
     return { owners, repos, excluded, epoch: o.epoch, synced_at: o.synced_at };
 }
+function parseHolds(value) {
+    if (value === null || typeof value !== "object")
+        return null;
+    const holds = Object.entries(value).flatMap(([slug, hold]) => {
+        if (!isPrintableName(slug) || !Number.isFinite(hold?.since) || !Number.isFinite(hold?.at))
+            return [];
+        return [[slug, { since: hold.since, at: hold.at, ...(hold.open === true ? { open: true } : {}), ...(hold.again === true ? { again: true } : {}) }]];
+    });
+    return holds.length === 0 ? null : Object.fromEntries(holds);
+}
 /** Read it. **NEVER THROWS, and any failure — missing, unreadable, not JSON, any field off-shape — is the empty state.** */
 export function readAccountState(home) {
     try {
-        const parsed = JSON.parse(readFileSync(grantsAccountPath(home), "utf8"));
+        const own = grantsAccountPath(home);
+        // Before lists had owners there was one for every sign-in. Where only a token was ever used, it is the token's.
+        const path = existsSync(own) || existsSync(credentialsPath(home)) ? own : savedAccountPath(home);
+        const parsed = JSON.parse(readFileSync(path, "utf8"));
         if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
             return EMPTY_ACCOUNT_STATE;
         const o = parsed;
@@ -307,7 +320,8 @@ export function readAccountState(home) {
             return EMPTY_ACCOUNT_STATE;
         if (last !== null && typeof last !== "string")
             return EMPTY_ACCOUNT_STATE;
-        return { account, refused, stale: o.stale === true, last_get_at: last };
+        const held = parseHolds(o.held);
+        return { account, refused, stale: o.stale === true, last_get_at: last, ...(held === null ? {} : { held }), ...(typeof o.failed === "number" && o.failed > 0 ? { failed: o.failed } : {}) };
     }
     catch {
         return EMPTY_ACCOUNT_STATE;
@@ -328,6 +342,8 @@ export function writeAccountState(home, state) {
         refused: [...new Set(state.refused.map(normalizeSlug).filter((x) => x !== "" && !isLocalSlug(x)))],
         stale: state.stale,
         last_get_at: state.last_get_at,
+        ...(Object.keys(state.held ?? {}).length === 0 ? {} : { held: state.held }),
+        ...((state.failed ?? 0) > 0 ? { failed: state.failed } : {}),
     };
     const path = grantsAccountPath(home);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -381,14 +397,13 @@ export function noteGrantEpoch(home, epoch) {
  * hold — say an owner grant was queued and refused with a 400 while the server already admits this repo — and never to admit: the
  * account's grants do not admit anything on this machine.
  */
-function accountGrants(state, name) {
-    const a = state.account;
+export function accountGrants(a, name) {
     return a !== null && (a.repos.includes(name) || a.owners.includes(ownerOfSlug(name)));
 }
 /** Does the account, as last heard, have no yes for this repository, or for an owner spelled `owner/`? False while nothing is known of it. */
 export function accountLacks(home, name) {
     const state = readAccountState(home);
-    return state.account !== null && !accountGrants(state, name);
+    return state.account !== null && !accountGrants(state.account, name);
 }
 /** On by this machine's choices, and the account has no yes for it: it was turned off elsewhere. The server takes nothing then. Not while the word is on its way. */
 export function onHereOnly(home, slug) {
@@ -414,7 +429,7 @@ export function holdsAny(home) {
         return false;
     const state = readAccountState(home);
     // `accountGrants` is the gate's own predicate: an owner op is asked as `owner/` (its owner is `owner`, and no account repo is spelled that way).
-    return read.grants.pending.some((p) => p.op === "grant" && !accountGrants(state, p.kind === "repo" ? p.value : `${p.value}/`));
+    return read.grants.pending.some((p) => p.op === "grant" && !accountGrants(state.account, p.kind === "repo" ? p.value : `${p.value}/`));
 }
 /**
  * ⛔ **THE ONE ADMISSION DECISION.** Every gate calls this; `entry.ts`, `post_commit.ts`, `post_rewrite.ts` (twice),
@@ -473,7 +488,7 @@ export function isCaptureAllowed(home, keys, slug) {
         return byClone;
     if (denyLists.some((list) => list.includes(name)))
         return false;
-    if (!byClone && grants.synced_at !== null && grantPendingFor(grants.pending, name) && !accountGrants(account, name))
+    if (!byClone && grants.synced_at !== null && grantPendingFor(grants.pending, name) && !accountGrants(account.account, name))
         return false;
     return byClone || grants.repos.includes(name) || grants.owners.includes(ownerOfSlug(name));
 }

@@ -30,11 +30,12 @@
  * `null` means nothing to say.
  */
 import { accountNotHere } from "../account_not_here.js";
-import { readGrants, readAccountState, writeAccountState, EMPTY_GRANTS } from "../consent.js";
+import { accountGrants, readGrants, readAccountState, writeAccountState, EMPTY_GRANTS } from "../consent.js";
 import { applyGrantsReply, applyIfCurrent, keysAllowedNow, openTicket } from "../grants_apply.js";
 import { clearKeysWanted, lineKeyFor, readLineKeys, wantedNow } from "../line_keys.js";
 import { allowedSlugs } from "../slug_consent.js";
 import { fetchAccountGrants } from "../grants_sync.js";
+import { afterList } from "../holds.js";
 import { readPerClone } from "../machine_state.js";
 import { ingestUrl } from "../post.js";
 import { boundIdentity } from "../upload_account.js";
@@ -46,13 +47,20 @@ export const SESSION_GRANTS_MIN_INTERVAL_MS = 60 * 60 * 1000;
 const RESERVE_MS = 300;
 /** Under this the request is not worth starting: the hook just leaves the state stale. */
 const MIN_TIMEOUT_MS = 100;
+/** Is something off here only because the account has it off? It can be on there again, and in that repository no upload brings the news. */
+export function isOffThere(home, state) {
+    const off = [...state.refused, ...(state.account?.excluded ?? [])];
+    const read = off.length === 0 ? null : readGrants(home);
+    return read?.kind === "ok" && off.some((slug) => !read.grants.excluded.includes(slug) && accountGrants(read.grants, slug));
+}
 /**
  * Do the one bounded GET if it is due, record what it said, and report the unnamed count if there is one to report.
  * **NEVER THROWS.**
  */
 export async function refreshAccountGrants(deps) {
     try {
-        const now = (deps.now ?? (() => new Date()))();
+        const clock = deps.now ?? (() => new Date());
+        const now = clock();
         const state = readAccountState(deps.home);
         // ⛔ Keys are one identity's: another account or server on this machine has its own cache, and its slugs are never named here.
         // ⛔ THE IDENTITY IS THE LOADED CREDENTIAL'S OWN. The account record and the credential are two files; between their writes (a switch, or a crash) they name different accounts, and a
@@ -66,19 +74,20 @@ export async function refreshAccountGrants(deps) {
             return null;
         const wanted = identity === null ? [] : wantedNow(deps.home, identity);
         const needsKey = identity !== null && ((deps.repo !== undefined && deps.repo !== "" && lineKeyFor(deps.home, identity, deps.repo) === null) || wanted.length > 0);
-        if (!state.stale && !needsKey)
+        const isHeld = deps.patient?.held === true;
+        if (!state.stale && !needsKey && !isHeld && !isOffThere(deps.home, state))
             return null;
-        if (state.last_get_at !== null) {
+        if (state.last_get_at !== null && !isHeld) {
             const last = Date.parse(state.last_get_at);
             if (Number.isFinite(last) && now.getTime() - last < SESSION_GRANTS_MIN_INTERVAL_MS && now.getTime() >= last)
                 return null;
         }
         const left = deps.budgetLeftMs?.() ?? Number.POSITIVE_INFINITY;
-        const timeoutMs = Math.min(SESSION_GRANTS_GET_MS, left - RESERVE_MS);
+        const timeoutMs = Math.min(deps.patient?.timeoutMs ?? SESSION_GRANTS_GET_MS, left - RESERVE_MS);
         if (!(timeoutMs >= MIN_TIMEOUT_MS))
             return null;
         // Before the request, not after it: a hang must not be paid for again by every session of the next hour.
-        writeAccountState(deps.home, { ...state, last_get_at: now.toISOString() });
+        writeAccountState(deps.home, { ...state, last_get_at: now.toISOString(), failed: (state.failed ?? 0) + 1 });
         // Section D1: name the repository in use first, then every other cached slug (the grants read takes 16), so a rotated or re-issued key refreshes and a revoked one is dropped.
         // A repository a hook found with no key (an owner grant covers it) is named too.
         // ⛔ Every slug named is one capture is allowed for NOW, the cached-key slugs included: a repository the user turned off is never named to the server.
@@ -86,7 +95,7 @@ export async function refreshAccountGrants(deps) {
         const inUse = deps.repo !== undefined && deps.repo !== "" ? [deps.repo] : [];
         const keyRepos = [...new Set([...inUse, ...[...wanted, ...allowedSlugs(deps.home, readLineKeys(deps.home, identity).map((k) => k.repo))]])].slice(0, 16);
         const ticket = openTicket(deps.home, { credential: deps.credential, identity, env: deps.env, url });
-        const read = await fetchAccountGrants(url, deps.credential, { fetch: deps.fetch ?? fetch, timeoutMs, keyRepos });
+        const read = await fetchAccountGrants(url, deps.credential, { fetch: deps.fetch ?? fetch, timeoutMs, keyRepos, ...(deps.patient === undefined ? {} : { maxBodyBytes: 1024 * 1024 }) });
         if (read.kind !== "ok")
             return null;
         const stamp = now.toISOString();
@@ -99,7 +108,9 @@ export async function refreshAccountGrants(deps) {
             applyGrantsReply(deps.home, identity, facts, keyRepos);
             clearKeysWanted(deps.home, identity, keyRepos);
             // Re-read: another hook or a verb may have written the file during the request, and only this hook's own fields are ours to set.
-            writeAccountState(deps.home, { ...readAccountState(deps.home), account, stale: false, last_get_at: stamp });
+            const latest = readAccountState(deps.home);
+            const refused = latest.refused.filter((slug) => account.excluded.includes(slug));
+            writeAccountState(deps.home, { ...latest, account, refused, stale: false, last_get_at: stamp, failed: 0, ...afterList(latest, account, clock().getTime()) });
         });
         if (!applied)
             return null;

@@ -3058,7 +3058,8 @@ export function resolveTargets(ctx) {
     const deliverable = (persisted
         ? targets
         : targets.filter((t) => (t.kind === "repo" ? !newKeys.has(t.groupKey ?? normalizeSlug(t.slug)) : stickyFolder !== null))).filter((t) => record0.stopped[stopKeyOf(t)] === undefined);
-    return { targets: deliverable, undecided, settled: exhausted && !isOwed, exhausted, persisted, turnEndSlug, record: isOwed ? { ...record, unlisted } : record };
+    const gotFurther = persisted && !isOwed && !exhausted && Object.entries(scan).some(([fileKey, { offset }]) => offset > (record0.scan[fileKey]?.offset ?? 0));
+    return { targets: deliverable, undecided, settled: exhausted && !isOwed, exhausted, gotFurther, persisted, turnEndSlug, record: isOwed ? { ...record, unlisted } : record };
 }
 /** The commands with a `git commit` in them that ended in what a scan just read. One that was begun before that is in the log. ⛔ None whose ID came twice: nobody can tell whose a result is. */
 function endedCommits({ fileKey, path }, prior, { opens, closes }, events) {

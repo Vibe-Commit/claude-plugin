@@ -16,7 +16,8 @@
 import { createHash } from "node:crypto";
 import { closeSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import { cloudFile, hasModeFile, machineDir, usesLocalRoot } from "./mode.js";
+import { credentialSourceOf } from "./identity.js";
+import { cloudFile, environmentOf, hasModeFile, machineDir, TOKEN_ACCOUNTS, usesLocalRoot } from "./mode.js";
 import { physicalPath } from "./physical_path.js";
 /**
  * Root of the client's own state. Never Claude Code's — see the plan's keychain note. ⛔ In local mode it is a folder of its own, so nothing recorded there can
@@ -101,8 +102,11 @@ export function commitOutboxDir(home, identity) {
  * from `grants.json` on purpose: hooks write this one and never write `grants.json`, which takes a lock that a hook must
  * never wait for (`choices_lock.ts`). Written whole and atomically; read by `consent.ts`'s `isCaptureAllowed` next to `grants.json`.
  */
+export const savedAccountPath = (home) => join(rootDir(home), "grants-account.json");
+/** ⛔ The list of the sign-in this process uses. A token has a file of its own: what its account has turned off says nothing about the saved sign-in's. */
 export function grantsAccountPath(home) {
-    return join(rootDir(home), "grants-account.json");
+    const source = credentialSourceOf(environmentOf(home) ?? {});
+    return source === "file" ? savedAccountPath(home) : join(rootDir(home), TOKEN_ACCOUNTS, `${source.replace("env:", "")}.json`);
 }
 /**
  * Credentials `g` made and then removed from this machine whose revoke did not reach the server (slice 2, S4, R3-11): the next CLI

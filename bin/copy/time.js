@@ -59,8 +59,10 @@ export function shortDate(ms, nowMs) {
         : `${day} ${d.getUTCFullYear()}`;
 }
 /** A moment to come, by this computer's own clock: `23:51`, `00:20 tomorrow`, and after that with its date: `14 Jan 2031, 23:51`. Never too early: a minute that has begun is over. */
-export function clockAfter(ms, nowMs) {
-    const [at, now] = [new Date(Math.ceil(ms / MINUTE_MS) * MINUTE_MS), new Date(nowMs)];
+export const clockAfter = (ms, nowMs) => clockAt(Math.ceil(ms / MINUTE_MS) * MINUTE_MS, nowMs);
+/** The same for one that has been: `15:12` today, else `28 Dec, 15:12`. */
+export function clockAt(ms, nowMs) {
+    const [at, now] = [new Date(ms), new Date(nowMs)];
     const time = [at.getHours(), at.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":");
     const isIn = (days) => at.toDateString() === new Date(now.getFullYear(), now.getMonth(), now.getDate() + days).toDateString();
     return isIn(0) ? time : isIn(1) ? `${time} tomorrow` : `${shortDate(at.getTime() - at.getTimezoneOffset() * MINUTE_MS, nowMs)}, ${time}`;

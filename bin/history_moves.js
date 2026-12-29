@@ -5,7 +5,7 @@ import { isSettled, isUpto, noteDone, noteTrouble, readDone } from "./history_st
 import { askPackage, packagePatience } from "./local_package.js";
 import { readPerClone } from "./machine_state.js";
 import { slugConsent } from "./slug_consent.js";
-import { boundIdentity } from "./upload_account.js";
+import { boundAccount } from "./upload_account.js";
 const EXPORT = "/local/v1/upload-export";
 /** Local's own copy, asked from the cloud's mode: a program on this computer, and no request. */
 export const asker = (home) => async (body) => {
@@ -55,11 +55,8 @@ export function cloudName(repo) {
     const [, alias, owner, name] = /^local:([^/]+)\/([^/]+)\/([^/]+)$/.exec(repo) ?? [];
     return alias === undefined ? repo : (parseRemoteSlug(`git@${alias}:${owner}/${name}.git`) ?? repo);
 }
-/**
- * Whose account this credential's uploads go to. ⛔ Asked with the credential that is about to be used: the account's name and its credential are two files, and
- * null says that they don't belong together, in a change of accounts. The agents' own folders, which are part of a queue's name, have no say in it.
- */
-export const historyAccount = (home, url, { VIBECOMMIT_TOKEN: token }, credential) => boundIdentity(home, { url, env: token === undefined ? {} : { VIBECOMMIT_TOKEN: token } }, credential);
+/** Whose account this credential's uploads go to. */
+export const historyAccount = (home, url, env, credential) => boundAccount(home, { url, env }, credential);
 /** May this repository's sessions go to the cloud, as things are now? One with no name of its own is named by its folder, and chosen by its clone. */
 export function isChosen(home, slug) {
     if (slugConsent(home)(slug))

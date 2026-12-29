@@ -16,6 +16,9 @@ import { STATUS, relativeAge } from "./copy/index.js";
 import { LOCAL } from "./copy/local.js";
 import { firingSessions, readCursor, readFirings } from "./firing.js";
 import { outboxWaiting } from "./commit_outbox.js";
+import { normalizeSlug } from "./consent.js";
+import { heldNames } from "./holds.js";
+import { allowedSlugs } from "./slug_consent.js";
 import { uploaderAlive } from "./hooks/fire_lock.js";
 import { otherAccountOf, uploadIdentity } from "./upload_account.js";
 import { ingestUrl } from "./post.js";
@@ -39,6 +42,9 @@ export function uploaderView(home, env, nowMs) {
     const stems = firingSessions(home);
     let sessions = 0;
     let bytes = 0;
+    const waits = new Set(heldNames(home));
+    const notInAccount = new Set();
+    let isAllWaiting = true;
     for (const stem of stems) {
         const cursor = readCursor(home, stem);
         const owed = readFirings(home, stem, cursor.offset).firings;
@@ -56,6 +62,12 @@ export function uploaderView(home, env, nowMs) {
             ? 0
             : Math.min(...record.targets.map((target) => fileState(loadSessionState(home, { repoKey: target.ledgerKey, sessionId: last.sid }), "main").sentOffset));
         bytes += Math.max(0, last.eof - acked);
+        const names = (record?.targets ?? []).map(({ slug }) => normalizeSlug(slug));
+        if (names.length === 0 || names.some((name) => !waits.has(name)))
+            isAllWaiting = false;
+        else
+            for (const name of names)
+                notInAccount.add(name);
     }
     const identity = url === null ? null : uploadIdentity(home, { url, env });
     const status = identity === null ? null : readUploaderStatus(home, identity);
@@ -66,13 +78,15 @@ export function uploaderView(home, env, nowMs) {
     const problem = attempt === null ? null : problemOf(attempt.class);
     const waiting = identity === null ? 0 : outboxWaiting(home, identity);
     const dropped = status?.counts.outbox_dropped ?? 0;
+    // A turn that waits doesn't keep its session in the queue when another repository's turn came after it: then only the hold itself says that something is owed.
+    const all = !isAllWaiting || waiting > 0 ? [] : sessions > 0 ? [...notInAccount] : allowedSlugs(home, [...waits]);
     let state;
     // Commit records waiting are work the uploader owes as much as a session is: a machine with only commits is not "up to date" while they wait, and never beside a count of records it dropped.
-    if (sessions === 0 && waiting === 0 && dropped === 0)
+    if (sessions === 0 && waiting === 0 && dropped === 0 && all.length === 0)
         state = "up_to_date";
     else if (!alive)
         state = "not_running";
-    else if (problem === "no_answer" && (ack === null || attempt === null || attempt.at >= ack.at))
+    else if (all.length > 0 || (problem === "no_answer" && (ack === null || attempt === null || attempt.at >= ack.at)))
         state = "waiting_to_retry";
     else
         state = "sending";
@@ -86,6 +100,7 @@ export function uploaderView(home, env, nowMs) {
     };
     return {
         state,
+        notInAccount: all,
         commits,
         heartbeatAgeMs: status === null ? null : Math.max(0, nowMs - status.heartbeatAt),
         behind: { sessions, bytes, sessionsChecked: stems.length },
@@ -129,9 +144,10 @@ export function uploaderRows(view, nowMs, indent, local = false) {
             ackAge: view.lastAckAtMs === null ? null : relativeAge(view.lastAckAtMs, nowMs),
             attemptAge: view.lastAttempt === null ? null : relativeAge(view.lastAttempt.atMs, nowMs),
             problem: view.lastAttempt?.problem ?? null,
+            notInAccount: view.notInAccount.join(", "),
         })),
     ];
-    if (view.state === "not_running")
+    if (view.state === "not_running" && view.notInAccount.length === 0)
         rows.push(labelled(indent, "", STATUS.uploadNotRunning));
     return [...rows, ...(commitRow.length > 0 ? [labelled(indent, "", STATUS.uploadCommits(view.commits.waiting, view.commits.rejected, view.commits.tagsDropped, view.commits.dropped, view.commits.retrying))] : [])];
 }

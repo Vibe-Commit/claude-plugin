@@ -36,6 +36,7 @@
  */
 import { EMPTY_GRANTS, GrantsUnreadableError, isLocalSlug, normalizeOwner, normalizeSlug, readAccountState, readGrants, updateGrants, writeAccountState, } from "./consent.js";
 import { applyGrantsReply, applyIfCurrent, keysAllowedNow, openTicket } from "./grants_apply.js";
+import { afterList } from "./holds.js";
 import { allowedSlugs } from "./slug_consent.js";
 import { startsNothingThatConnects } from "./mode.js";
 import { clearKeysWanted, parseLineKeys, readLineKeys, wantedNow } from "./line_keys.js";
@@ -339,6 +340,7 @@ async function syncOnce(ingestUrl, credential, consentedSlugs, deps, deadline, o
                 refused: [],
                 stale: false,
                 last_get_at: readAccountState(deps.home).last_get_at,
+                ...afterList(readAccountState(deps.home), account, deps.now().getTime()),
             });
         });
         if (failed !== null)

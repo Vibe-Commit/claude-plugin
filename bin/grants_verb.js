@@ -26,7 +26,9 @@ import { readPerClone } from "./machine_state.js";
 import { countPendingRevokes } from "./pending_revoke_file.js";
 import { ingestUrl } from "./post.js";
 import { modeAt } from "./mode.js";
+import { heldNames } from "./holds.js";
 import { boundIdentity } from "./upload_account.js";
+import { wakeUploader } from "./uploader_wake.js";
 import { STATUS } from "./copy/index.js";
 import { wrap } from "./term.js";
 import { writeLines } from "./commands/context.js";
@@ -88,6 +90,7 @@ options = {}) {
         const identity = boundIdentity(ctx.home, { url, env: ctx.env }, load.credential);
         if (identity === null)
             return { kind: "skipped" };
+        const waited = heldNames(ctx.home).length;
         const result = await syncGrants(url, load.credential, consented, {
             fetch: deps.fetch,
             home: ctx.home,
@@ -97,6 +100,9 @@ options = {}) {
             timeoutMs: deps.timeoutMs,
             maxBodyBytes: GRANTS_VERB_BODY_BYTES,
         });
+        // The account has something again that waited here: it goes now, and not with the next hook.
+        if (heldNames(ctx.home).length < waited)
+            wakeUploader(ctx.selfPath, ctx.home, ctx.env);
         // One line per verb run, never one per op (VQ's ruling (ii)); the `pending` row is what the user sees.
         if (result.kind === "rejected" && ctx.env.VIBECOMMIT_DEBUG !== undefined && ctx.env.VIBECOMMIT_DEBUG !== "") {
             ctx.stderr.write(`grants sync rejected (400): ${result.pendingRejected} queued change(s) not accepted\n`);

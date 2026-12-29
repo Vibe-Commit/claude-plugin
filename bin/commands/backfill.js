@@ -69,6 +69,7 @@ import { glyph, paint, renderErrorBlock, tildePath, truncateMiddle, truncatePath
 import { canAsk } from "../terminal.js";
 import { recallStep } from "./agent_tools.js";
 import { writeLines } from "./context.js";
+import { askAboutHeld, waitingNames } from "./held.js";
 import { credentialProblem } from "./credential_problem.js";
 import { authCommandFor, channelCommand, connectCommandFor } from "../install.js";
 import { uploadIdentity } from "../upload_account.js";
@@ -185,7 +186,13 @@ export function planBackfill(ctx, scanFn = scanMachine) {
     };
     const isGone = (sessionId) => erased === "unreadable" || (sessionId !== null && (erased.has(sessionId) || isHeld(sessionId) || staysWithParent(sessionId)));
     const sentWhole = [];
+    const waiting = new Set(waitingNames(ctx.home));
+    const notInAccount = [];
     for (const repo of local ? [...scanned.repos, ...(scanned.withoutRemote ?? [])] : scanned.repos) {
+        if (waiting.has(repo.slug)) {
+            notInAccount.push(repo.slug);
+            continue;
+        }
         const candidates = [];
         const admitted = new Map();
         for (const member of repo.members ?? []) {
@@ -259,6 +266,7 @@ export function planBackfill(ctx, scanFn = scanMachine) {
         recordUnreadable,
         folderGone: countFolderGone(ctx.home, scanned.withoutFolder ?? [], isGone),
         ...(local ? { sent: sentWhole, outside } : {}),
+        ...(notInAccount.length === 0 ? {} : { notInAccount }),
         ...(heldHere.size === 0 ? {} : { heldHere: { count: countNotMoved(ctx.home, heldHere), command: channelCommand(ctx.env, ctx.selfPath ?? "", LOCAL.toCloudCommand) } }),
         ...(deletedHere.size === 0 ? {} : { deletedHere: deletedHere.size }),
         noReflog: [...noReflog.entries()].map(([path, sessions]) => ({ path, sessions })).sort((a, b) => (a.path < b.path ? -1 : 1)),
@@ -482,6 +490,8 @@ function notOfferedLines(plan, colour, home) {
         const words = readErased(home, deletedPath(home)) === "unreadable" ? HISTORY.deletedListUnreadable : HISTORY.deletedHere;
         lines.push(...wrap(words(plan.deletedHere), ROW_INDENT));
     }
+    if (plan.notInAccount !== undefined)
+        lines.push(...wrap(BACKFILL.notInAccount(plan.notInAccount.map((name) => terminalSafe(name)).join(", "), plan.notInAccount.length), ROW_INDENT));
     if ((plan.folderGone ?? 0) > 0)
         lines.push(...wrap(BACKFILL.folderGoneNote(plan.folderGone), ROW_INDENT));
     return lines.map((line) => paint(colour, "muted", line));
@@ -656,6 +666,9 @@ function classify(outcome, open) {
                 // "the server is busy", which is what stops a run.
                 if (delivery.detail?.code === CAPTURE_NOT_APPROVED)
                     return { kind: "held" };
+                // The account doesn't have its repository, which says nothing about the sessions behind it.
+                if (delivery.held === true)
+                    return { kind: "failed", reason: BACKFILL.notOnThere };
                 if (delivery.detail?.code === "repository_forbidden") {
                     return { kind: "failed", reason: BACKFILL.repositoryForbidden };
                 }
@@ -1214,6 +1227,7 @@ export async function runBackfill(ctx, deps = {}) {
         }, ctx.colour));
         return stop(EXIT.failure, "refused");
     }
+    await askAboutHeld(ctx);
     const plan = planBackfill(ctx, deps.scanMachine ?? scanMachine);
     const silent = plan.gitSilent ?? 0;
     const unread = plan.recordUnreadable ?? 0;
@@ -1223,7 +1237,7 @@ export async function runBackfill(ctx, deps = {}) {
         writeLines(ctx.stdout, ["", ...wrap(BACKFILL.gitSilentNote(silent, channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill)), 2)]);
     if (plan.total === 0) {
         // ⛔ Not "nothing to upload" where something wasn't looked at. After a silent git the offer stays open, as after any run with more to do.
-        const all = silent + unread === 0;
+        const all = silent + unread + (plan.notInAccount?.length ?? 0) === 0;
         const end = stop(all ? EXIT.empty : EXIT.ok, silent > 0 ? "stopped" : "nothing");
         // T7 (4.9): inside `connect` nothing-to-offer is silent: the ending is the same as a run with nothing to offer (the recap and URL).
         if (deps.fromConnect === true)

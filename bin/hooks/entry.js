@@ -46,11 +46,11 @@ import { authCommandFor, connectCommandFor, signInCommandFor } from "../install.
 import { installForWorkerTarget, installOnce, sessionStartPayload } from "./session_start.js";
 import { modeAt, modeFileUnusable } from "../mode.js";
 import { onDisk } from "../packed_sessions.js";
-import { CAPTURE_NOT_APPROVED, credentialFingerprint, deliver, ingestUrl, stickyBudget } from "../post.js";
+import { credentialFingerprint, deliver, ingestUrl, isWaiting, stickyBudget } from "../post.js";
 import { BACKOFF_MAX_MS, FOLDER_REPOSITORY_FORBIDDEN, REPOSITORY_EXCLUDED, backoffMs, markSkipped, replayDecision } from "../policy.js";
 import { capOf, dialectIsolates, evidenceSpecFor, findSubagentTranscripts, findSubagentTranscriptsChecked, isolationOf, loadTargetRecord, pastCursorOf, redactionScopeFor, stopTarget, } from "../session_targets.js";
 import { readSpoolUnion } from "../spool_union.js";
-import { fileState, loadSessionState, saveSessionState, withFileState } from "../state.js";
+import { fileState, loadSessionState, saveSessionState, textWaits, withFileState } from "../state.js";
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor, } from "../agents/registry.js";
 import { antigravityHookInput } from "../agents/antigravity.js";
 import { UNKNOWN_AGENT_ID } from "../agents/types.js";
@@ -692,7 +692,7 @@ export function targetReason(delivery, sentOffset, eof, stopped) {
                 case "never":
                     return { kind: "never" };
                 case "later":
-                    return delivery.detail?.code === CAPTURE_NOT_APPROVED ? { kind: "held", why: "capture-not-approved" } : { kind: "later" };
+                    return isWaiting(delivery) ? { kind: "held", why: "capture-not-approved" } : { kind: "later" };
                 case "ok":
                     return sentOffset >= eof ? { kind: "caught-up" } : { kind: "more-owed" };
             }
@@ -893,8 +893,10 @@ async function deliverTarget(opts) {
         if (!replayNoop)
             promoteIn(ctx.home, spoolKey, input.transcriptPath, asOf ?? opts.pin);
         if (event === "Stop" || isSessionEnd) {
-            pruneOrphanPending(ctx.home, projectKey, Date.now());
-            const prunedInferred = pruneExpiredInferred(ctx.home, projectKey, Date.now());
+            // What waits to go with a text that waits (`holds.ts`) isn't an orphan. The ledger can be another work tree's than the list: the session's own record says whose.
+            const waits = (session) => [ledgerKey, projectKey, ...(loadTargetRecord(ctx.home, session)?.targets.map((target) => target.ledgerKey) ?? [])].some((repoKey) => textWaits(ctx.home, repoKey, session, Date.now()));
+            pruneOrphanPending(ctx.home, projectKey, Date.now(), {}, waits);
+            const prunedInferred = pruneExpiredInferred(ctx.home, projectKey, Date.now(), waits);
             if (prunedInferred.pairs > 0)
                 recordInferredSkipped(ctx.home, projectKey, "pruned", Date.now(), prunedInferred.pairs);
         }
@@ -1048,14 +1050,15 @@ export function subagentWaitOver(firedAt, nowMs) {
  *  - a file the server doesn't take yet (down, busy, or a 400 that may not be final): until `SUBAGENTS_FIRST_MS` after `sinceMs`, the firing's own time.
  *    A file that fails for ever would otherwise hold the conversation and its commits back for ever. Without a time (the idle drain): no, its sessions have
  *    had no firing for that long anyway (`DRAIN_IDLE_MS`);
+ *  - one that waits for the account to have the repository (`holds.ts`): yes, however long. The main file waits for the same, and the list can come between the two;
  *  - refused for good, unreadable, or a capture the server hasn't approved: no.
  */
 export function mainWaits(sent, sinceMs, nowMs) {
-    if (sent.some((d) => d.kind === "attempted" && d.more === true))
+    if (sent.some((d) => d.kind === "attempted" && (d.more === true || d.held === true)))
         return true;
     if (sinceMs === undefined || subagentWaitOver(sinceMs, nowMs))
         return false;
-    return sent.some((d) => d.kind === "attempted" && d.disposition === "later" && d.detail?.code !== CAPTURE_NOT_APPROVED);
+    return sent.some((d) => d.kind === "attempted" && d.disposition === "later" && !isWaiting(d));
 }
 /**
  * The sub-agents' files the server just didn't take, and when each may be asked for again. In this process only: a firing that is let go hands its file to the
@@ -1235,14 +1238,14 @@ export async function deliverSubagents(opts) {
         asked.push(file);
         if (endedHeld(delivery))
             held = true;
-        if (delivery.kind === "attempted" && delivery.disposition === "later" && delivery.refusalHeld !== true && delivery.detail?.code !== CAPTURE_NOT_APPROVED) {
+        if (delivery.kind === "attempted" && delivery.disposition === "later" && delivery.refusalHeld !== true && !isWaiting(delivery)) {
             const tries = (rest?.tries ?? 0) + 1;
             // The shortest the worker itself would pause, so that its own next try is never too early.
             resting.set(restKey, { tries, until: Date.now() + Math.min(BACKOFF_MAX_MS, Math.max(scaledMs(backoffMs(tries, () => 0)), delivery.retryAfterMs ?? 0)) });
         }
         else
             resting.delete(restKey);
-        pauseNextMs = opts.unboundedTimeoutMs !== undefined && delivery.kind === "attempted" ? unboundedPaceMs(Date.now() - requestStartedAt) : null;
+        pauseNextMs = opts.unboundedTimeoutMs !== undefined && delivery.kind === "attempted" && delivery.held !== true ? unboundedPaceMs(Date.now() - requestStartedAt) : null;
         if (refusesTarget(delivery))
             break;
     }

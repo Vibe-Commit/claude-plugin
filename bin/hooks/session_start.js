@@ -36,7 +36,7 @@ import { grantsUnreadable, isCaptureAllowed, isLocalSlug, namesARepository, read
 import { endingSoon, metaFor } from "../credential_meta.js";
 import { loadCredential } from "../credential.js";
 import { onceRepoSlug, strictRepoSlug } from "../git.js";
-import { refreshAccountGrants } from "./session_grants.js";
+import { isOffThere, refreshAccountGrants } from "./session_grants.js";
 import { noteHookClones } from "../hook_clones.js";
 import { installChannel, installCaptureHooks } from "../install.js";
 import { cloneMarkerPath } from "../paths.js";
@@ -303,7 +303,8 @@ export async function sessionStartPayload(ctx) {
     // for this, and a clone with no remote asks nothing.
     if (!allowed) {
         const cached = readAccountState(ctx.home);
-        if (!cached.stale || cached.account === null || (cached.account.owners.length === 0 && cached.account.repos.length === 0))
+        const isNamed = cached.stale && cached.account !== null && cached.account.owners.length + cached.account.repos.length > 0;
+        if (!isNamed && !isOffThere(ctx.home, cached))
             return null;
         if (isLocalSlug(slugOf()))
             return null;

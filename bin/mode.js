@@ -195,6 +195,11 @@ function put(env, values) {
             env[name] = values[name];
     }
 }
+/** The folder of the lists that belong to a token (`grantsAccountPath`). */
+export const TOKEN_ACCOUNTS = "grants-accounts";
+const entered = new Map();
+/** The environment this process works in, once `enterMode` has seen it: it says which sign-in counts. */
+export const environmentOf = (home) => entered.get(home);
 /**
  * Take the computer's mode, as it is now, for this process and this environment. Called once at the start, and again by a process that lives longer than one
  * command. In the cloud the environment is as the person set it.
@@ -213,6 +218,7 @@ export function enterMode(home, env) {
             persons.set(env, Object.fromEntries(Object.keys(LOCAL_VALUES).map((name) => [name, env[name]])));
         put(env, LOCAL_VALUES);
     }
+    entered.set(home, env);
     return mode;
 }
 /** The environment as the person set it, for a program that outlives this one: what local mode put there must not stay behind after a switch. */

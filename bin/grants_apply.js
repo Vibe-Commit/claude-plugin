@@ -5,7 +5,7 @@
  *
  * ⛔ **A REPLY APPLIES ONLY TO THE CREDENTIAL THAT ASKED, ONLY UNDER THE MACHINE LOCK** (`machine_lock.ts`, the lock `off`, a picker removal and the save of a credential take). Under it the reply
  * is applied only if (1) the credential it was made with is still the installed one and still names the same upload identity, (2) no local revocation happened after its request began (a
- * counter, not a clock: any revocation since the ticket was opened is "at or after the request start"), and (3) its epoch is at least the last epoch applied FOR THIS IDENTITY (the server counts
+ * counter, not a clock: any revocation since the ticket was opened is "at or after the request start"), and (3) its epoch is at least the last epoch applied FOR THIS ACCOUNT, whichever agent profile asked (the server counts
  * epochs per account, so two accounts' epochs are never compared). Otherwise it is dropped and the state stays as it was.
  *
  * ⛔ **A KEY IS CACHED ONLY FOR A REPOSITORY CAPTURE IS ALLOWED FOR NOW** (`slug_consent.ts`): a reply may return the key of a repository the server still lists as granted after the user turned it
@@ -27,7 +27,7 @@ import { grantsEpochsPath, localRevocationPath } from "./paths.js";
 import { credentialFingerprint } from "./post.js";
 import { modeAt } from "./mode.js";
 import { slugConsent } from "./slug_consent.js";
-import { boundIdentity } from "./upload_account.js";
+import { boundAccount, boundIdentity } from "./upload_account.js";
 /** How long a revocation waits for the lock before it goes on without it (turning a repository off must never fail). */
 const REVOKE_WAIT_MS = 2_000;
 /** How long a hook waits for the lock before it drops its reply (the next hook asks again). */
@@ -84,10 +84,10 @@ function readEpochs(home) {
         return {};
     }
 }
-function writeEpoch(home, identity, epoch) {
+function writeEpoch(home, names, epoch) {
     try {
         mkdirSync(dirname(grantsEpochsPath(home)), { recursive: true, mode: 0o700 });
-        writeFileAtomic(grantsEpochsPath(home), `${JSON.stringify({ ...readEpochs(home), [identity]: epoch })}\n`, 0o600);
+        writeFileAtomic(grantsEpochsPath(home), `${JSON.stringify({ ...readEpochs(home), ...Object.fromEntries(names.map((name) => [name, epoch])) })}\n`, 0o600);
     }
     catch {
         // the next reply is then judged against an older epoch, which only admits more
@@ -95,7 +95,8 @@ function writeEpoch(home, identity, epoch) {
 }
 /** Open a ticket for a request about to be made with `credential`, whose identity `boundIdentity` has just derived from it. */
 export function openTicket(home, input) {
-    return { seq: revocationSeq(home), identity: input.identity, fingerprint: credentialFingerprint(input.credential), ...(input.env === undefined ? {} : { env: input.env }), ...(input.url === undefined ? {} : { url: input.url }) };
+    const account = input.env === undefined || input.url === undefined ? null : boundAccount(home, { url: input.url, env: input.env }, input.credential);
+    return { seq: revocationSeq(home), identity: input.identity, account: account ?? input.identity, fingerprint: credentialFingerprint(input.credential), ...(input.env === undefined ? {} : { env: input.env }), ...(input.url === undefined ? {} : { url: input.url }) };
 }
 function stillCurrent(home, ticket, epoch) {
     if (revocationSeq(home) !== ticket.seq)
@@ -107,8 +108,9 @@ function stillCurrent(home, ticket, epoch) {
         if (boundIdentity(home, { url: ticket.url, env: ticket.env }, load.credential) !== ticket.identity)
             return false;
     }
-    const last = readEpochs(home)[ticket.identity];
-    return last === undefined || epoch >= last;
+    // By profile too: that is how an older version kept them.
+    const known = readEpochs(home);
+    return [ticket.identity, ticket.account].every((name) => epoch >= (known[name] ?? 0));
 }
 /**
  * Run `apply` under the machine lock if the reply is still the newest word for the credential that asked. Returns whether it ran; false means the reply was dropped (a replaced credential, a
@@ -120,7 +122,7 @@ export function applyIfCurrent(home, ticket, epoch, apply) {
             if (!stillCurrent(home, ticket, epoch))
                 return false;
             apply();
-            writeEpoch(home, ticket.identity, epoch);
+            writeEpoch(home, [ticket.identity, ticket.account], epoch);
             return true;
         });
         return locked.kind === "ran" && locked.value;

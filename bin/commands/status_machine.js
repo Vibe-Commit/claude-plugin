@@ -29,6 +29,7 @@ import { lastSendOnMachine, writtenOffOnMachine } from "../state.js";
 import { uploaderJson, uploaderRows, uploaderView } from "../uploader_view.js";
 import { LABEL_GUTTER, WRAP_COLUMNS, glyph, labelled, paint, tildePath, truncatePath, wrap } from "../term.js";
 import { writeFailure, writeLines } from "./context.js";
+import { waitingLines, waitingNames } from "./held.js";
 import { readAccountView } from "../grants_verb.js";
 import { revokeThisMachine } from "./status_account.js";
 import { heldSessionLines, heldSessions } from "../held_sessions.js";
@@ -146,6 +147,7 @@ local = null) {
     const upload = uploaderView(ctx.home, ctx.env, nowMs);
     const held = argv.includes("--json") ? heldSessions(ctx.home, ctx.env, ctx.now().getTime()) : 0;
     const writtenOff = writtenOffOnMachine(ctx.home);
+    const waiting = waitingNames(ctx.home);
     if (argv.includes("--json")) {
         if (load.kind !== "ok" && load.kind !== "absent") {
             writeFailure(ctx, credentialProblemBlock(load, authCommandFor(ctx.env, ctx.selfPath)), "status");
@@ -171,6 +173,7 @@ local = null) {
             uploader: uploaderJson(upload),
             // Only when there is something to say: the key set is a pinned contract.
             ...(held > 0 ? { held_since_local_mode: held } : {}),
+            ...(waiting.length > 0 ? { not_in_account: waiting } : {}),
             // Slice 2 (S4): the last synced account state (`null` before the first sync); what it grants that this machine has not
             // named (an owner as `owner/`); the changes queued for it; and how many of those the server refused in this run.
             account: view === null || view.account === null
@@ -220,6 +223,7 @@ local = null) {
         lines.push(...undecidedRows(ctx));
         if (view !== null)
             lines.push(...accountRows(ctx, view));
+        lines.push(...waitingLines(ctx, waiting, ROW_INDENT));
     }
     // A machine that names nothing still shows what its account grants and what is queued, right under the heading.
     if (capture.kind === "none")
