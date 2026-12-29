@@ -2,6 +2,17 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.26]
+
+### Changed
+
+- **The bundled client is capture 0.30.3. Two `vibecommit off` or `vibecommit connect` commands at the same moment no longer undo each other.**
+  Until now both said it was done, and a repository you had turned off could go on being recorded. What else changed is in
+  [the client's README](https://www.npmjs.com/package/@vibe-commit/capture), under "(0.30.3)".
+- **When your agent saves a session itself with `commit_conversation`, known secrets in it are now overwritten on your machine too.** Before, only
+  our server removed them.
+- If the npm package is installed on the same computer, update it too. An older copy doesn't wait for the others and can still undo a choice.
+
 ## [1.1.25]
 
 ### Changed
