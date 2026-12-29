@@ -18,6 +18,7 @@
 import { chmodSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
+import { inTurn } from "./choices_lock.js";
 import { foldersPath, rootDir } from "./paths.js";
 /**
  * Folder entries by REAL path. Every failure is an empty map: absence is a NO, exactly like `projects.json`.
@@ -87,8 +88,18 @@ function write(home, folder, state, now) {
     const path = foldersPath(home);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     chmodSync(rootDir(home), 0o700);
-    const next = { ...readFolderGrants(home), [folder]: { at: now.toISOString(), state } };
-    writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`, 0o600);
+    const save = (grants) => writeFileAtomic(path, `${JSON.stringify({ ...grants, [folder]: { at: now.toISOString(), state } }, null, 2)}\n`, 0o600);
+    const offAgain = () => {
+        const there = readFolderGrants(home);
+        if (there[folder]?.state === "excluded")
+            return false;
+        save(there);
+        return true;
+    };
+    inTurn(home, () => {
+        const there = readFolderGrants(home);
+        return { value: undefined, write: () => save(there), ...(state === "excluded" ? { offAgain } : {}) };
+    });
 }
 /** Record a folder grant (or turn an excluded folder back on). CLI-only: a hook never writes this file. 0600. */
 export function grantFolder(home, realFolder, now) {

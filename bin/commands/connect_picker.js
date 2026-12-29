@@ -1065,7 +1065,7 @@ export function applyChange(ctx, model, change, queueOps) {
     // ⛔ ENG-26 (4.4a, the B5 carry-over): this run's additions join `pending_offer` in the SAME atomic write as the grants, so a
     // kill cannot leave a grant the next run does not know to offer. A run with no additions passes no patch and keeps the key.
     const additions = additionEntries(change);
-    const patch = additions.length > 0 ? { pending_offer: [...readPendingOffer(ctx.home), ...additions] } : undefined;
+    const patch = additions.length > 0 ? () => ({ pending_offer: [...readPendingOffer(ctx.home), ...additions] }) : undefined;
     updateGrants(ctx.home, (g) => {
         const owners = [...new Set([...g.owners.filter((o) => !change.stopOwners.includes(o)), ...change.addOwners])];
         const covered = (slug) => owners.includes(ownerOfSlug(slug));

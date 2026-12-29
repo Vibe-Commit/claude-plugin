@@ -34,7 +34,7 @@ import { authCommandFor, channelCommand } from "../install.js";
 import { credentialFingerprint, ingestUrl } from "../post.js";
 import { GrantsUnreadableError, excludeSlug, grantsUnreadable, isCaptureAllowed, isLocalSlug, normalizeSlug, ownerOfSlug, readAccountState, slugGrantedHere, readAllowList, readGrants, revokeProject, } from "../consent.js";
 import { excludeFolder, isFolderGranted } from "../folder_grants.js";
-import { queueGrantOps } from "../grants_sync.js";
+import { mergePending } from "../grants_sync.js";
 import { fetchCaptureRoute } from "../capture_route.js";
 import { endDateText, endingSoon, metaFor } from "../credential_meta.js";
 import { loadCredential, savedCredentialExists } from "../credential.js";
@@ -626,7 +626,7 @@ function offLocal(ctx, argv, checkName) {
     let recorded = false;
     if (wasOn || accountWasOff || grantsUnreadable(ctx.home)) {
         try {
-            changed = excludeSlug(ctx.home, slug) || changed;
+            changed = excludeSlug(ctx.home, slug, tellOff(ctx, slug)) || changed;
             recorded = true;
         }
         catch (error) {
@@ -672,6 +672,12 @@ function refuseSeveralNames(ctx, names, checkName) {
         fixes: [channelCommand(ctx.env, ctx.selfPath, fix)],
     });
 }
+/** The word for the account, when there is one to tell. It waits in the file, so a sync that can't happen (offline, a first sync waiting for a terminal) loses nothing. */
+function tellOff(ctx, slug) {
+    if (loadCredential({ env: ctx.env, home: ctx.home }).kind === "absent")
+        return undefined;
+    return (pending) => mergePending(pending, [{ op: "exclude", kind: "repo", value: slug }], ctx.now());
+}
 /** One name: a refused one names the token and offers its fix target; an accepted repository is turned off by slug. `offVerb` takes an owner. */
 function offNamed(ctx, token, checkName) {
     const check = checkName(token);
@@ -700,7 +706,7 @@ function offNamed(ctx, token, checkName) {
         changed = revokeProject(ctx.home, other) || changed;
     let recorded = false;
     try {
-        changed = excludeSlug(ctx.home, slug) || changed;
+        changed = excludeSlug(ctx.home, slug, tellOff(ctx, slug)) || changed;
         recorded = true;
     }
     catch (error) {
@@ -810,9 +816,6 @@ export async function offVerb(ctx, argv, deps) {
         writeLines(ctx.stdout, [...wrap(localWords(local), 2), ...wrap(OFF.note, 2), ...wayBackLines(ctx, slug)]);
         return EXIT.ok;
     }
-    // Queued BEFORE the sync, so a sync that cannot happen (offline, a first sync waiting for a terminal) loses nothing.
-    if (recorded)
-        queueGrantOps(ctx.home, [{ op: "exclude", kind: "repo", value: slug }], ctx.now());
     const sync = await syncForVerb(ctx, false, deps);
     // Local mode has no account and no other computers.
     if (modeAt(ctx.home) === "local") {

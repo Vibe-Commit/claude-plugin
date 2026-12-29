@@ -47,6 +47,7 @@
 import { chmodSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
+import { inTurn } from "./choices_lock.js";
 import { modeAt } from "./mode.js";
 import { grantedFolders } from "./folder_grants.js";
 import { grantsAccountPath, grantsPath, projectsPath, rootDir } from "./paths.js";
@@ -93,24 +94,38 @@ export function grantProject(home, consentKey, now) {
     const path = projectsPath(home);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     chmodSync(rootDir(home), 0o700);
-    const next = {
-        ...readAllowList(home),
-        [consentKey]: { at: now.toISOString() },
-    };
-    // Atomic: a kill between the temp write and the rename leaves the old file whole,
-    // where an in-place write left a torn file that reads back as "no consent".
-    writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`, 0o600);
+    inTurn(home, () => {
+        const next = {
+            ...readAllowList(home),
+            [consentKey]: { at: now.toISOString() },
+        };
+        const text = `${JSON.stringify(next, null, 2)}\n`;
+        // Atomic: a kill between the temp write and the rename leaves the old file whole,
+        // where an in-place write left a torn file that reads back as "no consent".
+        return { value: undefined, write: () => writeFileAtomic(path, text, 0o600) };
+    });
 }
 /** Revoke consent for one project (`vibecommit off`). */
 export function revokeProject(home, consentKey) {
-    const current = readAllowList(home);
-    if (!Object.prototype.hasOwnProperty.call(current, consentKey))
+    // Asked first without the lock: on a computer where nothing was ever chosen, `off` makes no folder.
+    if (!isProjectAllowed(home, consentKey))
         return false;
-    const next = { ...current };
-    delete next[consentKey];
     const path = projectsPath(home);
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`, 0o600);
+    const without = (there) => {
+        const next = { ...there };
+        delete next[consentKey];
+        writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`, 0o600);
+    };
+    const offAgain = () => {
+        if (!isProjectAllowed(home, consentKey))
+            return false;
+        without(readAllowList(home));
+        return true;
+    };
+    inTurn(home, () => {
+        const there = readAllowList(home);
+        return { value: undefined, write: () => without(there), offAgain };
+    });
     return true;
 }
 export const EMPTY_GRANTS = {
@@ -600,6 +615,36 @@ export class GrantsUnreadableError extends Error {
     }
 }
 /**
+ * What a change turned off, as a change of its own: it gives the list with those off, or undefined where they are. Undefined when the change turned nothing off.
+ * ⛔ Never what the change turned on, also when it did both: that is written once (`choices_lock.ts`).
+ */
+function turnedOff(before, after) {
+    const missing = (from, list) => list.filter((one) => !from.includes(one));
+    const [excluded, owners, repos] = [missing(before.excluded, after.excluded), missing(after.owners, before.owners), missing(after.repos, before.repos)];
+    const same = (a, b) => a.op === b.op && a.kind === b.kind && a.value === b.value;
+    const told = after.pending.filter((op) => (op.op === "exclude" || op.op === "revoke") && !before.pending.some((one) => same(one, op)));
+    if (excluded.length + owners.length + repos.length + told.length === 0)
+        return undefined;
+    // ⛔ What the account is told is off is off here too: `off` queues its word in a write of its own, and by then the file says so already.
+    const named = (op, kind, list) => [...new Set([...list, ...told.filter((one) => one.op === op && one.kind === kind).map(({ value }) => value)])];
+    const [offRepos, noOwners, noRepos] = [named("exclude", "repo", excluded), named("revoke", "owner", owners), named("revoke", "repo", repos)];
+    // The account has one last word for a repository being off or not, and one for a name being granted or not (`mergePending`).
+    const undoes = (one) => told.some((op) => op.kind === one.kind && op.value === one.value && one.op === (op.op === "exclude" ? "include" : "grant"));
+    return (there) => {
+        const untold = told.filter((op) => !there.pending.some((one) => same(one, op)));
+        const isOff = missing(there.excluded, offRepos).length === 0 && !noOwners.some((one) => there.owners.includes(one)) && !noRepos.some((one) => there.repos.includes(one));
+        if (isOff && untold.length === 0 && !there.pending.some(undoes))
+            return undefined;
+        return {
+            ...there,
+            owners: missing(noOwners, there.owners),
+            repos: missing(noRepos, there.repos),
+            excluded: [...there.excluded, ...missing(there.excluded, offRepos)],
+            pending: [...there.pending.filter((one) => !undoes(one)), ...untold],
+        };
+    };
+}
+/**
  * Read-modify-write `grants.json`. 0700 on the directory, 0600 on the file, atomic (a hook reading while a verb saves
  * sees the old file or the new, never half). Entries are normalized and de-duplicated on the way out.
  *
@@ -608,48 +653,64 @@ export class GrantsUnreadableError extends Error {
  *
  * ⛔ **Keeps the top-level keys it does not know**, verbatim and uninterpreted, after the five it rebuilds (which always
  * win). A newer version's file read by this one is written back whole: dropping a key it added would silently undo its
- * state. No lock: same read-modify-write as `projects.json`, so two simultaneous verbs can lose one write.
+ * state. One command after the other (`choices_lock.ts`), so `change` is given what is there at that moment, and can be asked again.
  *
  * ⛔ **`patch` sets `pending_offer` in the SAME write** (ENG-26): a list replaces the key (normalised and de-duplicated), an
  * empty list or `null` deletes it. Omitted, the file's own `pending_offer` is kept exactly as read, like any other unknown key,
- * so every caller that passes no patch writes the same bytes as before.
+ * so every caller that passes no patch writes the same bytes as before. One that adds to the list passes a function, so that it adds to what is there by then.
  */
 export function updateGrants(home, change, patch) {
-    const { read, extras } = readGrantsWithExtras(home);
-    if (read.kind === "unreadable")
-        throw new GrantsUnreadableError();
-    // ⛔ A lost list takes every "off" with it, and the package still has them. A new one begins with those, or `connect` would take what isn't on it for chosen again.
-    const lost = modeAt(home) === "local" ? { ...EMPTY_GRANTS, excluded: readAccountState(home).account?.excluded ?? [] } : EMPTY_GRANTS;
-    const next = change(read.kind === "ok" ? read.grants : lost);
-    const clean = {
-        disclosed_at: next.disclosed_at,
-        owners: [...new Set(next.owners.map(normalizeOwner).filter((o) => o !== ""))],
-        repos: [...new Set(next.repos.map(normalizeSlug).filter((r) => r !== ""))],
-        excluded: [...new Set(next.excluded.map(normalizeSlug).filter((x) => x !== ""))],
-        refused: [...new Set(next.refused.map(normalizeSlug).filter((x) => x !== ""))],
-        pending: next.pending.flatMap((p) => {
-            const value = p.kind === "owner" ? normalizeOwner(p.value) : normalizeSlug(p.value);
-            return value === "" ? [] : [{ ...p, value }];
-        }),
-        synced_at: next.synced_at,
-    };
     const path = grantsPath(home);
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    chmodSync(rootDir(home), 0o700);
     // `Object.fromEntries` defines own properties, so even a key named `__proto__` is written back as data.
-    const kept = patch === undefined ? extras : extras.filter(([key]) => key !== PENDING_OFFER_KEY);
-    const offer = patch === undefined ? [] : cleanPendingOffer(patch.pending_offer ?? []);
-    const out = Object.fromEntries([...Object.entries(clean), ...kept, ...(offer.length > 0 ? [[PENDING_OFFER_KEY, offer]] : [])]);
-    writeFileAtomic(path, `${JSON.stringify(out, null, 2)}\n`, 0o600);
-    return clean;
+    const save = (grants, more) => writeFileAtomic(path, `${JSON.stringify(Object.fromEntries([...Object.entries(grants), ...more]), null, 2)}\n`, 0o600);
+    return inTurn(home, () => {
+        const { read, extras } = readGrantsWithExtras(home);
+        const given = typeof patch === "function" ? patch() : patch;
+        if (read.kind === "unreadable")
+            throw new GrantsUnreadableError();
+        // ⛔ A lost list takes every "off" with it, and the package still has them. A new one begins with those, or `connect` would take what isn't on it for chosen again.
+        const lost = modeAt(home) === "local" ? { ...EMPTY_GRANTS, excluded: readAccountState(home).account?.excluded ?? [] } : EMPTY_GRANTS;
+        const before = read.kind === "ok" ? read.grants : lost;
+        const next = change(before);
+        const clean = {
+            disclosed_at: next.disclosed_at,
+            owners: [...new Set(next.owners.map(normalizeOwner).filter((o) => o !== ""))],
+            repos: [...new Set(next.repos.map(normalizeSlug).filter((r) => r !== ""))],
+            excluded: [...new Set(next.excluded.map(normalizeSlug).filter((x) => x !== ""))],
+            refused: [...new Set(next.refused.map(normalizeSlug).filter((x) => x !== ""))],
+            pending: next.pending.flatMap((p) => {
+                const value = p.kind === "owner" ? normalizeOwner(p.value) : normalizeSlug(p.value);
+                return value === "" ? [] : [{ ...p, value }];
+            }),
+            synced_at: next.synced_at,
+        };
+        mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+        chmodSync(rootDir(home), 0o700);
+        const kept = given === undefined ? extras : extras.filter(([key]) => key !== PENDING_OFFER_KEY);
+        const offer = given === undefined ? [] : cleanPendingOffer(given.pending_offer ?? []);
+        const off = turnedOff(before, clean);
+        const offAgain = () => {
+            const there = readGrantsWithExtras(home);
+            const now = there.read.kind === "unreadable" ? undefined : off?.(there.read.kind === "ok" ? there.read.grants : EMPTY_GRANTS);
+            if (now === undefined)
+                return false;
+            save(now, there.extras);
+            return true;
+        };
+        return { value: clean, write: () => save(clean, [...kept, ...(offer.length > 0 ? [[PENDING_OFFER_KEY, offer]] : [])]), ...(off === undefined ? {} : { offAgain }) };
+    });
 }
-/** `vibecommit off`: the slug joins `excluded`. Returns true when that changed the file. */
-export function excludeSlug(home, slug) {
+/**
+ * `vibecommit off`: the slug joins `excluded`. Returns true when that changed the list. `tell` adds the word for the account to what waits to be sent. ⛔ In the same
+ * write: a `connect` between two writes would turn the repository on here, and the account would hear afterwards that it is off.
+ */
+export function excludeSlug(home, slug, tell) {
     const name = normalizeSlug(slug);
     let changed = false;
     updateGrants(home, (g) => {
         changed = !g.excluded.includes(name);
-        return changed ? { ...g, excluded: [...g.excluded, name] } : g;
+        const told = tell === undefined ? g : { ...g, pending: tell(g.pending) };
+        return changed ? { ...told, excluded: [...g.excluded, name] } : told;
     });
     return changed;
 }

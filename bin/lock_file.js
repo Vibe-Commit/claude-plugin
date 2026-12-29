@@ -9,15 +9,15 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 /**
  * Take the lock at `path` or report that a live holder has it. `staleAfterMs` is how old a lock may be before it is presumed
- * to belong to a dead process and is reclaimed (exactly once, see the comment inside).
+ * to belong to a dead process and is reclaimed (exactly once, see the comment inside). `pid`: whose it is, when somebody takes it for a process it has started.
  */
-export function claimPath(path, staleAfterMs) {
+export function claimPath(path, staleAfterMs, pid = process.pid) {
     // ⛔ THE HOLDER WRITES ITS OWN STALENESS BOUND INTO THE LOCK (C18 #2). A contender used to judge a lock by ITS OWN timeout, so a hook
     // (budget ~7 s) could unlink the live 60 s lock of `finalize`, and two writers then ran at once. Now a contender honours the value
     // the holder stamped; only a lock with none (written by an older client) falls back to the contender's own.
     const nonce = randomBytes(8).toString("hex");
     const mine = JSON.stringify({
-        pid: process.pid,
+        pid,
         at: Date.now(),
         staleAfterMs,
         nonce,
@@ -43,6 +43,19 @@ export function claimPath(path, staleAfterMs) {
         if (!publish(path, mine))
             return null;
     }
+    return holdsAs(path, nonce);
+}
+/** The lock somebody took for this process (`pid` above), as it lies there: ⛔ taken anew, there would be a moment without one. Null: it isn't ours. */
+export function claimHeldForUs(path) {
+    try {
+        const { pid, nonce } = JSON.parse(readFileSync(path, "utf8"));
+        return pid === process.pid && typeof nonce === "string" ? holdsAs(path, nonce) : null;
+    }
+    catch {
+        return null;
+    }
+}
+function holdsAs(path, nonce) {
     // THE NONCE IS THE LOCK'S IDENTITY (C25): `refresh` rewrites `at` and nothing else, so "is it still ours?" is "does the file carry our
     // nonce?", never "is it byte-for-byte what we wrote?".
     const isOurs = () => {

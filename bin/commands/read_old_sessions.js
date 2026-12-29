@@ -28,7 +28,7 @@ import { hookClones } from "../hook_clones.js";
 import { channelCommand } from "../install.js";
 import { endPackage, greetPackage, runInBackground } from "../local_package.js";
 import { isStoppedForDelete, modeAt, modeChanged, personsEnv } from "../mode.js";
-import { claimReading, leftBefore, neverRead, readingNow, readList, saveList, saveProgress, takeAskedFor } from "../old_sessions.js";
+import { claimReading, clearDeadLock, holdFor, leftBefore, neverRead, readingNow, readList, saveList, saveProgress, takeAskedFor } from "../old_sessions.js";
 import { onDisk, withUnpacked } from "../packed_sessions.js";
 import { ingestUrl } from "../post.js";
 import { terminalSafe } from "../printable.js";
@@ -57,8 +57,11 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, scaledMs(ms))
 export function startReading(ctx) {
     if (readingNow(ctx.home)?.running === true)
         return;
+    clearDeadLock(ctx.home);
     const child = spawn(process.execPath, [ctx.selfPath, "__read-old-sessions"], { detached: true, stdio: "ignore", windowsHide: true, cwd: ctx.home, env: withoutGitLocalEnv(personsEnv(ctx.env)) });
     child.on("error", () => undefined);
+    if (child.pid !== undefined)
+        holdFor(ctx.home, child.pid);
     child.unref();
 }
 /** How many earlier sessions are left to read, how many of them were run outside a repository, and what to say about the ones that can't be. `again`: some were read before, and their commits can be looked for once more. */
@@ -66,6 +69,7 @@ export function leftToRead(ctx, scan) {
     const plan = planBackfill(ctx, scan);
     const before = leftBefore(ctx.home);
     return {
+        plan,
         count: plan.total,
         outside: (plan.parent ?? []).length,
         // The last reading's numbers stay until the next one, also when nothing of what it left is there any more. And only a reading notes the ones git said nothing about.
@@ -78,12 +82,18 @@ export function leftToRead(ctx, scan) {
         ],
     };
 }
-/** Say that it runs, and start it when it doesn't. */
-export function startAndSay(ctx, count) {
+/** Say that it runs, and start it when it doesn't. ⛔ What it is about is noted before it starts: one that dies at once would leave no sign that somebody said yes, and a question would be told that nothing is left. */
+export function startAndSay(ctx, count, plan) {
     const status = channelCommand(ctx.env, ctx.selfPath, LOCAL.statusCommand);
     const now = readingNow(ctx.home);
     if (now?.running === true)
         return writeLines(ctx.stdout, ["", ...wrap(LOCAL.readingAlready(now.done, now.of, status), 2)]);
+    try {
+        begin(ctx.home, plan);
+    }
+    catch {
+        // It does this itself.
+    }
     startReading(ctx);
     writeLines(ctx.stdout, ["", ...wrap(count > 0 ? LOCAL.readingStarted(count, status) : LOCAL.lookingAgain, 2)]);
 }
@@ -99,11 +109,11 @@ export async function backfillHere(ctx) {
         writeLines(ctx.stdout, typeof said === "string" ? [...wrap(LOCAL.fault(said), 2), `  ${LOCAL.fixLabel}:`, ...LOCAL.fixes(said).map((fix) => `    ${channelCommand(ctx.env, ctx.selfPath, fix)}`)] : oldCopyBlock(ctx, old, LOCAL.notLocalYetWhat, LOCAL.notLocalYetWhy, COMMANDS.backfill));
         return EXIT.failure;
     }
-    const { count, again, notes } = leftToRead(ctx);
+    const { count, again, notes, plan } = leftToRead(ctx);
     if (count === 0 && !again)
         writeLines(ctx.stdout, ["", ...wrap(LOCAL.nothingOld, 2)]);
     else
-        startAndSay(ctx, count);
+        startAndSay(ctx, count, plan);
     if (notes.length > 0)
         writeLines(ctx.stdout, ["", ...notes.flatMap((note) => wrap(note, 2))]);
     return count === 0 && !again ? EXIT.empty : EXIT.ok;
@@ -208,7 +218,7 @@ function unreadAs(result) {
 }
 const NOT_OURS = [BACKFILL.unrecognisedFileName, BACKFILL.noRepoIdentity, BACKFILL.repositoryForbidden];
 const placeOf = (one) => ("clone" in one ? { slug: one.slug, commonDir: one.commonDir, clone: one.clone } : null);
-const neverOf = (one) => ({ id: one.sessionId, lastMs: one.mtimeMs, ...placeOf(one) });
+const neverOf = (one) => ({ id: one.sessionId, lastMs: one.mtimeMs, path: one.path, ...placeOf(one) });
 /** The numbers for the questions, from the sessions themselves. */
 function unreadOf(left, never) {
     const places = new Map();
@@ -238,6 +248,19 @@ function goneSince(home, planned) {
     const outside = list.parents.filter((one) => isGone(one) && loadTargetRecord(home, one.sessionId) === null).slice(0, before.outside);
     return [...inRepos, ...outside].map(neverOf);
 }
+const newestFirst = (list) => [...list].sort((a, b) => b.mtimeMs - a.mtimeMs);
+/** The list of a reading and its first number, on disk. Done by the command that starts it and once more by the reading, which can find other sessions by then. */
+function begin(home, plan) {
+    const repos = newestFirst(plan.repos.flatMap(({ candidates }) => candidates));
+    const parents = newestFirst(plan.parent ?? []);
+    const waiting = (plan.outside ?? []).filter(({ sessionId }) => (loadTargetRecord(home, sessionId)?.targets ?? []).length === 0);
+    // ⛔ Before the new list and number take the place of the old ones.
+    const never = new Map([...neverRead(home), ...goneSince(home, [...repos, ...parents])].map((one) => [one.id, one]));
+    const [all, silent] = [plan.total + waiting.length, plan.gitSilent ?? 0];
+    saveList(home, { repos, parents });
+    saveProgress(home, { done: 0, of: all + silent, failed: 0, nowhere: 0, ...unreadOf([...repos, ...parents, ...waiting], never), silent });
+    return { repos, parents, waiting, all, never };
+}
 /** Thrown where going on makes no sense now: the package gives no answer, the mode was switched, another process does this. */
 class Stopped extends Error {
 }
@@ -253,11 +276,11 @@ class OldSessionReader {
     never;
     constructor(run, beat, 
     /** The ones git said nothing about. The plan has only their number. */
-    silent) {
+    silent, never) {
         this.run = run;
         this.beat = beat;
         this.silent = silent;
-        this.never = new Map(neverRead(run.ctx.home).map((one) => [one.id, one]));
+        this.never = new Map(never);
     }
     /** Every result comes here, so that a session that is read after all counts nowhere any more. */
     note(one, result) {
@@ -414,18 +437,9 @@ export async function readOldSessions(home, env) {
             return;
         const { ctx } = run;
         const plan = planBackfill(ctx);
-        const newestFirst = (list) => [...list].sort((a, b) => b.mtimeMs - a.mtimeMs);
-        const repos = newestFirst(plan.repos.flatMap(({ candidates }) => candidates));
-        const parents = newestFirst(plan.parent ?? []);
-        const gone = goneSince(home, [...repos, ...parents]);
-        saveList(home, { repos, parents });
+        const { repos, parents, waiting, all, never } = begin(home, plan);
         const before = plan.outside ?? [];
-        const waiting = before.filter(({ sessionId }) => (loadTargetRecord(home, sessionId)?.targets ?? []).length === 0);
-        const all = plan.total + waiting.length;
-        const reader = new OldSessionReader(run, claim.refresh, plan.gitSilent ?? 0);
-        for (const one of gone)
-            reader.never.set(one.id, one);
-        reader.save({ done: 0, of: all, nowhere: 0 }, [...repos, ...parents, ...waiting]);
+        const reader = new OldSessionReader(run, claim.refresh, plan.gitSilent ?? 0, never);
         reader.addChosen();
         await reader.lookAt(newestFirst([...repos, ...(plan.sent ?? [])]), (one) => {
             const admitted = admitSession(run, one).kind === "admitted" && (one.agent !== "codex-cli" || classifyCodexRollout(one.path, run.codexIndex()).kind === "root");

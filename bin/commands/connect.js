@@ -49,6 +49,7 @@ import { noteHookClones } from "../hook_clones.js";
 import { authCommandFor, channelCommand, classifyInstall, connectCommandFor, installChannel, installPostCommitHook } from "../install.js";
 import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { replayDecision } from "../policy.js";
+import { readSpoolUnion } from "../spool_union.js";
 import { fileState, loadSessionState } from "../state.js";
 import { deliver, credentialFingerprint, ingestUrl, isHeldDelivery, } from "../post.js";
 import { resolveProjectKeys } from "../project.js";
@@ -828,6 +829,8 @@ const TEST_CAPTURE_LOCK_WAIT_MS = 3_000;
  *  - the repository's identity cannot be established (the strict slug), or another writer holds the session for the whole wait;
  *  - discovery is not settled, or ran out of the hook budget (`deadline`, which the delivery shares);
  *  - the resolver returns no target for this worktree, or its slug is not the strict slug (a clone whose origin moved to a fork);
+ *  - a sub-agent's file has something that isn't up yet: only the main file goes here, and that can close the prompt the sub-agent worked for. The next hook sends
+ *    the sub-agents' files first;
  *  - the session's ledger is already at or past the pin (`replayDecision`, as a hook asks it), or there is no complete unsent record before it.
  * The end is rounded down to the last complete record at or before the pin: a cut inside a record cannot be parsed, so it would go up as written.
  */
@@ -890,7 +893,11 @@ async function testCaptureCut(ctx, keys, found, deadline) {
         const spec = closeSpecOf(target, scan, { record: resolution.record, isolates, capRepos: isolates });
         // The pin against the ledger, as a hook asks it (`replayDecision`): already delivered is a no-op, a file that shrank is delivered to its real size.
         const real = statSync(found.path).size;
-        const sent = fileState(loadSessionState(ctx.home, { repoKey: spec.projectKey, sessionId: found.sessionId }), "main").sentOffset;
+        const state = loadSessionState(ctx.home, { repoKey: spec.projectKey, sessionId: found.sessionId });
+        const subagents = findSubagentTranscriptsChecked(ctx.home, ctx.env, found.path, "sizes");
+        if (subagents.listFailed || subagents.found.some(({ fileKey, size }) => size > fileState(state, fileKey).sentOffset))
+            return skip(release);
+        const sent = fileState(state, "main").sentOffset;
         // A ledger at or past the pin, or past the file's real size (a shortened or replaced transcript), is the uploader's to sort out, not a test capture's.
         if (sent >= found.size || sent > real)
             return skip(release);
@@ -906,7 +913,7 @@ async function testCaptureCut(ctx, keys, found, deadline) {
         const end = cutter.lastBoundary(from, ceiling);
         if (end === null || end <= from)
             return skip(release);
-        return { isolation: spec.isolation ?? { kind: "repo", ownRoots: spec.redactionRoots, multi: true, calls: null }, size: end, repoKey: spec.projectKey, repoSlug: spec.repoSlug, roots: spec.redactionRoots, refresh: () => lock.refresh(), release, cutter };
+        return { isolation: spec.isolation ?? { kind: "repo", ownRoots: spec.redactionRoots, multi: true, calls: null }, size: end, repoKey: spec.projectKey, repoSlug: spec.repoSlug, roots: spec.redactionRoots, waiting: () => readSpoolUnion(ctx.home, found.sessionId, spec.projectKey, target.worktrees, found.pinnedAtMs), refresh: () => lock.refresh(), release, cutter };
     }
     catch {
         // The lock was lost, or the budget ran out, or the transcript could not be read: not certain.
@@ -985,6 +992,7 @@ export async function sendTestCapture(ctx, keys, credential, found) {
             return isCaptureAllowed(ctx.home, keys, () => resolveRepoSlug(projectKey)) ? { delivery: null, withheld: false, skipped: true } : { delivery: null, withheld: true, skipped: false };
         let requested = 0;
         try {
+            const union = cut.waiting();
             // ⛔ Consent once more, AFTER discovery and immediately before the send, and again before EVERY request of the delivery (`maySend`).
             if (!isCaptureAllowed(ctx.home, keys, cut.repoSlug))
                 return { delivery: null, withheld: true, skipped: false };
@@ -1013,6 +1021,17 @@ export async function sendTestCapture(ctx, keys, credential, found) {
                 // is NOT written off: the offset stays where the last acknowledged delta put it. The ending below is unchanged for a
                 // partial delivery, and so is the conversation-id link (the id comes from the first delta that carries it).
                 deadlineAtMs: deadline,
+                // ⛔ As a hook's upload does: a commit noted before the repository was turned off waits here, and this can be the upload that closes its turn.
+                commits: union.commits,
+                commitFiles: true,
+                rewrites: union.rewrites.pairs,
+                inferredRewrites: union.inferred.pairs,
+                inferredGroups: union.inferred.groups,
+                spoolSources: union.sources,
+                reloadCommits: () => {
+                    const fresh = cut.waiting();
+                    return { commits: fresh.commits, spoolSources: fresh.sources };
+                },
                 // The session ledger is written by this delivery: only while this process still owns the session's writer lock.
                 beforeRequest: cut.refresh,
                 // Consent, asked before each request (retries and splits included) and not after a reply: an acknowledged request is still recorded.
@@ -1351,13 +1370,15 @@ export function pinTestTranscript(ctx, projectKey) {
     if (locate === undefined)
         return { hasLocator: false, located: null, fresh: null, agent, age: null };
     const nowMs = ctx.now().getTime();
+    // Before the size is read: a commit in between waits for the next upload.
+    const pinnedAtMs = Date.now();
     const located = locate(ctx.home, ctx.env, projectKey, { now: nowMs, maxAgeMs: Number.POSITIVE_INFINITY });
     if (located === null)
         return { hasLocator: true, located: null, fresh: null, agent, age: null };
     // Recorded in local mode: it isn't sent as a check (`testCaptureOf`), so nothing says that it is.
     if (isStillLocals(ctx.home, ctx.env, { sessionId: located.sessionId, repoKey: projectKey, transcript: located.path, size: located.size }))
         return { hasLocator: false, located: null, fresh: null, agent, age: null };
-    const fresh = nowMs - located.mtimeMs <= TEST_CAPTURE_RECENT_MS ? located : null;
+    const fresh = nowMs - located.mtimeMs <= TEST_CAPTURE_RECENT_MS ? { ...located, pinnedAtMs } : null;
     return { hasLocator: true, located, fresh, agent, age: relativeAge(located.mtimeMs, nowMs) };
 }
 /**

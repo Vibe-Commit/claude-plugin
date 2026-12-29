@@ -11,7 +11,8 @@ import { dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic_write.js";
 import { grantsUnreadable, isCaptureAllowed } from "./consent.js";
 import { readErased } from "./erased_list.js";
-import { claimPath, isRunning, lockHolder, lockIsHeld } from "./hooks/fire_lock.js";
+import { isRunning, lockHolder } from "./hooks/fire_lock.js";
+import { claimHeldForUs, claimPath, lockIsHeld } from "./lock_file.js";
 import { looksAtLocal, switchesToCloud } from "./mode.js";
 import { onDisk } from "./packed_sessions.js";
 import { stateDir } from "./paths.js";
@@ -23,10 +24,23 @@ function isReading(home) {
     const holder = lockHolder(at(home, "lock"));
     return holder !== null && isRunning(holder) && lockIsHeld(at(home, "lock"), STALE_MS);
 }
+/** For the process that reads. The command that started it may have taken the lock for it, before or just now (`holdFor`). */
 export function claimReading(home) {
+    const path = at(home, "lock");
+    const held = claimHeldForUs(path);
+    if (held?.refresh() === true)
+        return held;
+    clearDeadLock(home);
+    return claimPath(path, STALE_MS) ?? claimHeldForUs(path);
+}
+/** Before a process is started that will hold it. ⛔ Not after: by then the lock can be its own. */
+export function clearDeadLock(home) {
     if (!isReading(home))
         rmSync(at(home, "lock"), { force: true });
-    return claimPath(at(home, "lock"), STALE_MS);
+}
+/** Take the lock for the process just started: until it has come that far itself, it would look as if nobody were reading. If it ends before, the lock counts for nothing. */
+export function holdFor(home, pid) {
+    claimPath(at(home, "lock"), STALE_MS, pid);
 }
 function readJson(path) {
     try {
@@ -91,8 +105,17 @@ function neverHere(home, isChosen = chosenNow(home)) {
     return never.filter((one) => erased !== "unreadable" && !erased.has(one.id) && (one.slug === undefined || isChosen(one)));
 }
 const neverInChosen = (home, isChosen = chosenNow(home)) => neverHere(home, isChosen).length;
-/** When those that can't be read any more were last written, as far as that is known: none of them made a commit later than that. */
-export const neverReadEnds = (home) => neverHere(home).flatMap(({ lastMs }) => (typeof lastMs === "number" ? [lastMs] : []));
+/** When those that can't be read any more were last written, as far as that is known: none of them made a commit later than that. ⛔ Asked of the file while it's there: somebody can go on with one that the package didn't take. */
+export const neverReadEnds = (home) => neverHere(home).flatMap(({ lastMs, path }) => {
+    try {
+        if (typeof path === "string")
+            return [statSync(path).mtimeMs];
+    }
+    catch {
+        // It's gone, or packed: then nobody goes on with it.
+    }
+    return typeof lastMs === "number" ? [lastMs] : [];
+});
 const MOST = 999_999;
 /**
  * How many old sessions that somebody said yes to are left, for the package, which can't know it: `<n>; running=<0|1>; failed=<m>`, in what is chosen now. `n` is an
