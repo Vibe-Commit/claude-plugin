@@ -2,6 +2,21 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.27]
+
+### Changed
+
+- **The bundled client is capture 0.31.0. With this plugin alone, a commit that your session makes in another repository you chose is now linked to
+  that session.** Until now such a commit had no link, because this plugin installs no commit hooks. The session is then uploaded to that repository
+  too, and everyone who can read that repository's sessions can read all of it. If VibeCommit can't be sure that the session made the commit, it
+  makes no link. What else changed is in [the client's README](https://www.npmjs.com/package/@vibe-commit/capture), under "(0.31.0)".
+- **A session that was started in a folder you chose is no longer left out because something about it can't be told,** such as where a part of it
+  ran. So its copy can hold work from outside the folder. That copy is private to you.
+- `vibecommit backfill` can now link some commits of earlier sessions too. For those, the commit's ID and the paths of the files it changed go up as
+  well.
+- If VibeCommit recognizes a secret in the name of your branch, an upload leaves that name out.
+- If the npm package is installed on the same computer, update it too.
+
 ## [1.1.26]
 
 ### Changed
