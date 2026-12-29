@@ -389,13 +389,14 @@ export function firingSessions(home, since) {
  * A stamp of every firing log and cursor: name, size and mtime, one directory listing and one stat each, no file read. The worker compares it
  * with the one it took before its last look: unchanged means no firing was appended and no cursor moved since (an append grows its log), so the
  * look need not be repeated. `null` when it cannot be taken: the caller then looks, as it always did. Never throws.
+ * `logsOnly`: has a hook written anything? The cursors are the worker's own.
  */
-export function firingStamp(home) {
+export function firingStamp(home, logsOnly = false) {
     try {
         const dir = targetsDir(home);
         const parts = [];
         for (const name of readdirSync(dir)) {
-            if (!name.endsWith(LOG_SUFFIX) && !name.endsWith(CURSOR_SUFFIX))
+            if (!name.endsWith(LOG_SUFFIX) && (logsOnly || !name.endsWith(CURSOR_SUFFIX)))
                 continue;
             try {
                 const st = statSync(`${dir}/${name}`);
@@ -409,6 +410,15 @@ export function firingStamp(home) {
     }
     catch {
         return null;
+    }
+}
+/** How long a session's log is: it grows with every hook. */
+export function firingLogSize(home, stem) {
+    try {
+        return statSync(`${targetsDir(home)}/${stem}${LOG_SUFFIX}`).size;
+    }
+    catch {
+        return 0;
     }
 }
 /** A time later than now is a clock that was set back, and says nothing about how long ago it was. */

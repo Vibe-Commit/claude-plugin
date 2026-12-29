@@ -87,7 +87,7 @@ class Copier {
         if (outcome.kind === "unreachable")
             throw new Stop({ kind: "later" });
         if (means === "later")
-            throw new Stop({ kind: "later", status: outcome.status, ...(outcome.retryAfterMs === null ? {} : { retryAfterMs: outcome.retryAfterMs }) });
+            throw new Stop({ kind: "later", status: outcome.status, ...(outcome.detail === null ? {} : { code: outcome.detail.code }), ...(outcome.retryAfterMs === null ? {} : { retryAfterMs: outcome.retryAfterMs }) });
         if (means === "fatal")
             throw new Stop({ kind: "signed-out" });
         return outcome;

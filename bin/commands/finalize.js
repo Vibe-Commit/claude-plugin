@@ -60,13 +60,14 @@ import { firingSessions, readFirings } from "../firing.js";
 import { recordedAccount, uploadIdentity } from "../upload_account.js";
 import { REQUEST_TIMEOUT_MS, replayAllUnderLock, waitsForAccount } from "../replay.js";
 import { FOLDER_REPOSITORY_FORBIDDEN } from "../policy.js";
-import { LockLostError, dialectIsolates, onlyWorkTree, resolveTargets, stopKeyOf, stopTarget } from "../session_targets.js";
+import { loadTargetRecord, LockLostError, dialectIsolates, onlyWorkTree, resolveTargets, stopKeyOf, stopTarget } from "../session_targets.js";
 import { ANTIGRAVITY_APPS, antigravityRoot, antigravityTranscript, credentialsPath, repoSessionsDir, sessionStatePath } from "../paths.js";
 import { ingestUrl } from "../post.js";
 import { resolveProjectKeys } from "../project.js";
 import { loadSessionState, openTailForRepo, stuckForRepo } from "../state.js";
 import { renderErrorBlock, tildePath, wrap } from "../term.js";
 import { notAGitRepoBlock, writeFailure, writeLines } from "./context.js";
+import { askAboutHeld, turnOnThere, waitingNames } from "./held.js";
 import { credentialProblem } from "./credential_problem.js";
 import { SEND_BUDGET_MS, closeSession, closeSpecOf, observedIsolation, subagentSizes } from "../close_session.js";
 /** A transcript modified this recently is a session still being written. */
@@ -396,17 +397,15 @@ async function finalizeBody(ctx, argv, releases, other) {
             return { kind: "none" };
         return { kind: "ready", sessionId, transcriptPath, eof, subagentsAtStart, specs: resolved.targets.map((target) => closeSpecOf(target, resolved.scan, resolved)) };
     };
-    const busyBlock = () => {
-        writeLines(ctx.stderr, renderErrorBlock({
-            kind: "bad",
-            code: "DELIVERY_FAILED",
-            what: FINALIZE.notDelivered,
-            why: [],
-            fixLabel: FINALIZE.retryFix,
-            fixes: [channelCommand(ctx.env, ctx.selfPath, args.session === null ? FINALIZE.commandSessionAny : FINALIZE.commandSession(args.session))],
-        }, ctx.colour));
+    /** `heldIn`: this session's repositories aren't in the account (`holds.ts`). Running it again helps only after that has changed. */
+    const notDeliveredBlock = (again, heldIn = null) => {
+        const its = heldIn === null ? [] : (loadTargetRecord(ctx.home, heldIn)?.targets ?? []).map(({ slug }) => normalizeSlug(slug));
+        const names = heldIn === null ? [] : waitingNames(ctx.home).filter((name) => its.includes(name));
+        const [why, fixLabel, first] = names.length === 0 ? [[], FINALIZE.retryFix, []] : [[FINALIZE.notInAccount(names.map((name) => terminalSafe(name)).join(", "), names.length)], FINALIZE.notInAccountFix(names.length), [turnOnThere(ctx, names)]];
+        writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code: "DELIVERY_FAILED", what: FINALIZE.notDelivered, why, fixLabel, fixes: [...first, channelCommand(ctx.env, ctx.selfPath, again)] }, ctx.colour));
         return EXIT.failure;
     };
+    const busyBlock = (heldIn = null) => notDeliveredBlock(args.session === null ? FINALIZE.commandSessionAny : FINALIZE.commandSession(args.session), heldIn);
     /** U5b: a recorded firing could not be replayed, so NOTHING is sealed: the firings after it still owe their pending lines. */
     // capture 0.17.5 A2 (P7 FINAL; P6: L26 allows it): a rejected VIBECOMMIT_TOKEN is fixed by the variable, never by `auth` (whose file the
     // variable shadows). `envCredentialToken` is the predicate `loadCredential` itself chooses the variable by.
@@ -428,7 +427,7 @@ async function finalizeBody(ctx, argv, releases, other) {
         }, ctx.colour));
         return EXIT.failure;
     };
-    const replayStoppedBlock = (step) => {
+    const replayStoppedBlock = (step, session = args.session) => {
         // `account-changed` here is a credential that is not the one saved with the account on record. A new one ends that too.
         if (step.kind === "fatal" && (step.why === "rejected" || step.why === "account-changed")) {
             writeLines(ctx.stderr, renderErrorBlock({
@@ -440,7 +439,7 @@ async function finalizeBody(ctx, argv, releases, other) {
             }, ctx.colour));
             return EXIT.failure;
         }
-        return busyBlock();
+        return busyBlock(step.kind === "later" && step.held !== undefined ? session : null);
     };
     const refuseAnyFolder = (prepared) => {
         if (prepared.kind === "still-writing")
@@ -545,6 +544,7 @@ async function finalizeBody(ctx, argv, releases, other) {
         writeLines(ctx.stderr, ingestUrlUnavailableBlock(ctx));
         return EXIT.failure;
     }
+    await askAboutHeld(ctx);
     // ── Which session. ──
     let sessionId;
     // By its ID or from the list. One that this command picks by itself, nobody named.
@@ -645,7 +645,7 @@ async function finalizeBody(ctx, argv, releases, other) {
         if (early.kind === "busy")
             return busyBlock();
         if (early.kind === "replay-stopped")
-            return replayStoppedBlock(early.step);
+            return replayStoppedBlock(early.step, sessionId);
         held = early.held;
         heartbeat = held.refresh;
         // ── The session must be one THIS repo captured (it has a state file here) and its transcript must be findable inside the agent's own root. ──
@@ -705,7 +705,7 @@ async function finalizeBody(ctx, argv, releases, other) {
             if (resolved.kind === "busy")
                 return busyBlock();
             if (resolved.kind === "replay-stopped")
-                return replayStoppedBlock(resolved.step);
+                return replayStoppedBlock(resolved.step, sessionId);
             heartbeat = resolved.heartbeat;
             // ⛔ An agent whose records don't say where they ran (Cursor, Antigravity): what is still unsent may be from any repository its turns ended in, and
             // only the hook of the turn that follows knows. So it is sent to this one only when the session is known to have worked here and nowhere else.
@@ -886,15 +886,7 @@ async function finalizeBody(ctx, argv, releases, other) {
     }
     // Anything else did not deliver (`not-delivered`, or `lock-lost` (C25: another writer took the session; the retry command is the
     // right advice and no new line is needed); `finalize` never asks for the outcomes only a backfill can get).
-    writeLines(ctx.stderr, renderErrorBlock({
-        kind: "bad",
-        code: "DELIVERY_FAILED",
-        what: FINALIZE.notDelivered,
-        why: [],
-        fixLabel: FINALIZE.retryFix,
-        fixes: [channelCommand(ctx.env, ctx.selfPath, FINALIZE.commandSession(sessionId))],
-    }, ctx.colour));
-    return EXIT.failure;
+    return notDeliveredBlock(FINALIZE.commandSession(sessionId), "delivery" in closed && closed.delivery.kind === "attempted" && closed.delivery.held === true ? sessionId : null);
 }
 /** This command picked a session that has something from local mode, and nobody went on with it, or what local mode recorded was deleted. ⛔ No command: an agent would run it. */
 function staysLocalBlock(ctx, sessionId) {

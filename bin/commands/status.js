@@ -26,7 +26,7 @@
  */
 import { revokeRepoLocally } from "../grants_apply.js";
 import { realpathSync } from "node:fs";
-import { ARGS, COMMANDS, FINALIZE, OFF, STATUS, URLS, relativeAge } from "../copy/index.js";
+import { ARGS, COMMANDS, FINALIZE, OFF, STATUS, URLS, clockAt, relativeAge } from "../copy/index.js";
 import { LOCAL } from "../copy/local.js";
 import { renderVerbHelp } from "../verb_help.js";
 import { shownToken } from "../args.js";
@@ -52,7 +52,9 @@ import { credentialProblem, credentialProblemBlock, rejectedCredentialBlock } fr
 import { captureBasis, machineCapture } from "../machine_state.js";
 import { accountStatusLines, revokeThisMachine } from "./status_account.js";
 import { accountRowsFor, machineStatus } from "./status_machine.js";
+import { heldSince } from "../holds.js";
 import { writeFailure, writeLines } from "./context.js";
+import { turnOnThere } from "./held.js";
 import { historyView } from "../history_state.js";
 import { modeAt, readMode } from "../mode.js";
 import { historyLines } from "./upload_history.js";
@@ -251,7 +253,9 @@ local = null) {
     // T51b: the destination sentence, only for a repo that is on (an Off switch prints none). A 401 says nothing here: the credential's
     // own screen owns it. Anything else that did not answer says so, and never guesses a reason.
     if (hereOnly) {
-        lines.push(...wrap(STATUS.onHereOnly(channelCommand(ctx.env, ctx.selfPath, `${COMMANDS.connect} ${normalizeSlug(resolveRepoSlug(projectKey))}`)), ROW_INDENT));
+        const name = normalizeSlug(resolveRepoSlug(projectKey));
+        const since = heldSince(ctx.home, name, nowMs);
+        lines.push(...wrap(STATUS.onHereOnly(turnOnThere(ctx, [name]), since === null ? null : clockAt(since, nowMs)), ROW_INDENT));
     }
     else if (on && route !== null && route.kind !== "unauthorized") {
         lines.push(...wrap(route.kind === "ok" ? STATUS.routeLine(route.reason, route.orgName, route.ownerName) : STATUS.routeUnavailable, ROW_INDENT));
@@ -304,6 +308,7 @@ local = null) {
             uploader: uploaderJson(upload),
             // Only when there is something to say: the key set is a pinned contract.
             ...(held > 0 ? { held_since_local_mode: held } : {}),
+            ...(hereOnly ? { not_in_account: true } : {}),
             ...(local === null ? { dashboard: URLS.dashboard } : { local: local.json }),
             // `CR-216/U3`. A SOURCE NAME, never the credential — `IngestCredential.source`
             // is documented safe to log for exactly this. `null` is "no credential",

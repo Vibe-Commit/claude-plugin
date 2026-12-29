@@ -121,7 +121,8 @@ function settle(tomb, original, nowMs) {
     rmSync(tomb, { force: true });
     return nonBlank(raw).length;
 }
-export function pruneOrphanPending(home, repoKey, nowMs, seams = {}) {
+/** `waits`: does this session's own text wait here for the account? Then so does its list. */
+export function pruneOrphanPending(home, repoKey, nowMs, seams = {}, waits = () => false) {
     let files = 0;
     let lines = 0;
     try {
@@ -149,7 +150,7 @@ export function pruneOrphanPending(home, repoKey, nowMs, seams = {}) {
                 if (!entry.endsWith(PENDING_SUFFIX))
                     continue;
                 const path = join(dir, entry);
-                if (!pendingFileExpired(path, nowMs))
+                if (!pendingFileExpired(path, nowMs) || waits(entry.slice(0, -PENDING_SUFFIX.length)))
                     continue;
                 budget -= 1;
                 const tomb = `${path}.expired-${nowMs}`;

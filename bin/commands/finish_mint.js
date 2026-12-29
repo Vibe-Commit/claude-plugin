@@ -17,6 +17,7 @@ import { REVOKE_TIMEOUT_MS, retireCredential, selfRevokeCredential, selfRevokeOu
 import { terminalSafe } from "../printable.js";
 import { recordUploadAccount } from "../upload_account.js";
 import { credentialFingerprint } from "../post.js";
+import { dropHolds } from "../holds.js";
 import { clearAllLineKeys } from "../line_keys.js";
 import { withMachineLockOrProceed } from "../machine_lock.js";
 import { paint, labelled, renderErrorBlock, truncateMiddle, wrap, WRAP_COLUMNS, LABEL_GUTTER } from "../term.js";
@@ -162,6 +163,7 @@ export function saveForAccount(ctx, credential, account, prior) {
             putBack();
             throw error;
         }
+        dropHolds(ctx.home);
         // ⛔ THE ONE PLACE A CREDENTIAL IS SAVED: whenever it is not the one it replaced (a device or browser sign-in, a paste, a predecessor whose account nobody could name, or one that could not be
         // read), the previous account's repository keys and wanted list go, so nothing of one account is left for another's hooks to read.
         if (replaced.kind !== "absent" && (replaced.kind !== "ok" || credentialFingerprint(replaced.credential) !== credentialFingerprint(credential)))

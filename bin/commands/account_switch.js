@@ -1,14 +1,14 @@
 /** What a machine that just switched accounts owes the person: where its sessions went, and what still waits. Also what it must forget. */
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { EMPTY_ACCOUNT_STATE, updateGrants, writeAccountState } from "../consent.js";
+import { updateGrants } from "../consent.js";
 import { SWITCH } from "../copy/sign_in.js";
 import { COMMANDS } from "../copy/index.js";
 import { firingSessions, readCursor, readFirings } from "../firing.js";
 import { clearAllLineKeys } from "../line_keys.js";
 import { withMachineLockOrProceed } from "../machine_lock.js";
 import { channelCommand, signInAsCommandFor } from "../install.js";
-import { sessionsRoot } from "../paths.js";
+import { savedAccountPath, sessionsRoot } from "../paths.js";
 import { ingestUrl } from "../post.js";
 import { wrap } from "../term.js";
 import { otherAccountOf } from "../upload_account.js";
@@ -23,7 +23,7 @@ export function forgetOldAccount(home) {
         withMachineLockOrProceed(home, 2_000, () => {
             // The keys were the old account's: the new one asks for its own.
             clearAllLineKeys(home);
-            writeAccountState(home, EMPTY_ACCOUNT_STATE);
+            rmSync(savedAccountPath(home), { force: true });
             updateGrants(home, (grants) => ({ ...grants, pending: [], synced_at: null }));
         });
     }

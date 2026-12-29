@@ -36,12 +36,14 @@ import { writeFileAtomic } from "../atomic_write.js";
 import { outboxStamp, purgeCloudQueue, purgeExpired, purgeObservedExpired } from "../commit_outbox.js";
 import { isErased } from "../erased_list.js";
 import { loadCredential } from "../credential.js";
-import { refreshAccountGrants } from "../hooks/session_grants.js";
+import { isOffThere, refreshAccountGrants } from "../hooks/session_grants.js";
+import { HELD_ASK_MS, heldListIsDue, heldNames, isHeld } from "../holds.js";
+import { normalizeSlug, readAccountState } from "../consent.js";
 import { pruneWanted, wantedNow } from "../line_keys.js";
 import { clearLeftUnpacked } from "../packed_sessions.js";
 import { commitUploadStep, sendableEntries } from "../commit_upload.js";
 import { drainIdleStep } from "../drain.js";
-import { firingSessions, firingStamp, readCursor, readFirings } from "../firing.js";
+import { firingLogSize, firingSessions, firingStamp, readCursor, readFirings } from "../firing.js";
 import { unboundedPaceMs } from "../hooks/entry.js";
 import { claimUploader, UPLOADER_BEAT_MS } from "../hooks/fire_lock.js";
 import { uploadIdentity } from "../upload_account.js";
@@ -67,6 +69,8 @@ const OUTBOX_RECHECK_MS = 60_000;
 const OUTCOMES_KEPT = 20;
 /** How often the worker looks at the wanted-key list. */
 const KEY_TRY_MS = 5 * 60 * 1000;
+/** The most one question for the account's list takes. Nothing is uploaded meanwhile, for no repository, so less than an upload may. */
+const LIST_TIMEOUT_MS = 15_000;
 const realSleep = (ms) => new Promise((resolve) => {
     setTimeout(resolve, ms);
 });
@@ -89,9 +93,10 @@ export function paceMs(elapsedMs) {
 function madeRequests(step) {
     switch (step.kind) {
         case "more":
-        case "later":
         case "threw":
             return true;
+        case "later":
+            return step.held === undefined || step.requested === true;
         case "fatal":
             return step.why === "rejected";
         case "done":
@@ -153,6 +158,11 @@ export async function runUploadWorker(opts) {
     // The stamp taken before an owes walk that found nothing owed; the same stamp again means no firing was appended and no cursor moved since.
     let owesCleanStamp = null;
     let lastKeyTryAt = 0;
+    // What only waits for the account to have its repository (`holds.ts`): the names, and how long each session's log was when it was last tried. To look at one again
+    // starts git, and there can be hundreds: so not before its log grows, a name stops holding, or `HELD_ASK_MS` is over, because a folder's remote can change.
+    let heldBefore = [];
+    const heldAt = new Map();
+    const holding = () => heldNames(opts.home).filter((name) => isHeld(opts.home, name, now()));
     const outboxCfg = { home: opts.home, env: opts.env, identity, url, ...(opts.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: opts.requestTimeoutMs }), now };
     // Each repository backs off on its own, so one that keeps being refused cannot hold up the others' records until they expire.
     const repoFailures = new Map();
@@ -179,6 +189,14 @@ export async function runUploadWorker(opts) {
         const owed = firingSessions(opts.home).some((stem) => owes(cfg, stem));
         owesCleanStamp = owed ? null : stamp;
         return owed;
+    };
+    /** The account's list, for what the hooks can't ask or don't wait for. */
+    const askForList = async (held) => {
+        const load = loadCredential({ env: opts.env, home: opts.home });
+        if (load.kind !== "ok")
+            return;
+        const patient = { timeoutMs: Math.min(LIST_TIMEOUT_MS, opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS), held };
+        await refreshAccountGrants({ env: opts.env, home: opts.home, credential: load.credential, patient, ...(opts.fetch === undefined ? {} : { fetch: opts.fetch }), now: () => new Date(now()) });
     };
     const writeStatus = (state, exit) => {
         const status = {
@@ -242,8 +260,20 @@ export async function runUploadWorker(opts) {
                     exit = "no-progress";
                     break;
                 }
+                // What the account has again goes at once, whatever pause its refusals had come to, and whoever heard of it: this process or a command.
+                if (heldListIsDue(readAccountState(opts.home), now()))
+                    await askForList(true);
+                const names = heldNames(opts.home);
+                const heldNow = holding();
+                if (heldBefore.some((name) => !heldNow.includes(name))) {
+                    for (const pauses of [failures, notBefore, repoFailures, repoNotBefore])
+                        pauses.clear();
+                    drainNotBefore = 0;
+                }
+                heldBefore = heldNow;
                 let worked = false;
-                let waiting = false;
+                // A list that has changed is asked for before this process ends, also when nothing else is owed.
+                let waiting = names.length > 0 && readAccountState(opts.home).stale;
                 let newer = false;
                 // After a drain `scanned` step nothing but a new firing (or a stem waiting on a clock) can give the live queue work: skip the walk.
                 const stamp = firingStamp(opts.home);
@@ -251,11 +281,19 @@ export async function runUploadWorker(opts) {
                 scannedLast = false;
                 if (!skipWalk)
                     opts.onWalk?.("firings");
-                for (const stem of skipWalk ? [] : firingSessions(opts.home)) {
-                    if ((notBefore.get(stem) ?? 0) > now()) {
+                // Before the list: a hook that writes between the two costs one more pass. The other way round its turn would wait for this one to end.
+                const written = firingStamp(opts.home, true);
+                const stems = skipWalk ? [] : firingSessions(opts.home);
+                // ⛔ The newest first while something waits: the turn that just ended would stand behind every session that waits, and there can be weeks of them.
+                if (names.length > 0)
+                    stems.reverse();
+                for (const stem of stems) {
+                    const logSize = firingLogSize(opts.home, stem);
+                    if ((notBefore.get(stem) ?? 0) > now() && (heldAt.get(stem) ?? logSize) === logSize) {
                         waiting = true;
                         continue;
                     }
+                    heldAt.delete(stem);
                     let step;
                     try {
                         step = await replayStep(cfg, stem);
@@ -289,7 +327,7 @@ export async function runUploadWorker(opts) {
                             break;
                         case "more":
                             // Not `more` when bytes were only given up: `status` reads that class as the server's last answer to a delivery.
-                            record(stem, step.skippedOnly === true ? "more:written-off" : "more", step.elapsedMs);
+                            record(stem, step.held === true ? "held" : step.skippedOnly === true ? "more:written-off" : "more", step.elapsedMs);
                             failures.delete(stem);
                             worked = true;
                             lastProgressAt = now();
@@ -302,11 +340,22 @@ export async function runUploadWorker(opts) {
                                 waiting = true;
                                 break;
                             }
+                            waiting = true;
+                            const names = (step.held ?? []).map(normalizeSlug);
+                            const stillHeld = names.length === 0 ? [] : holding();
+                            // ⛔ All of ITS names, not any: one that the account has again meanwhile would wait for what holds the others.
+                            if (names.length > 0 && names.every((name) => stillHeld.includes(name))) {
+                                // ⛔ Noted now and not with the next pass: a name that begins to hold and stops again between two passes would be seen by neither.
+                                heldBefore = [...new Set([...heldBefore, ...names])];
+                                heldAt.set(stem, logSize);
+                                notBefore.set(stem, now() + scaledMs(HELD_ASK_MS));
+                                record(stem, "held", step.elapsedMs);
+                                break;
+                            }
                             const n = (failures.get(stem) ?? 0) + 1;
                             failures.set(stem, n);
                             notBefore.set(stem, now() + scaledWaitAfterLaterMs(n, step.retryAfterMs, random));
-                            record(stem, "later", step.elapsedMs);
-                            waiting = true;
+                            record(stem, step.held === undefined ? "later" : "held", step.elapsedMs);
                             break;
                         }
                         case "threw":
@@ -340,6 +389,11 @@ export async function runUploadWorker(opts) {
                     await sleep(madeRequests(step) ? paceMs("elapsedMs" in step ? step.elapsedMs : 0) : YIELD_MS);
                     if (lockLost)
                         break;
+                    // A turn that ended meanwhile doesn't wait for the rest of the line.
+                    if ((heldAt.has(stem) || (step.kind === "more" && step.held === true)) && firingStamp(opts.home, true) !== written) {
+                        worked = true;
+                        break;
+                    }
                 }
                 if (exit !== null)
                     break;
@@ -350,11 +404,8 @@ export async function runUploadWorker(opts) {
                     try {
                         // The pruning of slugs capture is no longer allowed for is the worker's (the hook only appends): it resolves per-clone remotes, which a hook may not.
                         pruneWanted(opts.home, identity);
-                        if (wantedNow(opts.home, identity).length > 0) {
-                            const load = loadCredential({ env: opts.env, home: opts.home });
-                            if (load.kind === "ok")
-                                await refreshAccountGrants({ env: opts.env, home: opts.home, credential: load.credential, ...(opts.fetch === undefined ? {} : { fetch: opts.fetch }), now: () => new Date(now()) });
-                        }
+                        if (wantedNow(opts.home, identity).length > 0 || isOffThere(opts.home, readAccountState(opts.home)))
+                            await askForList(false);
                     }
                     catch {
                         // the next interval asks again
@@ -363,6 +414,9 @@ export async function runUploadWorker(opts) {
                 // THE COMMIT OUTBOX: one request a pass, whatever the firings did, because a machine with only commits has no firing to wake this loop.
                 const held = new Set([...repoNotBefore].filter(([, until]) => until > now()).map(([repo]) => repo));
                 const owedRepos = outboxRepos();
+                for (const repo of owedRepos)
+                    if (isHeld(opts.home, repo, now()))
+                        held.add(repo);
                 if (owedRepos.size > 0 && [...owedRepos].every((repo) => held.has(repo))) {
                     waiting = true;
                 }

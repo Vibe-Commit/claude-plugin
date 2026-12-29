@@ -6,11 +6,11 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { claimPath } from "./lock_file.js";
-import { cloudFile, isFileAt, machineDir, modeAt, modePath, readMode, saveMode, SIGN_IN_FILES } from "./mode.js";
-/** The only one of them that is a folder. */
-const LINE_KEYS = "line-keys";
+import { cloudFile, isFileAt, machineDir, modeAt, modePath, readMode, saveMode, SIGN_IN_FILES, TOKEN_ACCOUNTS } from "./mode.js";
+/** The only ones of them that are folders. */
+const FOLDERS = ["line-keys", TOKEN_ACCOUNTS];
 /** The permissions, and what the server gave this computer for them. A switch to local mode deletes them after the sign-in. In the cloud's folder, whichever mode is on. */
-export const PERMISSIONS = ["pending-revoke.json", "grants.json", "grants-account.json", "projects.json", "folders.json", LINE_KEYS, "state/sign-in-attempt.json"];
+export const PERMISSIONS = ["pending-revoke.json", "grants.json", "grants-account.json", "projects.json", "folders.json", ...FOLDERS, "state/sign-in-attempt.json"];
 /** The step that a switch to local mode still has to do. */
 export const DELETE_SIGN_IN = "delete-cloud-sign-in";
 const LOCK_STALE_MS = 2_000;
@@ -61,7 +61,7 @@ export function whatIsLeft(home) {
     if (read.file.unfinished === DELETE_SIGN_IN)
         return "halfway";
     try {
-        return [...SIGN_IN_FILES, ...SIGN_IN_FILES.map(cloudFile), ...PERMISSIONS].some((name) => (name === LINE_KEYS ? existsSync : isFileAt)(join(machineDir(home), name))) ? "back" : null;
+        return [...SIGN_IN_FILES, ...SIGN_IN_FILES.map(cloudFile), ...PERMISSIONS].some((name) => (FOLDERS.includes(name) ? existsSync : isFileAt)(join(machineDir(home), name))) ? "back" : null;
     }
     catch {
         // ⛔ A folder that can't be opened, `state` after a run with `sudo`. Every process asks this first, a commit's hook too, and nothing in there could be deleted.

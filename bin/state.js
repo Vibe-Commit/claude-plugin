@@ -1026,4 +1026,14 @@ function nonNegative(value) {
         ? Math.floor(value)
         : 0;
 }
+/** An owner that is never turned on again must not fill the disk with lists. Most agents have deleted the session by then. */
+const LISTS_WAIT_MS = 90 * 24 * 60 * 60_000;
+/**
+ * Does this session's text wait here for the account (a pinned backlog)? What waits to go with it, its commits and guessed squashes, waits as long, up to 90 days.
+ * ⛔ In any of its files: a sub-agent's goes first (`mainWaits`), and while that one waits the main file isn't tried and has no mark. A mark later than now
+ * (the clock was ahead) counts as one: nobody knows its age, and a list that is kept too long costs less than a lost link.
+ */
+export function textWaits(home, repoKey, sessionId, nowMs) {
+    return Object.values(loadSessionState(home, { repoKey, sessionId }).files).some(({ backlog }) => backlog.some((entry) => entry.pinned === true && nowMs - entry.at < LISTS_WAIT_MS));
+}
 //# sourceMappingURL=state.js.map

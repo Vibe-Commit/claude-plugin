@@ -398,6 +398,8 @@ export const STATUS = {
                 : view.problem === "error"
                     ? "it stopped on an error"
                     : null;
+        if (view.notInAccount)
+            return `waiting · ${view.sessions === 0 ? "" : `${behind} · `}not on in your account: ${view.notInAccount}`;
         const attempt = view.attemptAge === null || why === null ? null : `last attempt ${view.attemptAge}: ${why}`;
         switch (view.state) {
             case "up_to_date":
@@ -464,7 +466,14 @@ export const STATUS = {
     /** A 404 (an older server), a timeout, a 5xx or an answer off the contract: never a guess at a reason. */
     routeUnavailable: "Couldn't check where this repository's captures go.",
     /** On here, and turned off elsewhere in a way that leaves the account without a yes: the server takes nothing. */
-    onHereOnly: (command) => `It's on here but not in your account, so your account takes nothing from it. To turn it on there too: ${command}`,
+    onHereOnly: (command, since) => since === null
+        ? `It's on here but not in your account, so your account takes nothing from it. If you want its sessions uploaded, turn it on there too: ${command}`
+        : `It's on here but not in your account, so its sessions have been waiting on this computer since ${since}. If you want them uploaded, turn it on there too: ${command}`,
+    /** The same for every repository that waits, from anywhere. */
+    waitForAccount: (names, count, command) => {
+        const [are, their, them] = count === 1 ? ["is", "its", "it"] : ["are", "their", count === 2 ? "both" : "them"];
+        return `${names} ${are} on here but not in your account, so ${their} sessions are waiting on this computer. If you want them uploaded, turn ${them} on there too: ${command}`;
+    },
     /**
      * Slice 2 (S4), brief §3.3: the machine screen's account rows, after `off` and before `held`. `on account` lists what the
      * user's account grants that THIS machine has not named (an owner as `owner/`); the second line says what to do about it.
@@ -1387,6 +1396,8 @@ export const BACKFILL = {
     question: (sessions) => sessions === 1 ? "Upload this session now? [y/N] " : `Upload these ${sessions} sessions now? [y/N] `,
     /** A no. A completed consent flow (§13.7), not an error. */
     declined: (backfill) => `Nothing was uploaded. Run \`${backfill}\` any time.`,
+    notOnThere: "its repository isn't on in your account",
+    notInAccount: (names, count) => `Not offered: the sessions of ${names}. ${count === 1 ? "It isn't" : "They aren't"} on in your account, so they wait on this computer.`,
     nothingToUpload: "Nothing to upload: no earlier session on this machine is waiting for a repository you've chosen.",
     runHeading: (sessions) => sessions === 1 ? "Uploading 1 session..." : `Uploading ${sessions} sessions, one at a time...`,
     /** Outcome fragments on a repo line, joined by " · ". */
@@ -1590,6 +1601,7 @@ export const PICKER = {
     namedAlreadyOn: (name) => `${name} is already on.`,
     /** The account had no yes for it: turned off on another computer, or never told. */
     onInAccountNow: (names, count) => `${names} ${count === 1 ? "wasn't on in your account. It is now." : "weren't on in your account. They are now."}`,
+    waitedUploaded: "The sessions that waited here are uploaded now, or with their next turn.",
     /** The enter-with-nothing lines (D5). */
     nothingGranted: (connect) => `Nothing granted. Run \`${connect}\` again any time.`,
     noChanges: (summary) => `No choice was saved. Capture stays on for ${summary}.`,
@@ -1786,8 +1798,8 @@ export const OFF = {
      * `notSentYet` is the design's sentence for a write that could not reach the server (it stays queued).
      */
     doneSlugAccount: (slug) => `Turned off ${slug} for every clone on this machine, and on your other machines running VibeCommit 0.8.0 or later once they sync.`,
-    /** A whole owner: other machines go on sending, because the account's list of what is off names repositories only. */
-    doneOwnerAccount: (name) => `Turned off ${name} for every clone on this machine. A machine where ${name} is still on goes on sending until you turn it off there too. Your account refuses what it sends, except from repositories you chose by name, or if that machine has never synced.`,
+    /** A whole owner: the account's list of what is off names repositories only, so another machine stops at the first upload the account refuses, from the version with `src/holds.ts` on. */
+    doneOwnerAccount: (name) => `Turned off ${name} for every clone on this machine. Your account takes nothing more from it either, except from repositories you chose by name, or from a machine that has never synced. On your other machines running VibeCommit 0.31.2 or later, each of its repositories stops once your account has refused an upload from there. An older version goes on sending until you turn ${name} off there too.`,
     ownerNotSentYet: "Stopped here. Your account doesn't know yet; it will retry.",
     ownerNotSentStopped: "Stopped here. Your account doesn't know yet.",
     // ⛔ A 0.6.x/0.7.0 machine never syncs, so every sentence about "your other machines" names the version that does (VQ, on #87).
@@ -2428,6 +2440,8 @@ export const FINALIZE = {
     refused: "The server declined to close the session on this attempt.",
     retryFix: "Run it again:",
     notDelivered: "Could not deliver the session. Nothing was closed.",
+    notInAccount: (names, count) => `${names} ${count === 1 ? "isn't" : "aren't"} on in your account, so this session waits on this computer.`,
+    notInAccountFix: (count) => `If you want it uploaded, turn ${count === 1 ? "it" : "them"} on there too, then run this again:`,
     /** A sub-agent's file that can't be read or didn't go holds the session: a turn that is closed without it can't get it any more. The file is named under it. */
     subagentUnreadable: (id) => `Session ${id} was not closed: its sub-agent's work can't be read.`,
     subagentUnreadableFix: "Once it can be read, run this again. If it is gone by then, the session is closed without it:",

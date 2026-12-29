@@ -47,8 +47,9 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readd
 import { basename, dirname, join } from "node:path";
 import { admitsTranscript, agentForTranscript, canonicalHookEvent, dialectFor } from "./agents/registry.js";
 import { loadCredential } from "./credential.js";
-import { forgetFirings, readCursor, readFirings } from "./firing.js";
-import { CAPTURE_NOT_APPROVED } from "./post.js";
+import { forgetFirings, readCursor, readFirings, writtenSince } from "./firing.js";
+import { HELD_ASK_MS, isHeld } from "./holds.js";
+import { isWaiting } from "./post.js";
 import { DRAIN_EXAMINE_MAX, DRAIN_FORGET_MS, deliverFiring, fileSize, findSubagentFiles, wait, withEndHold, writeOffOwed, } from "./hooks/entry.js";
 import { claimPath, claimSessionWriter } from "./hooks/fire_lock.js";
 import { DRAIN_IDLE_MS } from "./policy.js";
@@ -59,6 +60,7 @@ import { wasLocalOnce } from "./mode.js";
 import { packedCopyOf, sessionFileStem, sessionFiringsPath, uploaderDrainHourPath } from "./paths.js";
 import { REQUEST_TIMEOUT_MS, SESSION_BEAT_MS, SESSION_LOCK_STALE_MS, closeForSeal, refusalHoldOf, refusalHolds, sealGuardAllows, sealOutcome, servesThisAccount } from "./replay.js";
 import { dialectIsolates, findSubagentTranscriptsChecked, listTargetRecords, loadTargetRecord, resolveTargets, stopKeyOf, LockLostError } from "./session_targets.js";
+import { scaledMs } from "./timer_scale.js";
 import { fileState, gapsOf, loadSessionState, pruneDeliveredEndHold, sealIsCurrent, trimEndHold } from "./state.js";
 import { isOwnRest, timesOf } from "./typed_prompts.js";
 import { hadOneAccount } from "./upload_account.js";
@@ -259,6 +261,17 @@ function sentBytes(cfg, targets, sessionId, subFiles) {
     }
     return total;
 }
+/** One step that sends nothing takes no longer than this and one record. */
+const DRAIN_LOOK_MS = 250;
+/** Was this record looked at, or written, between then and now? */
+function lookedAtSince(path, since) {
+    try {
+        return writtenSince(statSync(path).mtimeMs, since);
+    }
+    catch {
+        return false;
+    }
+}
 /** Does this session owe a firing, of any identity? Then it is live work, not idle work. */
 function hasFiring(cfg, sessionId) {
     const stem = sessionFileStem(sessionId);
@@ -429,7 +442,12 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
         state.bytes += bytes;
         recordDrainBytes(cfg.home, cfg.identity, bytes, nowMs());
     };
+    const beganAt = nowMs();
+    const searching = (state.searching ??= new Set());
     for (const { path, sessionId } of batch) {
+        // Records that send nothing can take their time too: the live queue is looked at in between.
+        if (nowMs() - beganAt >= DRAIN_LOOK_MS)
+            return { kind: "scanned" };
         // Examined by this pass, unless this step delivers for it (then the next step serves it again: see the return of `delivered`).
         pass.examined.add(path);
         const record = loadTargetRecord(cfg.home, sessionId);
@@ -508,7 +526,12 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             forgetIfOld();
             continue;
         }
-        const live = record.targets.filter((target) => record.stopped[stopKeyOf(target)] === undefined);
+        // ⛔ What only waits for the account to have its repository (`holds.ts`) isn't opened on every pass: each time starts git, and there can be hundreds. Once in
+        // `HELD_ASK_MS` it is, because a folder's remote can change. The record's own time says when it was last looked at.
+        const notStopped = record.targets.filter((target) => record.stopped[stopKeyOf(target)] === undefined);
+        // ⛔ Not while its search gets further: the account can have the repository that comes next.
+        const live = !searching.has(path) && lookedAtSince(path, now - scaledMs(HELD_ASK_MS)) ? notStopped.filter((target) => !isHeld(cfg.home, target.slug, now)) : notStopped;
+        const hasWaiting = live.length < notStopped.length;
         const subFiles = findSubagentFiles(ctx, transcript);
         // The cap is only for an ordinary step: a seal delivers through `closeForSeal` to the whole file, as before.
         const cap = openCap(cfg, record, transcript);
@@ -528,11 +551,14 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
         // R8: an ended session the worker's seal missed is sealed here, even when nothing is behind.
         const sealing = sealCandidate(cfg, record, transcript, size, live, now, cap);
         if (sealOnly && sealing === null) {
-            forgetIfOld();
+            // ⛔ One that waits still has its last turn to close, and only its record knows of it.
+            if (!hasWaiting)
+                forgetIfOld();
             continue;
         }
-        if (!behind && record.settled && sealing === null) {
-            rotate();
+        if (!behind && (record.settled || hasWaiting) && sealing === null) {
+            if (!hasWaiting)
+                rotate();
             continue;
         }
         const claim = await claimSessionWriter(cfg.home, record.sessionId, { staleAfterMs: SESSION_LOCK_STALE_MS, deadlineAtMs: 0, wait });
@@ -590,6 +616,11 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                     continue;
                 throw error;
             }
+            // One in which nothing is chosen so far goes on with the next pass.
+            if (resolution.gotFurther && resolution.targets.length > 0)
+                searching.add(path);
+            else
+                searching.delete(path);
             if (resolution.targets.length === 0) {
                 rotate();
                 continue;
@@ -639,6 +670,8 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                     continue;
                 if (first?.kind === "later") {
                     rotate();
+                    if (first.held === true)
+                        continue;
                     toBack(path);
                     return { kind: "later", session: record.sessionId, elapsedMs: nowMs() - startedAt, ...(first.retryAfterMs === undefined ? {} : { retryAfterMs: first.retryAfterMs }) };
                 }
@@ -762,7 +795,7 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
                 return { kind: "fatal", elapsedMs: nowMs() - startedAt };
             }
             const refusals = refusalHolds(deliveries);
-            if (deliveries.some((d) => d.kind === "attempted" && d.disposition === "later" && d.refusalHeld !== true && d.detail?.code !== CAPTURE_NOT_APPROVED)) {
+            if (deliveries.some((d) => d.kind === "attempted" && d.disposition === "later" && d.refusalHeld !== true && !isWaiting(d))) {
                 // To the back of the line: a session that keeps failing must not stand in front of the ones behind it.
                 rotate();
                 toBack(path);
@@ -782,8 +815,9 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
             // Nothing moved and nothing failed. If a request WAS made, the server held this session (403 capture_not_approved): rotate it to the back
             // and RETURN, so one step is one request (F2a: the old loop went on to the next held session inside the same step, up to
             // DRAIN_EXAMINE_MAX back-to-back requests, re-sent on every worker life). If nothing was sent at all, move on without cost.
+            // What waits for the account to have its repository (`holds.ts`) asked nothing, and nobody else has to wait for it.
             rotate();
-            if (deliveries.some((d) => d.kind === "attempted")) {
+            if (deliveries.some((d) => d.kind === "attempted" && d.held !== true)) {
                 toBack(path);
                 return { kind: "held", session: record.sessionId, elapsedMs: nowMs() - startedAt };
             }
@@ -791,9 +825,11 @@ export async function drainIdleStep(cfg, state, nowMs = Date.now) {
         finally {
             clearInterval(beat);
             claim.release();
+            if (searching.has(path))
+                pass.examined.delete(path);
         }
     }
-    if (pending.length > batch.length)
+    if (pending.length > batch.length || batch.some(({ path }) => searching.has(path)))
         return { kind: "scanned" };
     // Every record of this pass is examined or waiting out a refusal: the next step lists the line again.
     state.pass = undefined;

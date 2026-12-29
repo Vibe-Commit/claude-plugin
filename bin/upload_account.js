@@ -73,6 +73,11 @@ export function boundIdentity(home, input, credential) {
         return null;
     return identityDigest({ ...input, account: recorded === null ? null : recorded.queues[recorded.account] || null });
 }
+/**
+ * The account and the server alone: `boundIdentity` without the agents' own folders, which are part of a queue's name and have no say in whose it is. ⛔ Asked with
+ * the credential that is about to be used, and null in a change of accounts, as there.
+ */
+export const boundAccount = (home, { url, env: { VIBECOMMIT_TOKEN: token } }, credential) => boundIdentity(home, { url, env: token === undefined ? {} : { VIBECOMMIT_TOKEN: token } }, credential);
 /** Is this the credential that was saved with the account on record? One from the environment has no account here and names itself. */
 export function isRecordedCredential(home, credential) {
     const recorded = credential.source === "file" ? readUploadAccount(home) : null;

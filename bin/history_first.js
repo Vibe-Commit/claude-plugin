@@ -27,10 +27,12 @@ import { hasMoreInLocal, hasRestInLocal, isDeletedFromLocal, isFromLocal, isOlde
 import { normalizeSlug } from "./consent.js";
 import { deleteDue, modeChanged, switchesToCloud, wasLocalAt, wasLocalOnce, wentLocalAfter } from "./mode.js";
 import { HOOK_WAITS_MS } from "./mode_switch.js";
+import { isHeld, REPOSITORY_NOT_GRANTED } from "./holds.js";
 import { askedAgain } from "./open_turns.js";
 import { onDisk } from "./packed_sessions.js";
 import { isWrittenAfter } from "./pending_bound.js";
 import { markDelivered } from "./policy.js";
+import { noteNotGranted } from "./post.js";
 import { overwriteSecretsInSpan } from "./secrets/overwrite.js";
 import { forgetCommits, prependSpool, WIRE_RUNGS } from "./spool.js";
 import { fileState, loadSessionState, saveSessionState, withFileState } from "./state.js";
@@ -196,7 +198,7 @@ export async function localPartFirst(r) {
             if (!held.has(target))
                 letSessionGo(home, { repoKey: target.ledgerKey, sessionId });
         if (held.size > 0 && held.size === going.length)
-            return { kind: "later" };
+            return { kind: "later", ...(going.every(({ slug }) => isHeld(home, slug, Date.now())) ? { held: true } : {}) };
     }
     const keysOf = (some) => new Set([...some].map(({ ledgerKey }) => ledgerKey));
     return held.size === 0 && only === null && going.length === r.targets.length ? null : { kind: "some", held: keysOf(held), waits: keysOf(r.targets.filter((target) => !going.includes(target))), only };
@@ -206,7 +208,12 @@ async function dealWith(request, held) {
     // The agent wrote its file again, and shorter: Local's copy is no start of it, and what the cloud has was settled when it went.
     const size = statSync(request.transcript, { throwIfNoEntry: false })?.size;
     const isShorter = size !== undefined && size < (localEnd(home, sessionId) ?? 0);
-    const begins = request.targets.filter(({ kind, ledgerKey: repoKey }) => kind === "repo" && hasMoreInLocal(home, { repoKey, sessionId }) && !(isShorter && fileState(loadSessionState(home, { repoKey, sessionId }), "main").sentOffset > 0));
+    const owed = request.targets.filter(({ kind, ledgerKey: repoKey }) => kind === "repo" && hasMoreInLocal(home, { repoKey, sessionId }) && !(isShorter && fileState(loadSessionState(home, { repoKey, sessionId }), "main").sentOffset > 0));
+    // What waits for the account isn't asked for again (`holds.ts`), and Local's package isn't started for it.
+    const begins = owed.filter(({ slug }) => !isHeld(home, slug, Date.now()));
+    for (const target of owed)
+        if (!begins.includes(target))
+            held.add(target);
     if (begins.length === 0)
         return null;
     const account = historyAccount(home, request.url, request.env, request.credential);
@@ -244,7 +251,13 @@ const repoOf = ({ session }, { slug }) => session.repos.find((one) => normalizeS
 const may = ({ home, url, env, credential, sessionId, heartbeat, account }, { slug, ledgerKey }) => !modeChanged(home) && !isErased(home, sessionId) && deleteDue(home) === null && standingNow(home, sessionId, ledgerKey, slug) === "granted" && historyAccount(home, url, env, credential) === account && heartbeat();
 /** ⛔ "Lost" ends the whole worker, so it is only for a session that somebody else has now. Whatever else stops this one, the others go on. */
 const stopped = ({ heartbeat }) => (heartbeat() ? { kind: "later" } : { kind: "lost" });
-const laterOf = ({ retryAfterMs, status }) => status === 403 ? HELD : { kind: "later", ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
+function laterOf(r, { slug }, { retryAfterMs, status, code }) {
+    if (status !== 403)
+        return { kind: "later", ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
+    if (code === REPOSITORY_NOT_GRANTED)
+        noteNotGranted(r, slug, Date.now());
+    return HELD;
+}
 async function sendPart(r, target, exported, ask) {
     const { home, sessionId } = r;
     const local = exported.session.conversation_id;
@@ -272,7 +285,7 @@ async function sendPart(r, target, exported, ask) {
             return stopped(r);
         case "later":
             if (result.local !== true)
-                return laterOf(result);
+                return laterOf(r, target, result);
             return mayWait(home, sessionId) ? { kind: "later" } : await goWithout(r, target, { local, repo });
         // The upload that follows hears the same, and says so.
         case "signed-out":
@@ -319,7 +332,7 @@ async function goWithout(r, target, { local, repo = normalizeSlug(target.slug) }
     const { home, sessionId } = r;
     const asked = await askConversation({ url: r.url, credential: r.credential, slug: target.slug, session: { session_id: sessionId, agent: r.agent }, before: () => may(r, target), held: r.heartbeat, timeoutMs: r.timeoutMs });
     if ("kind" in asked)
-        return asked.kind === "later" ? laterOf(asked) : asked.kind === "stopped" ? stopped(r) : null;
+        return asked.kind === "later" ? laterOf(r, target, asked) : asked.kind === "stopped" ? stopped(r) : null;
     const key = { repoKey: target.ledgerKey, sessionId };
     const state = loadSessionState(home, key);
     if (!saveSessionState(home, key, { ...state, seq: Math.max(state.seq, asked.seq) }))

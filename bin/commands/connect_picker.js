@@ -45,6 +45,7 @@ import { accountChange, accountNoteLines, changeOps, commitG, joiningMachine, la
 import { agentHookBeat, atHome, HERE, printSetupReport, setupBeatStart, askOrCancel, cancelledLines, disclosure, grantsUnreadableLines, holdLines, holdTail, obtainCredential, pinTestTranscript, sendTestCapture, tail, connectRerunOf, renewalWanted, signInLeftBehind, toolsRun, } from "./connect.js";
 import { applyTools, chooseTools, nextStep, toolsExit, toolsToDo } from "./agent_tools.js";
 import { writeLines } from "./context.js";
+import { waitingNames } from "./held.js";
 import { canAsk } from "../terminal.js";
 import { endUnasked, folderName, noteSignIn, nothingCaptured, startUnasked } from "./unasked.js";
 import { replaceableInline } from "./credential_problem.js";
@@ -320,9 +321,11 @@ unasked, tools, confirmed) {
     const untoldNames = alreadyOn.filter(({ kind, key }) => kind !== "folder" && (unheard !== null || (accountView !== null && accountLacks(ctx.home, kind === "owner" ? `${key}/` : key))));
     if (account !== null && untoldNames.length > 0) {
         tellAgain(ctx, namedChange(untoldNames));
+        const waited = waitingNames(ctx.home).length;
         const told = unheard ?? (await syncForVerb(ctx, false, account, { quietFirst: true, unasked: unasked !== null }));
         const note = accountNoteLines(ctx, told, rerun);
-        writeLines(ctx.stdout, note.length > 0 ? note : wrap(PICKER.onInAccountNow(untoldNames.map(({ token }) => token).join(", "), untoldNames.length), 2));
+        const isGoing = waitingNames(ctx.home).length < waited ? ` ${PICKER.waitedUploaded}` : "";
+        writeLines(ctx.stdout, note.length > 0 ? note : wrap(`${PICKER.onInAccountNow(untoldNames.map(({ token }) => token).join(", "), untoldNames.length)}${isGoing}`, 2));
     }
     /** The grant block's heading and the repos `g` named, when the list is the account's own. */
     let accountList = null;

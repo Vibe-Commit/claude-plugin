@@ -23,6 +23,8 @@ import { earlyCarry, lastRecordTimeMs, splitConsume } from "./commit_carry.js";
 import { COMMITS_POS_HEADER, commitPositionSlots } from "./commit_pos.js";
 import { UNKNOWN_AGENT_ID } from "./agents/types.js";
 import { noteGrantEpoch, recordRefused } from "./consent.js";
+import { isHeld, noteRefusal, noteTaken, REPOSITORY_NOT_GRANTED } from "./holds.js";
+import { loadCredential } from "./credential.js";
 import { isErased } from "./erased_list.js";
 import { headerSafe, sessionIdSafe } from "./header_safety.js";
 import { modeAt } from "./mode.js";
@@ -320,6 +322,8 @@ function headersConstructible(headers) {
  * Consumers branch on THIS CODE and never on the status: `repository_forbidden` is ALSO a 403 and is a different condition.
  */
 export const CAPTURE_NOT_APPROVED = "capture_not_approved";
+/** The bytes stay owed because of whose they are, and not because the server is down: nothing else has to wait for them. */
+export const isWaiting = (d) => d.kind === "attempted" && d.disposition === "later" && (d.held === true || d.detail?.code === CAPTURE_NOT_APPROVED);
 /** Is this delivery an older server's `capture_not_approved` 403 (a HOLD, A78), and nothing else? Branches on the code, never on the 403 status. */
 export function isHeldDelivery(delivery) {
     return delivery !== null && delivery.kind === "attempted" && delivery.detail?.code === CAPTURE_NOT_APPROVED;
@@ -570,6 +574,16 @@ export async function send(url, headers, body, timeoutMs, options = {}) {
 export function credentialFingerprint(credential) {
     return createHash("sha256").update(credential.expose()).digest("hex").slice(0, 16);
 }
+/**
+ * The server's `repository_not_granted` (`holds.ts`). ⛔ It is about the sign-in the request was sent with. When another one was saved while it was under way,
+ * nothing is noted: that one's own refusal would do it, and a hold that isn't its own would never end.
+ */
+export function noteNotGranted(sent, slug, nowMs) {
+    const load = loadCredential({ env: sent.env, home: sent.home });
+    if (load.kind === "ok" && credentialFingerprint(load.credential) !== credentialFingerprint(sent.credential))
+        return;
+    noteRefusal(sent.home, slug, nowMs);
+}
 /** Only the three values the server defines; anything else is "no acknowledgement". */
 function parseFinalAck(raw) {
     const v = raw?.trim().toLowerCase();
@@ -791,6 +805,12 @@ now) {
                 span = { from: span.from, to: end };
         }
     }
+    if (isHeld(ctx.home, ctx.repoSlug, now())) {
+        // ⛔ Noted as text that waits, so that neither it nor its commits (`textWaits`) are given up for the time in here, also when it had failed before for another reason.
+        if (span.to > span.from && !current.backlog.some((entry) => entry.pinned === true))
+            saveSessionState(ctx.home, key, withFileState(session, ctx.fileKey, markHeld(current, span, now(), resolveCaps(ctx.env), true)));
+        return { kind: "attempted", disposition: "later", detail: { code: REPOSITORY_NOT_GRANTED }, finalAck: null, inferredStored: null, inferredSetAsidePairs: 0, held: true };
+    }
     const caps = resolveCaps(ctx.env);
     const limits = ctx.limits ?? deltaLimits(modeAt(ctx.home) === "local");
     // ⭐ PR 4a — ONE DELTA, NOT THE WHOLE SPAN TO EOF. Without a `cutter` this is the old single-span path, byte for byte.
@@ -990,6 +1010,7 @@ now) {
     const rangeGivenUp = disposition === "never" && span.to > span.from && (refusal !== null || (refused !== null && outcome.kind === "response" && outcome.status === 400));
     // Such a 400 names nothing: a code in it that belongs to a 403 must not pin, stop or exclude anything.
     const detail = outcome.kind === "response" && refusal === null ? outcome.detail : null;
+    const isRefused = outcome.kind === "response" && outcome.status === 403 && detail?.code === REPOSITORY_NOT_GRANTED;
     let next = ctx.byHook
         ? { ...session, seq, liveAt: ctx.nowMs }
         : ctx.liveAtMs !== undefined
@@ -1171,9 +1192,9 @@ now) {
             }
             break;
         case "later":
-            // A78: an older server's approval 403 is a HOLD that is never shed, whatever the age or size cap ("Nothing is lost").
+            // A78: an older server's approval 403 is a HOLD that is never shed, whatever the age or size cap ("Nothing is lost"). So is a repository the account doesn't have.
             next = withFileState(next, ctx.fileKey, {
-                ...markHeld(refusal === null ? current : { ...current, refused: refusal }, span, ctx.nowMs, caps, detail?.code === CAPTURE_NOT_APPROVED),
+                ...markHeld(refusal === null ? current : { ...current, refused: refusal }, span, ctx.nowMs, caps, detail?.code === CAPTURE_NOT_APPROVED || isRefused),
                 lean,
             });
             break;
@@ -1207,6 +1228,10 @@ now) {
     // a body. A write only on a change, `grants-account.json` only (never `grants.json`), and `noteGrantEpoch` cannot throw.
     if (outcome.kind === "response")
         noteGrantEpoch(ctx.home, outcome.grantEpoch);
+    if (isRefused)
+        noteNotGranted(ctx, ctx.repoSlug, now());
+    if (disposition === "ok")
+        noteTaken(ctx.home, ctx.repoSlug);
     if (disposition === "never" && detail?.code === REPOSITORY_EXCLUDED) {
         // Slice 2: the account turned this repo off. Remember it in `grants-account.json` — NEVER `grants.json`, which a hook does not
         // write (`consent.ts`) — so the next hook's gate stops before it reads this repo's transcript. Same rule as above: the slug is
@@ -1228,6 +1253,7 @@ now) {
             ? { conversationId: outcome.conversationId }
             : {}),
         ...(outcome.kind === "unreachable" ? { unreachable: true } : {}),
+        ...(isRefused ? { held: true, asked: true } : {}),
         ...(refusal !== null && disposition === "later" && !shedByCap
             ? { retryAfterMs: refusal.retryAt - answeredAt, refusalHeld: true }
             : outcome.kind === "response" && disposition === "later" && !shedByCap && typeof outcome.retryAfterMs === "number"
