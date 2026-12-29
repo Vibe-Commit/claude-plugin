@@ -874,9 +874,9 @@ async function testCaptureCut(ctx, keys, found, deadline) {
             known: { keys, slugOf },
         });
         // `finalize`'s progress test: the queue of unresolved roots is compared as a SET (failed roots rotate to the back), and a newly counted failure is progress.
-        const progress = (r) => JSON.stringify([r.record.scan, [...r.record.unresolved].sort(), Object.keys(r.record.roots), r.record.failures, r.record.oversize, r.targets.length]);
+        const progress = (r) => JSON.stringify([r.record.scan, [...r.record.unresolved].sort(), Object.keys(r.record.roots), r.record.failures, r.record.oversize, r.targets.length, r.record.unlisted]);
         let resolution = resolveOnce();
-        while (!resolution.settled && Date.now() < deadline) {
+        while (!resolution.exhausted && Date.now() < deadline) {
             const next = resolveOnce();
             const same = progress(next) === progress(resolution);
             resolution = next;

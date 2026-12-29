@@ -2,8 +2,8 @@
  * `vibecommit backfill` — style guide §10.14, design review D14 · 8A, D15 · 9A; capture 0.7.0, PR 5.
  *
  * Claude Code keeps about 30 days of transcripts and then deletes them. This uploads the ones still on this machine,
- * for the repositories the user chose, once they say yes — and says plainly that a backfilled session arrives WITHOUT
- * the commit links of the commits it made. It is offered by `connect` (`backfillForConnect`, for its seam) and is a verb in its own right.
+ * for the repositories the user chose, once they say yes — and says plainly what goes up of the commits those
+ * sessions made (`outside_commits.ts`). It is offered by `connect` (`backfillForConnect`, for its seam) and is a verb in its own right.
  *
  * ## What it is made of
  *
@@ -413,7 +413,7 @@ function parentDone(home, env, sessionId, transcriptPath, found, quiet) {
         if (target === undefined || !sentToEnd(target))
             return false;
     }
-    const noRepoNamed = Object.keys(record.roots).length === 0 && record.unresolved.length === 0 && !record.oversize;
+    const noRepoNamed = Object.keys(record.roots).length === 0 && record.unresolved.length === 0;
     const folder = record.targets.find((t) => t.kind === "folder");
     if (folder !== undefined) {
         if (record.stopped[stopKeyOf(folder)] !== undefined)
@@ -1004,6 +1004,17 @@ function refusalOutside({ ctx }, candidate) {
     // ⛔ NOTHING IS READ without some consent on the machine (`vibecommit off` everywhere since the offer leaves nothing to find).
     return hasAnyConsent(ctx.home) ? null : { kind: "skipped", reason: BACKFILL.turnedOff };
 }
+/** Why a session from outside of any repository goes nowhere. The folder it was started in can be chosen all the same: then a repository it named kept it out. */
+function nothingChosen(home, record) {
+    try {
+        if (Object.keys(record.roots).length > 0 && record.launchFolder !== null && folderStandingOf(home, realpathSync(record.launchFolder)) === "granted")
+            return BACKFILL.parentOtherRepository;
+    }
+    catch {
+        // The folder is gone, so it can't be a chosen one.
+    }
+    return BACKFILL.parentTouchedNothing;
+}
 async function uploadFromOutside(run, candidate) {
     const { ctx } = run;
     const refused = refusalOutside(run, candidate);
@@ -1038,7 +1049,7 @@ async function uploadFromOutside(run, candidate) {
         if (resolved.targets.length === 0) {
             // What can't be read may name a repository that was chosen, and nobody may answer for the folder without it.
             const unread = unreadableSubagents(ctx.home, ctx.env, candidate.path, null);
-            return unread === null ? { kind: "skipped", reason: BACKFILL.parentTouchedNothing } : unreadable(unread.path);
+            return unread === null ? { kind: "skipped", reason: nothingChosen(ctx.home, resolved.record) } : unreadable(unread.path);
         }
         const { seal, open } = closesWith(ctx, found, candidate.path, candidate.sessionId, resolved.targets.map((target) => target.ledgerKey));
         const results = [];

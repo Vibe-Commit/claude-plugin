@@ -146,7 +146,7 @@ export function promptsIn(path, from, to, since, timeOf, recorded = 0, seenAt = 
     }
 }
 /** Codex writes a fork's copied prompts with new times, all in its first moment. */
-const COPIED_MS = 2_000;
+export const COPIED_MS = 2_000;
 /** From when on a prompt of this session was typed since the switch: in a fork of a session that local mode recorded, not before the copy was made. */
 export function typedFrom(home, transcript, since) {
     try {

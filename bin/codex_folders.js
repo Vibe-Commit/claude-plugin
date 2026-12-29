@@ -1136,7 +1136,7 @@ function scriptOf(command) {
  * The command a record ran and the folder it began in, as the service reads them: an `exec_command` call, or the event of a finished command (`command` is null
  * when it can't be read). Null for any other.
  */
-function commandOf(record, turn) {
+export function commandOf(record, turn) {
     const p = isObject(record.payload) ? record.payload : {};
     let [command, cwd] = [null, turn];
     if (record.type === "response_item" && p.type === "function_call" && p.name === "exec_command") {
@@ -1152,6 +1152,8 @@ function commandOf(record, turn) {
     }
     return typeof command === "string" ? { command, cwd } : null;
 }
+/** Is this the event of a finished command that had a `git commit` in it? */
+export const endsCommit = (record) => callIdOf(record) === null && invokesGitCommit(commandOf(record, null)?.command ?? "");
 /**
  * The mark of a command, when it needs one. A CALL is asked for a commit only, as Claude Code's is. ⛔ The service links a commit by a call and its output, so the
  * output gets the same one, through the call table. The EVENT of a finished command is asked whatever it ran: it is all the service has of a command that a

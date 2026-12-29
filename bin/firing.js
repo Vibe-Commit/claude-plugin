@@ -40,16 +40,23 @@ import { sessionFileStem, sessionFiringsCursorPath, sessionFiringsPath, sessionL
  *    and would send all of the session, also after a no.
  *  - 8 (0.30.2, only in the cloud's queue of a computer on which records from local mode were deleted, or are about to be): it knows that nothing more of
  *    such a session goes up by itself. An older one would send all of it with the next prompt.
+ *  - 9 (0.31.0, only in the cloud's queue, of Claude Code and Codex): it finds the commits that a session made in another repository where no hook of ours is
+ *    (`outside_commits.ts`). An older one reads past the command, and nobody looks at it again. ⛔ On every line of these agents: a hook doesn't open the transcript,
+ *    so it can't say whether such a command is in it.
  */
-export const FIRING_VERSION = 8;
-/** Nothing was deleted from local mode there. */
+export const FIRING_VERSION = 9;
+/** The agents whose commands are asked for such commits. The hook that Cursor runs as Claude Code's counts as one, which costs nothing. */
+const FINDS_COMMITS = new Set(["claude-code", "codex-cli"]);
+/** Records from local mode were deleted there, or are about to be. */
+const WITH_DELETED = 8;
+/** Nothing was. */
 const WITHOUT_DELETED = 7;
 /** On a computer that was never in local mode, so that nothing changes there. */
 const WITHOUT_MODE_FILE = 6;
 /** What a line in the cloud's queue needs of its worker. */
-const cloudVersion = (home) => (!hasModeFile(home) ? WITHOUT_MODE_FILE : existsSync(deletedPath(home)) || deleteDue(home) !== null ? FIRING_VERSION : WITHOUT_DELETED);
+const cloudVersion = (home, agent) => FINDS_COMMITS.has(agent) ? FIRING_VERSION : !hasModeFile(home) ? WITHOUT_MODE_FILE : existsSync(deletedPath(home)) || deleteDue(home) !== null ? WITH_DELETED : WITHOUT_DELETED;
 /** The version a line gets now. Local mode has a queue of its own, from which nothing is uploaded. */
-export const lineVersion = (home) => (usesLocalRoot(home) ? WITHOUT_DELETED : cloudVersion(home));
+export const lineVersion = (home, agent) => (usesLocalRoot(home) ? WITHOUT_DELETED : cloudVersion(home, agent));
 /** A line longer than this is not written: a firing is ~300 bytes, and one `O_APPEND` write of a small buffer is what keeps hooks lock-free. */
 export const MAX_FIRING_BYTES = 32 * 1024;
 /** After this many uncaught throws on one firing, the worker skips it. A firing only sets an EOF, so the next one still covers its bytes. */
@@ -97,7 +104,7 @@ export function appendFiring(home, sessionId, firing) {
  */
 export function recordFiring(home, sessionId, line) {
     // ⛔ First, as every line begins: `raiseLines` changes it in its place.
-    const v = lineVersion(home);
+    const v = lineVersion(home, line.agent);
     const firing = Object.assign({ v }, line, { v });
     if (appendFiring(home, sessionId, firing))
         return true;
@@ -132,7 +139,7 @@ export function raiseLines(home, deleted) {
     }
     const begins = Buffer.from('{"v":');
     for (const name of names) {
-        const to = deleted === "unreadable" || deleted.has(name.slice(0, -".firings.jsonl".length)) ? FIRING_VERSION : least;
+        const to = deleted === "unreadable" || deleted.has(name.slice(0, -".firings.jsonl".length)) ? WITH_DELETED : least;
         let fd = null;
         try {
             fd = openSync(join(folder, name), "r+");

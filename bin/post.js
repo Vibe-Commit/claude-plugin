@@ -40,6 +40,7 @@ import { deltaOf, ELSEWHERE_HEADER, elsewhereLengthOf } from "./elsewhere_line.j
 import { scaledMs } from "./timer_scale.js";
 import { fileState, isStopped, loadSessionState, saveSessionState, withFileState, } from "./state.js";
 import { INFERRED_SET_ASIDE_AFTER, dropInferredGroups, dropRewrites, settleSpooledLines, dropSpooled, isFullSha, recordInferredAttempt, setAsideInferredGroup, settleSpooled, } from "./spool.js";
+import { holdsSecret } from "./secrets/overwrite.js";
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from "./version.js";
 import { isAllowedIngestUrl } from "./allowed_url.js";
 export { isAllowedIngestUrl };
@@ -177,7 +178,8 @@ export function buildIngestHeaders(credential, delta) {
     if (delta.head != null) {
         headers["x-head-sha"] = delta.head.sha;
         const branch = delta.head.branch;
-        if (branch !== null && branch.length <= MAX_HEAD_BRANCH_LENGTH && headerSafe(branch)) {
+        // ⛔ Nor one with a secret in it. The server takes it as it takes a detached HEAD, so no branch comes about there that doesn't exist.
+        if (branch !== null && branch.length <= MAX_HEAD_BRANCH_LENGTH && headerSafe(branch) && !holdsSecret(branch)) {
             headers["x-head-branch"] = branch;
         }
     }
@@ -1096,12 +1098,16 @@ now) {
                 const nothingLanded = outcome.kind === "response" && outcome.captureId === "";
                 const holdForNextDelta = nothingLanded && (ctx.commits?.shas.length ?? 0) > 0;
                 if (ctx.commits !== undefined && ctx.commits.count > 0) {
+                    // ⛔ A commit that was found in an output is linked only where its time gives it a place. This request closed the last turn, so one that the server still asks for has none,
+                    // and would ride every upload for good if the session went on. A hook's commit is linked without a place.
+                    const isClosed = ctx.final === true && !nothingLanded && outcome.kind === "response" && outcome.finalAck === "sealed";
+                    const keep = (retry ?? []).filter((sha) => !isClosed || ctx.commits.attributions[ctx.commits.shas.indexOf(sha)] !== "commit_in_output");
                     // Each source is truncated by ITS OWN consumed count (O7); a single-source delivery is the ledger's spool alone.
                     const sources = ctx.spoolSources?.commits ?? [{ repoKey: key.repoKey, count: ctx.commits.count }];
                     for (const source of sources) {
                         const sourceKey = { repoKey: source.repoKey, sessionId: key.sessionId };
                         if (retry !== null) {
-                            settleSpooled(ctx.home, sourceKey, source.count, new Set(retry));
+                            settleSpooled(ctx.home, sourceKey, source.count, new Set(keep));
                         }
                         else if (!holdForNextDelta) {
                             dropSpooled(ctx.home, sourceKey, source.count);

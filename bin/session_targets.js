@@ -23,7 +23,7 @@
  *     line was read.
  */
 import { createHash } from "node:crypto";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { antigravityChildren } from "./agents/antigravity.js";
 import { findCodexChildren } from "./agents/codex_children.js";
@@ -36,16 +36,20 @@ import { invokesGitCommit } from "./commit_command.js";
 import { workTreeRootOf } from "./work_tree.js";
 import { carriedOver } from "./resume/carried_over.js";
 import { backgroundRefs, callReachesConversationFolder, callSkipKeys, inputNamesConversationFolder, startedBackgroundTask } from "./conversation_files.js";
-import { ALL_UNKNOWN, CodexTracker, CONVERSATION_FILE, COMMIT_IN, COMMIT_UNREAD, DROPPED_CALL, IdMap, fileChangePaths, settledCommit, UNJUDGED_FILE, boundedIdEntries, carriesNames, poisonRepeated, folderFromValue, lookupIn, placesIn, ownFoldersOf, recordFolders } from "./codex_folders.js";
+import { ALL_UNKNOWN, CodexTracker, CONVERSATION_FILE, endsCommit, COMMIT_IN, COMMIT_UNREAD, DROPPED_CALL, IdMap, fileChangePaths, settledCommit, UNJUDGED_FILE, boundedIdEntries, carriesNames, poisonRepeated, folderFromValue, lookupIn, placesIn, ownFoldersOf, recordFolders } from "./codex_folders.js";
 import { writeFileAtomic } from "./atomic_write.js";
 import { captureStanding, normalizeSlug } from "./consent.js";
 import { folderStandingOf } from "./folder_grants.js";
 import { strictRepoSlug, unlessSilent } from "./git.js";
 import { identityOfEnv } from "./line_keys.js";
-import { announcedSubagentFileKey, isInside, isInsideAny, repoKeyDigest, sessionFileStem, sessionsRoot, sessionStatePath, sessionTargetsPath, subagentFileKey, subagentsDir, targetsDir, } from "./paths.js";
+import { announcedSubagentFileKey, isInside, isInsideAny, planFolders, repoKeyDigest, sessionFileStem, sessionsRoot, sessionStatePath, sessionTargetsPath, subagentFileKey, subagentsDir, targetsDir, } from "./paths.js";
 import { onDisk } from "./packed_sessions.js";
 import { confinementRoots, resolveProjectKeys } from "./project.js";
-import { rulesFor, rulesForTranscript, WRITES } from "./redact.js";
+import { redactSpan, rulesFor, rulesForTranscript, WRITES } from "./redact.js";
+import { outsideCommits } from "./outside_commits.js";
+import { insertSpool, readPending, readSpool } from "./spool.js";
+import { changedFiles } from "./hooks/post_commit.js";
+import { linesFrom } from "./session_lines.js";
 import { resolveCaps } from "./policy.js";
 import { fileState, loadSessionState } from "./state.js";
 import { MIN_SPAWN_TIMEOUT_MS, spawnTimeoutMs } from "./spawn_budget.js";
@@ -63,7 +67,7 @@ const SCAN_CHUNK_BYTES = 64 * 1024;
 export const EVIDENCE_SCAN_WINDOW_BYTES = 8 * 1024 * 1024;
 /**
  * The longest single line the reader will hold to parse. Above it the line is SKIPPED for evidence, counted, and the
- * session becomes "unknown" for folder purposes (R18). Equal to the window by design: "a line over 8 MiB is unknown".
+ * session counts as one that may know another repository (`oversize`). Equal to the window by design: "a line over 8 MiB is unknown".
  */
 export const EVIDENCE_MAX_LINE_BYTES = 8 * 1024 * 1024;
 /** Distinct strings kept per scan. A session that touched 50k files has named its repos long before this. */
@@ -151,7 +155,7 @@ export function scanTranscriptKeys(path, start, end, spec, options = {}) {
             ? {
                 tracker: new CodexTracker({ turn: options.codex?.turn ?? null, sessions: options.codex?.sessions ?? [], cells: options.codex?.cells ?? [], openCalls: options.codex?.openCalls ?? [] }, options.codex?.calls ?? (() => undefined), CALL_BOUNDS, options.codex?.seen, spec.shell),
                 changes: [],
-                unknown: false,
+                ended: [],
                 skipped: undefined,
             }
             : undefined;
@@ -206,7 +210,6 @@ export function scanTranscriptKeys(path, start, end, spec, options = {}) {
                             if (codexState.tracker.turn !== null)
                                 codexState.changes.push({ at: processedTo, dir: null });
                             codexState.tracker.turn = null;
-                            codexState.unknown = true;
                             // C56 (8): a skipped line may have held a call; an output whose call is unknown after it is unjudged (the stream's first skip is kept, sticky).
                             codexState.skipped = codexState.skipped ?? processedTo;
                         }
@@ -237,7 +240,7 @@ export function scanTranscriptKeys(path, start, end, spec, options = {}) {
         }
         // The tail after the last newline. While the session lives it is a line still being written: left for the next firing.
         // When the caller says the file is final it counts ONLY if it is a complete record (it parses); a torn tail is not
-        // consumed, so the stream reads as unfinished (P1 review) instead of being declared read.
+        // consumed, so the stream reads as unfinished (P1 review) instead of being declared read. ⛔ Torn only where the file ends: a line that `maxEnd` cuts off goes on behind it.
         if (!done && options.includeUnterminatedTail === true && position >= size && !skipping && partBytes > 0) {
             const text = (parts.length === 1 ? parts[0] : Buffer.concat(parts)).toString("utf8");
             let complete = true;
@@ -250,7 +253,7 @@ export function scanTranscriptKeys(path, start, end, spec, options = {}) {
             if (complete)
                 finishLine(size);
             else
-                torn = true;
+                torn = size === stat.size;
         }
         return {
             kind: "ok",
@@ -266,7 +269,7 @@ export function scanTranscriptKeys(path, start, end, spec, options = {}) {
                 changes: codexState?.changes ?? [],
                 sessions: codexState === undefined ? [] : [...codexState.tracker.sessions],
                 cells: codexState === undefined ? [] : [...codexState.tracker.cells],
-                unknown: codexState?.unknown ?? false,
+                ended: codexState?.ended ?? [],
                 ...(codexState?.skipped === undefined ? {} : { skipped: codexState.skipped }),
             },
         };
@@ -402,14 +405,15 @@ function walkNested(text, spec, note, depth) {
 /**
  * Part (b): one Codex record's contribution to the checkpoint, through the SAME tracker the delivery's observer uses. A `session_meta` / `turn_context`
  * cwd that differs from the turn folder in force is a change point; EVERY call is opened with the folder(s) it ran in (`[]` when they cannot be told) and
- * the tool it named, and the output that carries its `call_id` closes it and teaches the session and cell maps. A record that cannot be placed marks the
- * session's folders unknown. Folders a call names that the key walk cannot see (an `exec` program's `workdir`, a patch's files) are also evidence for the
+ * the tool it named, and the output that carries its `call_id` closes it and teaches the session and cell maps. Folders a call names that the key walk cannot see (an `exec` program's `workdir`, a patch's files) are also evidence for the
  * resolver: they are noted as paths.
  */
 function noteCodex(record, calls, note) {
     const cx = calls.codex;
     if (cx === undefined)
         return false;
+    if (endsCommit(record))
+        cx.ended.push(calls.at);
     const before = cx.tracker.turn;
     const step = cx.tracker.step(record, calls.at);
     if (step.turnChange !== undefined && step.turnChange !== before)
@@ -435,8 +439,6 @@ function noteCodex(record, calls, note) {
             note({ kind: "path", value: file });
     if (step.close !== undefined)
         calls.closes.push({ id: step.close, at: calls.at });
-    if (step.unknown)
-        cx.unknown = true;
     // C54 (1): a call that named more readable places than the client keeps cannot vouch for what it named: the evidence is incomplete, like a dropped hit
     // (the session is multi). (A call with a path it could not resolve carries UNJUDGED_FILE, but names nothing extra: it is only labelled.)
     // C75 (9): an id map collapsed an entry (its byte budget): evidence was lost, like a call that names more places than are kept.
@@ -544,6 +546,8 @@ note) {
  * named repo for R6's folder rule: `nonrepo` here means "unnameable", never "not a repo".
  */
 export const MAX_NAMING_FAILURES = 3;
+/** After so many tries the commits of a list that can't be written, or of a work tree git says nothing about, get no link. ⛔ Each try reads the same part of the transcript again, and every worker would, for as long as it stays that way. */
+const MAX_LIST_FAILURES = 5;
 /** Candidate roots resolved per firing (R16 · D18). Each costs up to four spawns; the rest wait for the next firing. */
 export const MAX_NEW_ROOTS_PER_FIRING = 8;
 /**
@@ -797,6 +801,13 @@ export class LockLostError extends Error {
         this.name = "LockLostError";
     }
 }
+/** Somebody else had the lock of a repository's commit list. Nothing is saved, so the next try finds the commit again. */
+export class CommitListBusyError extends LockLostError {
+    constructor() {
+        super();
+        this.name = "CommitListBusyError";
+    }
+}
 /**
  * Can this Codex child still fold into the parent turn that started it? Children that cannot are SKIPPED, never sent (Alexander,
  * 2026-12-04): the server folds a child stream only on the delivery that seals the turn naming it, so a child whose turn sealed
@@ -951,6 +962,16 @@ export function findSubagentTranscriptsChecked(home, env, transcriptPath, purpos
         }
     }
     return { found: found.sort((a, b) => a.mtimeMs - b.mtimeMs), listFailed: false };
+}
+/** Is this sub-agent's file really not there? One that is there and wasn't listed (it is empty, say), or a folder nobody may look into, can still be read later. */
+function isSubagentGone(transcriptPath, fileKey) {
+    const dir = subagentsDir(transcriptPath);
+    try {
+        return dir !== null && lstatSync(join(dir, `${fileKey}.jsonl`), { throwIfNoEntry: false }) === undefined;
+    }
+    catch {
+        return false;
+    }
 }
 /**
  * Whether the dialect that owns this transcript can keep one repository's copy free of another's records (`isolatesContentRecords`).
@@ -2545,7 +2566,6 @@ export function resolveTargets(ctx) {
     const scan = { ...record0.scan };
     const calls = { ...record0.calls };
     const folders = { ...record0.folders };
-    let folderUnknown = record0.folderUnknown === true;
     // ⛔ FINAL for TAIL purposes: the session is over (`end`), or it has been idle long enough for another session's firing to
     // drain it (P1 C10 (c)). A crashed session never gets a SessionEnd, so its torn last line would otherwise stay "unconsumed"
     // forever: never `settled`, re-picked by every drain. This decides nothing else: a FOLDER target still needs mode `end` (D21).
@@ -2554,8 +2574,8 @@ export function resolveTargets(ctx) {
     let oversize = record0.oversize;
     // An unlistable subagents directory is not an empty one (C17 #2): the delegated streams are unknown, so discovery is not exhausted.
     let allRead = !listing.listFailed;
-    let anyTorn = false;
     const dirs = [];
+    const ended = [];
     if (ctx.turnEndCwd !== null)
         dirs.push(ctx.turnEndCwd);
     for (const stream of streams) {
@@ -2615,14 +2635,13 @@ export function resolveTargets(ctx) {
         // C40 (1): the call checkpoint, from the bytes just read. A stream with a saved cursor but no log (scanned before the checkpoint existed)
         // begins its log overflowed: the calls before its cursor are unknown, so its unmatched results are labelled.
         const priorLog = calls[stream.fileKey] ?? (prior === undefined ? FRESH_CALL_LOG : { entries: [], horizon: prior.offset, overflowed: true });
+        ended.push(...endedCommits(stream, priorLog, result.calls, result.folders.ended));
         // C45 (2): only bytes the scan did not READ (an oversize line) make the call log unreliable. `result.capped` also means a walk was TRUNCATED (or the
         // distinct-hit cap was reached), which is about the evidence and, for a call, already marks that one entry INCOMPLETE; it must not set the sticky overflow.
         calls[stream.fileKey] = applyCallEvents(priorLog.commitsFrom === undefined ? { ...priorLog, commitsFrom: prior?.offset ?? 0 } : priorLog, result.calls, result.oversizeLines > 0);
         if (spec.codexFolders === true) {
             // Part (b): the turn-folder timeline, the session and cell maps, and whether any record's folder could not be told. An output whose call is not
             // in the table (a dropped one included) is unknown: the call table is what places it.
-            if (result.folders.unknown)
-                folderUnknown = true;
             const changes = [...(folders[stream.fileKey]?.changes ?? []), ...result.folders.changes];
             folders[stream.fileKey] = {
                 changes: boundedChanges(changes),
@@ -2645,8 +2664,6 @@ export function resolveTargets(ctx) {
             (result.skipping && result.scannedTo >= result.size && finalTail);
         if (!furthest)
             allRead = false;
-        if (result.torn)
-            anyTorn = true;
         if (result.oversizeLines > 0 || result.capped)
             oversize = true;
         for (const hit of result.hits) {
@@ -2663,12 +2680,33 @@ export function resolveTargets(ctx) {
     for (const stream of streams)
         if (scan[stream.fileKey] === undefined)
             allRead = false;
-    // ⛔ A stream with a saved UNFINISHED cursor that is no longer listed (the file vanished) keeps the session incomplete (#7).
+    // ⛔ A stream with a saved UNFINISHED cursor that is no longer listed (the file vanished) keeps the session incomplete (#7). One that is really gone can never be read, so it
+    // decides nothing about a folder (step 4).
     const listed = new Set(streams.map((stream) => stream.fileKey));
+    let goneUnread = false;
     for (const [fileKey, cursor] of Object.entries(record0.scan)) {
-        if (!listed.has(fileKey) && (cursor.offset < cursor.size || cursor.skipping === true))
+        if (listed.has(fileKey) || (cursor.offset >= cursor.size && cursor.skipping !== true))
+            continue;
+        if (isSubagentGone(ctx.transcriptPath, fileKey))
+            goneUnread = true;
+        else
             allRead = false;
     }
+    // The commits these commands made in another repository that is chosen, where no hook of ours reports them (`outside_commits.ts`). Such a repository counts as named, as
+    // one does with a commit that waits.
+    const known = new Map();
+    const isChosen = (root) => {
+        if (ctx.heartbeat !== undefined && !ctx.heartbeat())
+            throw new LockLostError();
+        const info = record0.roots[root] ?? nameRoot(root, ctx);
+        known.set(root, info === "unnamed" ? null : info);
+        if (info === null || info === "unnamed")
+            return null;
+        return info.state === "repo" && captureStanding(ctx.home, { worktree: info.toplevel, consent: info.commonDir }, info.slug) === "granted";
+    };
+    const { found: outside, unanswered } = spec.shell === undefined
+        ? { found: [], unanswered: false }
+        : outsideCommits({ home: ctx.home, env: ctx.env, sessionId: ctx.sessionId, transcriptPath: ctx.transcriptPath, codex: spec.codexFolders === true, shell: spec.shell, turnFolderAt: (fileKey, position) => lastChangeAtOrBefore(folders[fileKey]?.changes, position), isChosen }, ended);
     // --- 2. Collapse to candidate roots by `stat` (no spawn), then resolve a bounded number. ---------------------------------
     const files = sessionFiles(ctx.home, ctx.sessionId);
     // Likewise an unlistable sessions directory: "no spool, no ledger" is unknown, not known.
@@ -2703,6 +2741,8 @@ export function resolveTargets(ctx) {
         }
         for (const key of files.ledgerKeys)
             noteCandidate(key, false);
+        for (const { root } of outside)
+            noteCandidate(root, true);
     }
     // ⛔ A root that evidence named but the per-firing cap (or the spawn window) deferred is still evidence-origin on the next firing, even
     // when only its ledger note supplies it then (C17 #6): only a root that was ledger-only to begin with stays ledger-only.
@@ -2732,6 +2772,11 @@ export function resolveTargets(ctx) {
     for (const root of queue) {
         if (roots[root] !== undefined)
             continue;
+        const early = known.get(root);
+        if (early !== undefined && early !== null) {
+            named.set(root, early);
+            continue;
+        }
         if (withCommits.has(root) && ahead > 0)
             ahead -= 1;
         else if (spent >= cap) {
@@ -2765,9 +2810,9 @@ export function resolveTargets(ctx) {
         if (named.has(root))
             roots[root] = named.get(root);
     const unresolved = [...waiting, ...failedNow];
-    // EXHAUSTED: nothing a later firing could still discover (P1's definition of `settled`). NOT the same as `complete`: an oversize
-    // line only rules out the FOLDER decision, and repo discovery must still reach the end of the file.
-    const exhausted = allRead && unresolved.length === 0;
+    // EXHAUSTED: nothing a later firing could still discover (P1's definition of `settled`).
+    const folderKnown = allRead && unresolved.length === 0;
+    const exhausted = folderKnown && !goneUnread;
     const discoveryDone = exhausted;
     // --- 3. Group resolved repos by slug; consent decides what becomes a sticky target. ------------------------------------
     const turnEndRoot = ctx.turnEndCwd === null ? null : workTreeRootOf(ctx.turnEndCwd, cache);
@@ -2874,11 +2919,49 @@ export function resolveTargets(ctx) {
     for (const [fileKey, log] of Object.entries(calls))
         if (log.entries.some((entry) => entry.unread === true || entry.files?.includes(COMMIT_UNREAD) === true))
             calls[fileKey] = { ...log, entries: log.entries.map((entry) => settledCommit(settleUnread(entry, oneRepository), oneRepository)) };
+    // Each commit made in another repository goes into that one's list now, before the place this scan reached is saved: nobody reads those bytes again.
+    const lists = new Map();
+    for (const commit of outside) {
+        // Git is asked for each one's files.
+        if (ctx.heartbeat !== undefined && !ctx.heartbeat())
+            throw new LockLostError();
+        const info = roots[commit.root];
+        if (info?.state !== "repo")
+            continue;
+        const key = { repoKey: info.toplevel, sessionId: ctx.sessionId };
+        if ([...readSpool(ctx.home, key), ...readPending(ctx.home, key)].some(({ sha }) => sha === commit.sha))
+            continue;
+        // ⛔ The service would link it a second time by itself, unless this copy says that the command ran elsewhere, and goes on saying it.
+        if (commit.named && !staysElsewhere(ctx, spec, commit, targets.find(({ groupKey: group }) => group === groupKey(info)), { ...record0, launchFolder, calls, folders, roots }))
+            continue;
+        lists.set(info.toplevel, [
+            ...(lists.get(info.toplevel) ?? []),
+            {
+                sha: commit.sha,
+                branch: null,
+                at: new Date(commit.madeAt).toISOString(),
+                files: changedFiles(info.toplevel, ctx.home, commit.sha),
+                attribution: "commit_in_output",
+                observedAt: commit.madeAt,
+                // A place in a sub-agent's file means nothing in the session's own.
+                ...(commit.fileKey === "main" ? { observedPos: commit.resultAt } : {}),
+            },
+        ]);
+    }
+    let areListed = true;
+    for (const [repoKey, entries] of lists) {
+        if (ctx.heartbeat !== undefined && !ctx.heartbeat())
+            throw new LockLostError();
+        const written = insertSpool(ctx.home, { repoKey, sessionId: ctx.sessionId }, entries);
+        if (written === "busy")
+            throw new CommitListBusyError();
+        if (written === "unwritten")
+            areListed = false;
+    }
     // --- 4. A folder target: only when the session is OVER, fully read, and named no repo at all (R6 · R18). ----------------
-    const complete = exhausted && !oversize && !files.unmappedSpool && !anyTorn;
-    // Part (b): a Codex session whose records' folders were not all determined has no folder target (every record must be placeable before the whole
-    // session is sent under a folder's name).
-    const foldersKnown = !folderUnknown;
+    // ⛔ Fully read means: nothing a later firing could still find. What can NEVER be read (a line over the bound, evidence past a cap, a call the table dropped, a place
+    // nobody can resolve, a torn last line, a Codex record whose folder can't be told, the rest of a sub-agent's file that is gone) holds nothing back: the person chose the folder, and a session too many is better than one
+    // missing (Alexander, 2026-12-28, TODO [373]). A repository that WAS named still rules the folder out.
     // ⛔ ANY candidate root is repo evidence, whatever naming it said (P2 F1): a `.git` git will not name is still a repo, and
     // R6 gives a folder target only when evidence finds NO repo at all.
     const namedAnyRepo = Object.keys(roots).length > 0 || unresolved.length > 0 || files.spoolKeys.length > 0 || files.unmappedSpool;
@@ -2896,10 +2979,10 @@ export function resolveTargets(ctx) {
         // ⛔ Re-checked on EVERY return (#5), INCLUDING completeness: a resumed session whose new bytes are not yet scanned gets no
         // folder target, because it would deliver bytes discovery has not seen. A grant withdrawn, or repo evidence appearing later,
         // stops it too. A sticky folder does NOT need `end` mode: a Stop or the idle drain may deliver it once the scan is complete.
-        if (complete && foldersKnown && noRepoEvidence && folderStanding(stickyFolder.folder ?? "") === "granted")
+        if (folderKnown && noRepoEvidence && folderStanding(stickyFolder.folder ?? "") === "granted")
             folderTarget = stickyFolder;
     }
-    else if (ctx.mode === "end" && complete && foldersKnown && noRepoEvidence && launchFolder !== null) {
+    else if (ctx.mode === "end" && folderKnown && noRepoEvidence && launchFolder !== null) {
         const real = realOrNull(launchFolder);
         if (real !== null) {
             const standing = folderStanding(real);
@@ -2949,7 +3032,6 @@ export function resolveTargets(ctx) {
         scan,
         calls,
         folders,
-        ...(folderUnknown ? { folderUnknown: true } : {}),
         oversize,
         failures,
         roots,
@@ -2969,11 +3051,65 @@ export function resolveTargets(ctx) {
     // C35 (ii): and one right before the save, the resolver's only write.
     if (ctx.heartbeat !== undefined && !ctx.heartbeat())
         throw new LockLostError();
-    const persisted = saveTargetRecord(ctx.home, record);
+    // With a list that couldn't be written, or without git's answer, the scan begins again where this one did, and finds the commit once more. The rest is saved, so no other repository waits for it.
+    const unlisted = areListed && !unanswered ? 0 : (record0.unlisted ?? 0) + 1;
+    const isOwed = unlisted > 0 && unlisted < MAX_LIST_FAILURES;
+    const persisted = saveTargetRecord(ctx.home, isOwed ? { ...record, scan: record0.scan, calls: record0.calls, folders: record0.folders, settled: false, unlisted } : record);
     const deliverable = (persisted
         ? targets
         : targets.filter((t) => (t.kind === "repo" ? !newKeys.has(t.groupKey ?? normalizeSlug(t.slug)) : stickyFolder !== null))).filter((t) => record0.stopped[stopKeyOf(t)] === undefined);
-    return { targets: deliverable, undecided, complete, settled: exhausted, persisted, turnEndSlug, record };
+    return { targets: deliverable, undecided, settled: exhausted && !isOwed, exhausted, persisted, turnEndSlug, record: isOwed ? { ...record, unlisted } : record };
+}
+/** The commands with a `git commit` in them that ended in what a scan just read. One that was begun before that is in the log. ⛔ None whose ID came twice: nobody can tell whose a result is. */
+function endedCommits({ fileKey, path }, prior, { opens, closes }, events) {
+    const begun = new Map();
+    for (const { id, at, commit, copy, incomplete, files } of [...prior.entries.filter(({ closedAt }) => closedAt === null), ...opens]) {
+        if (copy === true)
+            continue;
+        const isAsked = incomplete !== true && (commit === true || files?.some((file) => file.startsWith(COMMIT_IN)) === true);
+        begun.set(id, isAsked && !begun.has(id) ? at : null);
+    }
+    const ended = events.map((at) => ({ fileKey, path, callAt: at, resultAt: at }));
+    for (const { id, at } of closes) {
+        const callAt = begun.get(id) ?? null;
+        if (callAt !== null)
+            ended.push({ fileKey, path, callAt, resultAt: at });
+        begun.set(id, null);
+    }
+    return ended;
+}
+/**
+ * Will this copy say of the command or its result that it ran elsewhere, in every record that shows the commit, so that the service links nothing from them? Asked of what writes
+ * the label, with this copy's own rules. ⛔ And it has to stay so until the upload. It doesn't where the command was started in another work tree of the same repository, which
+ * this copy gets to know later, nor where that folder is gone: nothing says then that it was another repository's.
+ */
+function staysElsewhere(ctx, spec, { shownBy, root, startedIn }, target, record) {
+    const from = workTreeRootOf(startedIn, new Map());
+    const [own, started] = [record.roots[root], from === null ? undefined : record.roots[from]];
+    if (target === undefined || own?.state !== "repo" || !existsSync(startedIn) || (from !== null && (started?.state !== "repo" || groupKey(started) === groupKey(own))))
+        return false;
+    const [isolation, rules, plans] = [isolationOf(target, record), rulesForTranscript(ctx.home, ctx.env, shownBy[0].path), planFolders(ctx.home, ctx.env)];
+    const isLabelled = ({ fileKey, path, callAt, resultAt }) => {
+        const scope = redactionScopeFor(isolation, spec.cwdKeys, { fileKey, trackCalls: spec.trackCalls === true, codex: spec.codexFolders === true, ...(spec.shell === undefined ? {} : { shell: spec.shell }) });
+        const fd = openSync(onDisk(path), "r");
+        try {
+            const { size } = fstatSync(fd);
+            return [...new Set([callAt, resultAt])].some((at) => {
+                const [line] = linesFrom(fd, at, size);
+                return line !== undefined && redactSpan(line.bytes, target.redactionRoots, rules, scope, at, plans).elsewhere.length > 0;
+            });
+        }
+        finally {
+            closeSync(fd);
+        }
+    };
+    try {
+        return shownBy.every(isLabelled);
+    }
+    catch {
+        // Not known, so the service may link it.
+        return false;
+    }
 }
 /** In a delivery's ceilings: the one for every sub-agent's file that no scan reads. */
 export const UNSCANNED = "unscanned";

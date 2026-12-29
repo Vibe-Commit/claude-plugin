@@ -102,6 +102,9 @@ export function copyToLocal(home, lists) {
             continue;
         const [end, have] = [localEnd(home, key.sessionId) ?? 0, new Set(readSpool(home, key).map(({ sha }) => sha))];
         for (const { observedAt, ...entry } of sent) {
+            // Local mode looks for these itself (`outside_commits.ts`), and takes such a line for a decision of its own.
+            if (entry.attribution === "commit_in_output")
+                continue;
             if (have.has(entry.sha) || (entry.observedPos !== undefined && entry.observedPos <= end))
                 continue;
             appendSpool(home, key, entry.observedPos === undefined && observedAt !== undefined ? { ...entry, observedAt } : entry);

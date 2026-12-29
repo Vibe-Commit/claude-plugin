@@ -204,6 +204,8 @@ export async function resolveSessionTargets(env, sessionId, transcriptPath, know
     // ⛔ The queue's ORDER is not progress (C21 iv): failed roots rotate to the back, so a round in which every tried root fails again
     // changes only the order. `unresolved` is compared as a SET, and a root's failure counts once per invocation (`counted`), so each
     // round either moves a cursor, resolves a root, counts a NEW failure, or the loop stops. The record keeps its rotated order.
+    // A commit that couldn't be listed (`unlisted`) makes the next round read the same part again, a few times: each of these tries is progress, or the rest of a long session
+    // would never be read, and its copies would be closed without it. Once all of it is read, that commit is left to a later run.
     const progress = (r) => JSON.stringify([
         r.record.scan,
         [...r.record.unresolved].sort(),
@@ -211,13 +213,14 @@ export async function resolveSessionTargets(env, sessionId, transcriptPath, know
         r.record.failures,
         r.record.oversize,
         r.targets.length,
+        r.record.unlisted,
     ]);
     const counted = new Set();
     const round0 = { ...base, countedThisInvocation: counted };
     let res;
     try {
         res = resolveTargets(round0);
-        for (let round = 1; round < RESOLVE_ROUNDS_MAX && !res.settled; round += 1) {
+        for (let round = 1; round < RESOLVE_ROUNDS_MAX && !res.exhausted; round += 1) {
             if (!heartbeat())
                 return { kind: "busy" };
             const next = resolveTargets(round0);
