@@ -142,6 +142,8 @@ export const LOCAL = {
     savingCommits: (waiting, dropped) => [...(waiting > 0 ? [`${waiting} commit ${waiting === 1 ? "record" : "records"} not saved yet`] : []), ...(dropped > 0 ? [`${dropped} dropped, not saved`] : [])].join(", "),
     keptLabel: "kept",
     kept: (size, sessions) => `${sessions} ${sessions === 1 ? "session" : "sessions"}, ${size}, in ~/.vibecommit/local`,
+    /** Below `kept`, while the package hasn't read all of them into its index: after an update that makes a new one, for example. ⛔ Not that it is going on: `status` can't tell. */
+    keptSearchable: (count) => count === 0 ? "none of them can be searched yet, so answers from the history can miss them" : `${count} of them can be searched so far; answers from the history can miss the rest`,
     earlierLabel: "earlier",
     reading: (done, of) => (of === 0 ? "looking for sessions and their commits" : `${done} of ${of} sessions read, still going`),
     /** Beside a commit with no session: one of these could have been it. */

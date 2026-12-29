@@ -120,13 +120,13 @@ firstSyncSaid = false) {
                 owners: nextOwners,
                 repos: [...new Set([...g.repos, ...repos.filter((slug) => !nextOwners.includes(ownerOfSlug(slug)))])],
             };
-        }, {
+        }, () => ({
             pending_offer: [
                 ...readPendingOffer(ctx.home),
                 ...owners.map((value) => ({ kind: "owner", value })),
                 ...repos.map((value) => ({ kind: "repo", value })),
             ],
-        });
+        }));
     }
     catch {
         // `grants.json` became unreadable since the picker's own write: nothing was named, and the next `connect` says so.

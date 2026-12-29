@@ -11,7 +11,7 @@ import { labelled, renderErrorBlock, tildePath, wrap } from "../term.js";
 import { terminalSafe } from "../printable.js";
 import { waitingLines } from "./off_local.js";
 const INDENT = 4;
-const NOTHING_YET = { bytes: 0, sessions: { read: 0, waiting: 0, unreadable: 0 } };
+const NOTHING_YET = { bytes: 0, sessions: { read: 0, waiting: 0, unreadable: 0 }, notReadYet: 0 };
 function size(bytes) {
     if (bytes < 1_000_000)
         return `${Math.ceil(bytes / 1_000)} KB`;
@@ -53,7 +53,7 @@ export async function localView(ctx) {
     const earlier = reading === null ? null : reading.running ? LOCAL.reading(readIn(reading), reading.of) : reading.nowhere > 0 ? LOCAL.readNowhere(reading.nowhere) : null;
     return {
         fault: old.length > 0 ? "old-copy" : null,
-        rows: [mode, labelled(INDENT, LOCAL.keptLabel, LOCAL.kept(size(said.bytes ?? 0), read)), ...(earlier === null ? [] : [labelled(INDENT, LOCAL.earlierLabel, earlier)])],
+        rows: [mode, labelled(INDENT, LOCAL.keptLabel, LOCAL.kept(size(said.bytes ?? 0), read + said.notReadYet)), ...(said.notReadYet === 0 ? [] : [labelled(INDENT, "", LOCAL.keptSearchable(read))]), ...(earlier === null ? [] : [labelled(INDENT, LOCAL.earlierLabel, earlier)])],
         problem: [...copies, ...(left === null ? [] : ["", ...wrap(left, 2)]), ...((reading?.never ?? 0) > 0 ? ["", ...wrap(LOCAL.neverReadable(reading.never), 2)] : []), ...(unreadable > 0 ? ["", ...wrap(LOCAL.unreadable(unreadable), 2)] : []), ...token],
         json: { problem: old.length > 0 ? "old-copy" : null, old_copies: old.map(({ path }) => path), bytes: said.bytes, sessions: said.sessions, reading },
     };

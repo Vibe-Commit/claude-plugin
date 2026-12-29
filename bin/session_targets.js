@@ -546,6 +546,11 @@ note) {
 export const MAX_NAMING_FAILURES = 3;
 /** Candidate roots resolved per firing (R16 · D18). Each costs up to four spawns; the rest wait for the next firing. */
 export const MAX_NEW_ROOTS_PER_FIRING = 8;
+/**
+ * Those with a commit that waits for this session come first, and up to this many of them take none of those places: behind eight others their commit would go up
+ * after the upload that closes its turn. The ones over this limit take the ordinary places first and otherwise wait for the next firing; their commits stay in the spool.
+ */
+export const MAX_ROOTS_WITH_COMMITS_PER_FIRING = 8;
 /** The turn folder at the END of a stream's persisted timeline (where a resumed scan picks up), or null. */
 function lastFolderOf(log) {
     const changes = log?.changes;
@@ -2687,9 +2692,15 @@ export function resolveTargets(ctx) {
     };
     for (const dir of dirs)
         noteCandidate(dir, true);
+    const withCommits = new Set();
     if (evidenced) {
-        for (const key of files.spoolKeys)
+        for (const key of files.spoolKeys) {
             noteCandidate(key, true);
+            const root = workTreeRootOf(key, cache);
+            // One that git failed to name before waits its turn like the others (C17 #11).
+            if (root !== null && (record0.failures[root] ?? 0) === 0)
+                withCommits.add(root);
+        }
         for (const key of files.ledgerKeys)
             noteCandidate(key, false);
     }
@@ -2704,11 +2715,14 @@ export function resolveTargets(ctx) {
         if (!evidenceRoots.has(root) && record0.roots[root] === undefined)
             ledgerOnly.add(root);
     const roots = { ...record0.roots };
-    const queue = [...record0.unresolved];
+    const inOrder = [...record0.unresolved];
     for (const root of candidates)
-        if (!queue.includes(root) && roots[root] === undefined)
-            queue.push(root);
+        if (!inOrder.includes(root) && roots[root] === undefined)
+            inOrder.push(root);
+    const queue = [...inOrder.filter((root) => withCommits.has(root)), ...inOrder.filter((root) => !withCommits.has(root))];
     const cap = ctx.seams?.maxNewRoots ?? MAX_NEW_ROOTS_PER_FIRING;
+    const named = new Map();
+    let ahead = ctx.seams?.maxRootsWithCommits ?? MAX_ROOTS_WITH_COMMITS_PER_FIRING;
     // ⛔ Not reached this firing (cap, spawn window) keep their place; ones that were TRIED and failed rotate to the BACK, so eight roots
     // that fail for ever cannot hold every slot while a healthy ninth waits (C17 #11).
     const waiting = [];
@@ -2718,11 +2732,14 @@ export function resolveTargets(ctx) {
     for (const root of queue) {
         if (roots[root] !== undefined)
             continue;
-        if (spent >= cap) {
+        if (withCommits.has(root) && ahead > 0)
+            ahead -= 1;
+        else if (spent >= cap) {
             waiting.push(root);
             continue;
         }
-        spent += 1;
+        else
+            spent += 1;
         if (ctx.heartbeat !== undefined && !ctx.heartbeat())
             throw new LockLostError();
         const info = nameRoot(root, ctx);
@@ -2736,13 +2753,17 @@ export function resolveTargets(ctx) {
                 ctx.countedThisInvocation?.add(root);
             }
             if ((failures[root] ?? 0) >= MAX_NAMING_FAILURES)
-                roots[root] = { state: "nonrepo" };
+                named.set(root, { state: "nonrepo" });
             else
                 failedNow.push(root);
             continue;
         }
-        roots[root] = info;
+        named.set(root, info);
     }
+    // ⛔ In the order they were seen: the first one decides whose ledger the session gets (R5).
+    for (const root of inOrder)
+        if (named.has(root))
+            roots[root] = named.get(root);
     const unresolved = [...waiting, ...failedNow];
     // EXHAUSTED: nothing a later firing could still discover (P1's definition of `settled`). NOT the same as `complete`: an oversize
     // line only rules out the FOLDER decision, and repo discovery must still reach the end of the file.

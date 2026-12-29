@@ -51,6 +51,10 @@ export function foldersPath(home) {
 export function grantsPath(home) {
     return join(rootDir(home), "grants.json");
 }
+/** The lock of whoever changes `grants.json`, `projects.json` or `folders.json` (`choices_lock.ts`). */
+export function choicesLockPath(home) {
+    return join(rootDir(home), "choices.lock");
+}
 /**
  * The scoped line-hash keys the server issued to ONE upload identity (`line_keys.ts`): the account and the server it signed in to, so another account, another token or another server
  * never reads them. ⛔ **THEY ARE KEY MATERIAL**: a private folder, mode 0600 files, written whole and atomically, and read only when the folder and the file are safe.
@@ -94,9 +98,8 @@ export function commitOutboxDir(home, identity) {
 }
 /**
  * What the SERVER told this machine about the account, and the refusals a hook saw (slice 2, S4). ⛔ A separate file
- * from `grants.json` on purpose: hooks write this one and never write `grants.json`, whose `updateGrants`
- * read-modify-write has no lock — a hook racing `vibecommit off` could otherwise restore a turned-off repo. Written whole
- * and atomically; read by `consent.ts`'s `isCaptureAllowed` next to `grants.json`.
+ * from `grants.json` on purpose: hooks write this one and never write `grants.json`, which takes a lock that a hook must
+ * never wait for (`choices_lock.ts`). Written whole and atomically; read by `consent.ts`'s `isCaptureAllowed` next to `grants.json`.
  */
 export function grantsAccountPath(home) {
     return join(rootDir(home), "grants-account.json");

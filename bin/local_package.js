@@ -287,6 +287,7 @@ function helloIn(body) {
             bytes: typeof said.bytes === "number" ? count(said.bytes) : null,
             oldestMs: time(said.oldest_ms),
             sessions: { read: count(sessions.read), waiting: count(sessions.waiting), unreadable: count(sessions.unreadable) },
+            notReadYet: typeof sessions.found === "number" ? count(sessions.waiting) : 0,
             eraseDueMs: time(said.erase_due_ms),
             list: { add: ids(list.add), remove: ids(list.remove) },
         };

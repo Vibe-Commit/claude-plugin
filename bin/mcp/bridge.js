@@ -20,6 +20,7 @@ import { CLIENT_VERSION } from "../version.js";
 import { agentKind } from "./agent_kind.js";
 import { CALLER_SESSION_ARG } from "../hooks/stamp.js";
 import { callerSession } from "./caller_session.js";
+import { scrubbedSave } from "./scrub_save.js";
 import { askServer } from "./server_request.js";
 import { PACKAGED_INSTRUCTIONS, PACKAGED_TOOLS } from "./tool_list.js";
 /** Every version whose handshake and tool messages are the ones below, newest first. An agent that asks for another is offered the newest. */
@@ -151,7 +152,14 @@ export function createBridge(deps) {
         inFlight.set(id, cancel);
         try {
             const endpoint = deps.endpoint;
-            const sent = withCallerSession(agent, name, given.arguments ?? {});
+            const asked = withCallerSession(agent, name, given.arguments ?? {});
+            let sent;
+            try {
+                sent = scrubbedSave(name, asked);
+            }
+            catch {
+                return reply(toolError(MCP.saveUnread));
+            }
             const call = () => ask(endpoint, { method: "tools/call", name, arguments: sent, sessionId }, AbortSignal.any([cancel.signal, late]));
             let answer = await call();
             let note = null;

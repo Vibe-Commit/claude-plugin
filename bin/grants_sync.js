@@ -311,7 +311,7 @@ const axisOf = (op) => (op === "grant" || op === "revoke" ? "grant" : "exclude")
  * appended** — only the last word on each axis matters, and keeping the first (the old "already queued, skip it") turned an
  * offline grant, stop, grant into `[grant, revoke]`: the server ended revoked while this machine named the repo, and every upload
  * was refused for ever. The two axes are independent, so `grant X` and `exclude X` both stay, in the order they were queued.
- * Pure: `connect`'s grant write uses it inside its own `updateGrants`, so the grants and the queue land in ONE write.
+ * Pure: `connect` and `off` use it inside their own `updateGrants`, so the choice and the queue land in ONE write.
  */
 export function mergePending(pending, ops, now) {
     let queued = [...pending];
@@ -323,18 +323,5 @@ export function mergePending(pending, ops, now) {
         queued.push({ op: op.op, kind: op.kind, value, at: now.toISOString() });
     }
     return queued;
-}
-/**
- * Queue writes for the next sync (a verb's, never a hook's: it goes through `updateGrants`). See `mergePending` for the rule.
- * Returns false — and writes nothing — if `grants.json` is unreadable.
- */
-export function queueGrantOps(home, ops, now) {
-    try {
-        updateGrants(home, (g) => ({ ...g, pending: mergePending(g.pending, ops, now) }));
-        return true;
-    }
-    catch {
-        return false;
-    }
 }
 //# sourceMappingURL=grants_sync.js.map
