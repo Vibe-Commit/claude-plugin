@@ -447,7 +447,7 @@ async function runVerb(verb, argv, ctx) {
             // without entering a consent flow. Reads its own `--json` like `status`.
             return scan(ctx, argv.slice(1));
         case "backfill":
-            // `D14`/`D15`. Asks first (default N), uploads earlier sessions one at a time, no commit links. Takes no arguments.
+            // `D14`/`D15`. Asks first (default N), uploads earlier sessions one at a time. Takes no arguments.
             return await backfill(ctx, argv.slice(1));
         case "status":
             // `argv.slice(1)` for the same reason `why` and `report` take it: `status`

@@ -386,7 +386,7 @@ class OldSessionReader {
                     this.missed.delete(one.path);
                     left.set(one.path, one);
                 }
-                else if (!("clone" in one) && (result.kind === "uploaded" || (result.kind === "skipped" && result.reason === BACKFILL.parentTouchedNothing)))
+                else if (!("clone" in one) && (result.kind === "uploaded" || (result.kind === "skipped" && (result.reason === BACKFILL.parentTouchedNothing || result.reason === BACKFILL.parentOtherRepository))))
                     outside.push(one);
                 progress();
             }

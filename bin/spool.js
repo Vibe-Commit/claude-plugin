@@ -177,6 +177,32 @@ export function prependSpool(home, key, entries) {
         return false;
     }
 }
+/**
+ * Put commits that were found afterwards where they belong by their time. ⛔ Under the list's lock or not at all: without it, a hook's line that lands meanwhile would
+ * go with the old contents. `busy`: somebody else had the lock for all of the wait. `unwritten`: they aren't all in the list now.
+ */
+export function insertSpool(home, key, entries) {
+    const path = spoolPath(home, key);
+    if (path === null)
+        return "unwritten";
+    let claim;
+    try {
+        mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+        claim = claimList(path);
+    }
+    catch {
+        return "unwritten";
+    }
+    if (claim === null)
+        return "busy";
+    try {
+        const there = insertSpooled(home, key, entries, {});
+        return entries.every(({ sha }) => there.has(sha)) ? "written" : "unwritten";
+    }
+    finally {
+        claim.release();
+    }
+}
 /** These went with the part from local mode. ⛔ In a list of the cloud's they would go once more with the next hook, to the next prompt. */
 export function forgetCommits(home, sessionId, shas) {
     const gone = new Set(shas);
@@ -1599,6 +1625,17 @@ const LIST_LOCK_WAIT_MS = 1_000;
 /** The age at which a lock left by a killed process may be taken over. */
 const LIST_LOCK_STALE_MS = 2_000;
 const LIST_LOCK_POLL_MS = 5;
+/** The lock of the list at `path`, or null when somebody else has it for all of the wait. Throws in a folder that refuses it: no lock can be made there. */
+function claimList(path) {
+    accessSync(dirname(path), constants.W_OK);
+    const deadline = Date.now() + LIST_LOCK_WAIT_MS;
+    for (;;) {
+        const claim = claimPath(`${path}.lock`, LIST_LOCK_STALE_MS);
+        if (claim !== null || Date.now() >= deadline)
+            return claim;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LIST_LOCK_POLL_MS);
+    }
+}
 /**
  * Run `body` as the only writer of the commit list at `path`: a session's spool or its pending file, each with a lock of its own.
  *
@@ -1612,11 +1649,7 @@ const LIST_LOCK_POLL_MS = 5;
 function withListLock(path, body) {
     let claim = null;
     try {
-        accessSync(dirname(path), constants.W_OK); // no lock can be made in a folder that refuses it: do not wait for one
-        const deadline = Date.now() + LIST_LOCK_WAIT_MS;
-        while ((claim = claimPath(`${path}.lock`, LIST_LOCK_STALE_MS)) === null && Date.now() < deadline) {
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LIST_LOCK_POLL_MS);
-        }
+        claim = claimList(path);
     }
     catch {
         // unlocked, as above
@@ -1838,8 +1871,9 @@ function insertSpooled(home, key, entries, seams) {
         if (interleaved || appended.length > 0) {
             const text = (raws) => raws.map((l) => `${l}\n`).join("");
             seams.beforeWrite?.();
+            // The whole file at once: a stop halfway would lose lines of hooks. In a folder where no file can be made that fails, and a line that would only be added at the end doesn't.
             if (interleaved)
-                writeFileSync(path, text(lines.map((l) => l.raw)), { mode: 0o600 });
+                writeFileAtomic(path, text(lines.map((l) => l.raw)), 0o600);
             else
                 appendFileSync(path, text(appended), { mode: 0o600 });
             seams.afterWrite?.();

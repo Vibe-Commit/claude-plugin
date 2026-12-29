@@ -18,7 +18,7 @@
  */
 import { Buffer } from "node:buffer";
 import { fill } from "./fill.js";
-import { AWS_SECRET_KEY_PATTERN, AZURE_KEY_PATTERN, CANONICAL_PATTERNS, CLI_PASSWORD_PATTERN, insideOneJsonString, JWT_PATTERN, KEY_CONTEXT_PATTERN } from "./patterns.js";
+import { AWS_SECRET_KEY_PATTERN, AZURE_KEY_PATTERN, CANONICAL_PATTERNS, CLI_PASSWORD_PATTERN, CREDIT_CARD_PATTERN, insideOneJsonString, JWT_PATTERN, KEY_CONTEXT_PATTERN, SSN_PATTERN } from "./patterns.js";
 /** How deep JSON inside a string is read, as on the server. */
 const MAX_NESTED_JSON_DEPTH = 4;
 // ---------------------------------------------------------------------------
@@ -54,6 +54,8 @@ function spansOf(source, pattern, options) {
             .map((m) => ({ start: m.index, end: m.index + m[0].length }));
     return options.json === true && pattern.jsonInsideString === true ? found.filter((m) => insideOneJsonString(source, m)) : found;
 }
+/** Is there a secret in this short text? For a name that can only be left out, because a changed one would be another name. The rules for numbers don't count: a name like `release/123-12-2026` fits them. Read as decoded text, as a name inside a record is: only then do the rules for a value behind a secret's name (`fix/api_key=…`) all look. */
+export const holdsSecret = (text) => CANONICAL_PATTERNS.some((pattern) => pattern !== CREDIT_CARD_PATTERN && pattern !== SSN_PATTERN && spansOf(text, pattern, { decoded: true }).length > 0);
 /** A text as the rules read it: the server's, with a token in the place of every secret found so far. */
 class Text {
     text;

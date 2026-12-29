@@ -46,7 +46,7 @@ import { onDisk } from "./packed_sessions.js";
 import { CAPTURE_NOT_APPROVED, credentialFingerprint } from "./post.js";
 import { sessionFileStem } from "./paths.js";
 import { promptBegins } from "./pending_bound.js";
-import { LockLostError, dialectIsolates, resolveTargets } from "./session_targets.js";
+import { CommitListBusyError, LockLostError, dialectIsolates, resolveTargets } from "./session_targets.js";
 import { fileState, gapsOf, loadSessionState } from "./state.js";
 import { gitToplevel } from "./project.js";
 import { isOwnRest, timesOf } from "./typed_prompts.js";
@@ -182,6 +182,9 @@ async function stepUnderLock(cfg, stem, lock, sealAtEnd) {
         outcome = await deliverOne(cfg, first, () => lock.refresh(), rememberHoles, read.firings.length === 1, sealAtEnd ? stem : null, closes);
     }
     catch (error) {
+        // It is had for milliseconds, so the same hook is replayed after a pause.
+        if (error instanceof CommitListBusyError)
+            return { kind: "later", elapsedMs: elapsed() };
         if (error instanceof LockLostError)
             return { kind: "lost" };
         // An uncaught throw is counted on the firing it happened on (not on the session), and its CLASS is kept: a message could carry a path.

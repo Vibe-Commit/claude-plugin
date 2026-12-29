@@ -151,7 +151,7 @@ export const LOCAL = {
     /** ⛔ No command: another try changes nothing. */
     neverReadable: (count) => `${count} earlier ${count === 1 ? "session" : "sessions"} can't be read: ${count === 1 ? "its file is" : "their files are"} gone, or VibeCommit can't use what's in ${count === 1 ? "it" : "them"}.`,
     readingStopped: (done, of, command) => `${done} of ${of} earlier sessions are read, and nothing is reading the rest. To go on: ${command}`,
-    readNowhere: (count) => `${count} ${count === 1 ? "session" : "sessions"} read that touched nothing you've chosen, so ${count === 1 ? "it isn't" : "they aren't"} kept`,
+    readNowhere: (count) => `${count} ${count === 1 ? "session" : "sessions"} read that ${count === 1 ? "belongs" : "belong"} to nothing you've chosen, so ${count === 1 ? "it isn't" : "they aren't"} kept`,
     readingFailed: (count, command) => `${count} earlier ${count === 1 ? "session" : "sessions"} couldn't be read. To try again: ${command}`,
     unreadable: (count) => `${count} ${count === 1 ? "session is" : "sessions are"} saved, but this version can't read ${count === 1 ? "it" : "them"} yet.`,
     fault: (fault) => `${FAULTS[fault]} Nothing can be saved until that's fixed. Commits wait for up to 14 days. A session waits in its agent's own file, so it's lost if the agent deletes the file first.`,

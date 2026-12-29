@@ -65,7 +65,7 @@ export const HELP = {
         // `-wal`/`-shm` journal files beside it, as any SQLite reader does, so the line claims only what is true.
         scan: "List the repositories coding agents have been used in on this machine. Uploads nothing and changes no setting.",
         // `D14`/`D15`. Offered by `connect` too. Asks first (default N) and says what it will not do.
-        backfill: "Upload earlier coding-agent sessions still on this machine, for the repositories you chose. Asks first in a terminal. They arrive without the commit links of commits they made.",
+        backfill: "Upload earlier coding-agent sessions still on this machine, for the repositories you chose. Asks first in a terminal. Some of the commits they made can be linked to them. For those, the commit's ID and the paths of the files it changed go up too.",
         status: "Show whether capture is on for this repo, or for this machine outside a repo, and when it last succeeded.",
         // 4.15 (T15): the approved help line, verbatim. The same sentence as `HELP.short.off`.
         off: "Stop capturing a repository: this one, or one you name.",
@@ -826,6 +826,7 @@ export const CONNECT = {
      * | the replaced commit's ID | `x-rewrites` | `D190`, NEW |
      * | the path of every file the commit changed | the body trailer (`commit_files.ts`), NOT a header | 0.10.0, NEW |
      * | when this machine observed each commit (the hook's own clock, integer ms; not the committer date) | `x-commits-at`, every agent but Cursor | commit-edge T6, NEW |
+     * | where in the transcript the commit was made, as the line it came after | `x-commits-pos`, for Cursor and for sessions from local mode that are uploaded later | commit-edge T7 |
      *
      * ⛔ **THE CHANGED-FILE LIST NOW LEAVES THE MACHINE (0.10.0, E8), SO IT IS HERE.** Until 0.9.0 this note said the opposite, and
      * rightly: `post_commit.ts` gathered the list and it stayed in the spool. From 0.10.0 `capSpool` also returns `files` and the
@@ -837,8 +838,8 @@ export const CONNECT = {
      *
      * ⛔ **BUT A TIME NOW LEAVES (commit-edge T6): `x-commits-at`**, the wall clock of the `post-commit` process, within seconds of the committer date. The
      * line above this paragraph's table says so; this sentence used to say no date left at all, which stopped being true. It goes beside each sha so the
-     * server can open the turn that made the commit, and it is NOT sent for a Cursor delivery (positions go there instead, `x-commits-pos`).
-     * gstack-shortcut(dec-d4317624): consent list omits x-commits-at / x-commits-pos (docs page discloses them), upgrade when an external user is onboarded or consentCommits is next edited
+     * server can open the turn that made the commit. For Cursor, and for a session from local mode that is uploaded later, the commit's place goes
+     * instead (`x-commits-pos`).
      *
      * ⚠ **`SpoolEntry.branch` and `delta.head.branch` are NOT the same noun.** The
      * per-commit one stays local; the repo's CURRENT branch goes out on every
@@ -871,7 +872,7 @@ export const CONNECT = {
      * truth. Repairing the scope where a skimmer meets it; the heading itself is a
      * bigger copy change than this task was scoped for.
      */
-    consentCommits: "Not only the transcript. Commits you make in this repository are uploaded too, whether or not a session is recording: the commit ID and its parents, when it was made, the ID of any agent session running when you committed, and the path of every file the commit changed, as git lists them. The scrubber does not run on those paths. A commit made while a session is recording also goes in that session's own commit record, with the branch name, the session it was linked to and how that link was made; a commit made with no session recording carries none of those. Each line a commit adds also goes as a short keyed hash, made on this machine with a key your account issues for this repository, so the server can match it with lines a session wrote; a line is measured after the spaces and tabs at its ends are trimmed, in Unicode characters (code points), and lines shorter than 10 or longer than 2,000 characters, or with fewer than 6 letters or digits, are not hashed; without a key from your account no line is hashed. A keyed hash of the checkout's folder path goes with a commit when you have a key, to tell checkouts apart; it cannot tell two machines with the same path apart, and a session that used more than one checkout of the repository sends none, so matching then falls back to your account, the file path and the line. A merge commit sends no paths, and a commit too large to send whole goes without its paths and line hashes. A commit in a shallow or partial clone sends no paths from this step and no line hashes, though a checkout hash may still go with it or with a merge. A recording session's own commit record still lists the paths its commits changed, except in a partial clone, where it lists none. If you amend, rebase, or squash with git reset, the ID of the commit you replaced goes with them — that commit may never have left this machine, and git will eventually delete it from here. A squash made with git reset also sends a hash of the combined change.",
+    consentCommits: "Not only the transcript. Commits you make in this repository are uploaded too, whether or not a session is recording: the commit ID and its parents, when it was made, the ID of any agent session running when you committed, and the path of every file the commit changed, as git lists them. The scrubber does not run on those paths. A commit made while a session is recording also goes in that session's own commit record, with the branch name (left out if the scrubber recognizes a secret in it), the session it was linked to, how that link was made, and sometimes the commit's place in the transcript; a commit made with no session recording carries none of those. Each line a commit adds also goes as a short keyed hash, made on this machine with a key your account issues for this repository, so the server can match it with lines a session wrote; a line is measured after the spaces and tabs at its ends are trimmed, in Unicode characters (code points), and lines shorter than 10 or longer than 2,000 characters, or with fewer than 6 letters or digits, are not hashed; without a key from your account no line is hashed. A keyed hash of the checkout's folder path goes with a commit when you have a key, to tell checkouts apart; it cannot tell two machines with the same path apart, and a session that used more than one checkout of the repository sends none, so matching then falls back to your account, the file path and the line. A merge commit sends no paths, and a commit too large to send whole goes without its paths and line hashes. A commit in a shallow or partial clone sends no paths from this step and no line hashes, though a checkout hash may still go with it or with a merge. A recording session's own commit record still lists the paths its commits changed, except in a partial clone, where it lists none. If you amend, rebase, or squash with git reset, the ID of the commit you replaced goes with them — that commit may never have left this machine, and git will eventually delete it from here. A squash made with git reset also sends a hash of the combined change.",
     /** §10.2's first labelled link. Points at `HELP.docsUrl` — one definition. */
     consentDocsLabel: "Read the full list:",
     /**
@@ -1328,7 +1329,12 @@ export const BACKFILL = {
     /** T7 (4.9): the offer inside `connect`. The standalone `vibecommit backfill` keeps its own words (`offerHeading`, `question`, `declined`). */
     offerHeadingOptional: "Optional: upload earlier sessions too",
     /** T7 (4.9): the note inside `connect`: it says that answering No changes nothing about capture. */
-    uploadNoteOptional: ["They upload one at a time, without the commit links of commits they made.", "Capture is already on; answering No changes nothing about that."],
+    uploadNoteOptional: [
+        "They upload one at a time. Some of the commits they made can be linked to",
+        "them. For those, the commit's ID and the paths of the files it changed go up",
+        "too.",
+        "Capture is already on; answering No changes nothing about that.",
+    ],
     questionOptional: (sessions) => sessions === 1 ? "Upload this earlier session too? [y/N] " : `Upload these ${sessions} earlier sessions too? [y/N] `,
     /** T7 (4.9, D-NOUPLOAD): a true decline inside `connect`. It replaces "Nothing was uploaded", which was false after a test capture. */
     declinedOptional: (backfill) => `Skipped. Earlier sessions stay on this machine; run ${backfill} any time to upload them.`,
@@ -1371,7 +1377,11 @@ export const BACKFILL = {
     recordUnreadableNote: (count) => count === 1
         ? "1 Pi session isn't uploaded: what VibeCommit keeps about it can't be read."
         : `${count} Pi sessions aren't uploaded: what VibeCommit keeps about them can't be read.`,
-    uploadNote: ["They upload one at a time, the same way new sessions do, without the", "commit links of commits they made."],
+    uploadNote: [
+        "They upload one at a time, the same way new sessions do. Some of the commits",
+        "they made can be linked to them. For those, the commit's ID and the paths of",
+        "the files it changed go up too.",
+    ],
     question: (sessions) => sessions === 1 ? "Upload this session now? [y/N] " : `Upload these ${sessions} sessions now? [y/N] `,
     /** A no. A completed consent flow (§13.7), not an error. */
     declined: (backfill) => `Nothing was uploaded. Run \`${backfill}\` any time.`,
@@ -1394,6 +1404,8 @@ export const BACKFILL = {
     /** The run line's label for the group: there is no repository to name. */
     parentLabel: "outside a repository",
     parentTouchedNothing: "touched nothing you chose",
+    /** Run in a chosen folder, but it named a repository: then the folder gets no copy. That one isn't chosen, or its permission hasn't arrived here yet. */
+    parentOtherRepository: "also worked in a repository, so it isn't kept under the folder",
     parentBusy: "another process was writing it",
     /** U5b: an earlier turn of the session was recorded but could not be sent yet, so the session is not closed over it. */
     replayStopped: "an earlier turn could not be sent yet",
