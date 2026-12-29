@@ -19,8 +19,9 @@ import { noteDisclosureShown } from "../commit_scope_notice.js";
 import { revokeRepoLocally } from "../grants_apply.js";
 import { dialectFor } from "../agents/registry.js";
 import { AGENT_NAMES } from "../copy/history_tools.js";
-import { AGENT_HOOKS, COMMANDS, COMMIT_HOOK, CONNECT, PICKER, SCAN, URLS } from "../copy/index.js";
-import { EMPTY_GRANTS, GrantsUnreadableError, grantsUnreadable, isCaptureAllowed, isAffirmative, normalizeOwner, normalizeSlug, ownerOfSlug, readAccountState, readGrants, readPendingOffer, revokeProject, slugGrantedHere, updateGrants, } from "../consent.js";
+import { AGENT_HOOKS, COMMANDS, COMMIT_HOOK, CONNECT, OFF, PICKER, SCAN, URLS } from "../copy/index.js";
+import { accountLacks, EMPTY_GRANTS, GrantsUnreadableError, grantsUnreadable, isCaptureAllowed, isAffirmative, normalizeOwner, normalizeSlug, ownerOfSlug, readAccountState, readGrants, readPendingOffer, revokeProject, slugGrantedHere, updateGrants, } from "../consent.js";
+import { isShellSafeToken } from "../args.js";
 import { loadCredential } from "../credential.js";
 import { credentialFingerprint } from "../post.js";
 import { excludeFolder, excludedFolders, folderStandingOf, grantFolder, grantedFolders } from "../folder_grants.js";
@@ -69,8 +70,14 @@ names = null) {
     const unasked = canAsk(ctx) ? null : startUnasked(options);
     const tools = toolsRun(ctx, options, deps);
     try {
-        const code = await connectPickerRun(ctx, options, deps, here, keys, g, names, unasked, tools);
-        return unasked === null ? toolsExit(code, tools) : endUnasked(ctx, unasked, true, code, tools);
+        const confirmed = { gone: () => [] };
+        const code = await connectPickerRun(ctx, options, deps, here, keys, g, names, unasked, tools, confirmed);
+        const exit = unasked === null ? toolsExit(code, tools) : endUnasked(ctx, unasked, true, code, tools);
+        // Asked after the last line, so that a choice taken back while the run was still printing is said too.
+        const gone = confirmed.gone();
+        if (gone.length > 0)
+            writeLines(ctx.stderr, ["", ...offAgainLines(ctx, gone)]);
+        return exit === EXIT.ok && gone.length > 0 ? EXIT.failure : exit;
     }
     finally {
         await settleG(ctx, deps, g, connectRerunOf(ctx, options));
@@ -191,7 +198,7 @@ function removalsEnding(facts) {
 }
 async function connectPickerRun(ctx, options, deps, here, keys, g, names, 
 /** Set where nobody can be asked: this run asks nothing, takes the narrowest choice, and keeps here what its last lines say. */
-unasked, tools) {
+unasked, tools, confirmed) {
     /** Print an ending's lines: stdout, then stderr. */
     const print = (out) => {
         writeLines(ctx.stdout, out.stdout);
@@ -239,8 +246,12 @@ unasked, tools) {
     // The first-sync line is said once per run: if this one prints it, the sync after the writes does not.
     let firstSyncSaid = false;
     let syncUnauthorized = false;
+    /** The start's sync, when it got no answer: what the account has now isn't known. */
+    let unheard = null;
     if (account !== null && credentialAtStart) {
         const first = await syncForVerb(ctx, false, account, { unasked: unasked !== null });
+        if (first.kind !== "ran" || first.result.kind !== "synced")
+            unheard = first;
         firstSyncSaid = first.kind === "ran" && first.disclosed === true;
         // (e), 4.4a: the first sync answered 401, so the credential is not accepted and Enter finishes setup through the credential path.
         syncUnauthorized = first.kind === "ran" && first.result.kind === "unauthorized";
@@ -258,9 +269,11 @@ unasked, tools) {
     const accountView = account !== null && credentialAtStart
         ? readAccountView(ctx.home, perClone.flatMap((clone) => (clone.slug === null ? [] : [clone.slug])), { kind: "skipped" })
         : null;
+    // ⛔ What the account has off is off here too, although it's on by this machine's own choices. It is shown and named as turned off, or nothing here could turn it on again.
+    const offThere = accountView === null ? [] : onHereOffThere(ctx.home, grants, perClone);
     const model = buildModel({
         repos: scanned.repos,
-        grants,
+        grants: { ...grants, excluded: [...grants.excluded, ...offThere] },
         perClone,
         notListed: pickerNotListedLines(scanned.notListed, connectCommandFor(ctx.env, ctx.selfPath)),
         sawNothing: sawNoSession(scanned.notListed, ctx.home),
@@ -287,13 +300,30 @@ unasked, tools) {
         if (choice.kind === "typed" && choice.why !== null)
             writeLines(ctx.stdout, switchLines(ctx, choice.why, rerun));
     }
+    const alreadyOn = [];
     let pick = names !== null
-        ? pickFromNames(ctx, model, names)
+        ? pickFromNames(ctx, model, names, alreadyOn)
         : unasked !== null
             ? pickUnasked(ctx, model, here, keys, unasked)
             : onlyRenews
                 ? { kind: "none" }
                 : await choose(ctx, options, deps, model, offerAccount, shown, finishes);
+    // What this run confirms as on: the names it found on already, and what it turns on itself.
+    const onAlready = namedChange(alreadyOn);
+    let turnedOn = [...onAlready.addOwners.map((owner) => `${owner}/`), ...onAlready.turnOn];
+    let change = NO_CHANGE;
+    confirmed.gone = () => {
+        const stillOn = [...turnedOnBy(ctx, model, onAlready), ...turnedOnBy(ctx, model, change)];
+        return turnedOn.filter((name) => !stillOn.includes(name));
+    };
+    // A name that is on here already: an account without a yes for it is told again, and so is one that didn't answer, because it may have it off.
+    const untoldNames = alreadyOn.filter(({ kind, key }) => kind !== "folder" && (unheard !== null || (accountView !== null && accountLacks(ctx.home, kind === "owner" ? `${key}/` : key))));
+    if (account !== null && untoldNames.length > 0) {
+        tellAgain(ctx, namedChange(untoldNames));
+        const told = unheard ?? (await syncForVerb(ctx, false, account, { quietFirst: true, unasked: unasked !== null }));
+        const note = accountNoteLines(ctx, told, rerun);
+        writeLines(ctx.stdout, note.length > 0 ? note : wrap(PICKER.onInAccountNow(untoldNames.map(({ token }) => token).join(", "), untoldNames.length), 2));
+    }
     /** The grant block's heading and the repos `g` named, when the list is the account's own. */
     let accountList = null;
     if (pick.kind === "account" && account !== null) {
@@ -353,6 +383,8 @@ unasked, tools) {
     // before the offer, leaves its keys in `pending_offer` with complete hooks; the run that reaches here must offer them, not say "No changes".
     const owedOffer = pendingStillGranted(ctx, model, readPendingOffer(ctx.home));
     if (finishing && !finishes && !toolsToDo(ctx, tools) && (owedOffer.length === 0 || unasked !== null) && !hereHookMissing(setup, here) && !faultyFile) {
+        if (confirmed.gone().length > 0)
+            return EXIT.ok; // `connectPicker` says it, and ends with 1
         // Nothing to do, and the lines this run ends on say what was found. An offer it owes is the person's to take, with `backfill`.
         if (unasked !== null && machineCapture(ctx.home).kind !== "on")
             return EXIT.ok;
@@ -367,7 +399,6 @@ unasked, tools) {
     }
     // The ops the account is to hear about go into the SAME write as the grants (a yes only: a finish adds nothing).
     const queueOps = !finishing && account !== null && accountList === null;
-    let change = NO_CHANGE;
     /** CEO-12 / ENG-4: the test capture's pinned transcript, set before the grant block when this repo is among this run's additions. */
     let pinned = null;
     if (pick.kind === "change" && !isNoChange(pick.change)) {
@@ -452,6 +483,7 @@ unasked, tools) {
             // Raced with an edit of `grants.json` since the check above. Nothing was written. (No `g.end`: the `finally` revokes a held one.)
             return end(connectEnding({ kind: "grantsUnreadable", colour: ctx.colour, connectCommand: rerun }));
         }
+        turnedOn = [...turnedOn, ...turnedOnBy(ctx, model, change)];
         if (!hasAdditions(change)) {
             const stoppedFolders = (change.stopFolders ?? []).length > 0;
             const stoppedRepos = change.stopOwners.length + change.stopRepos.length + change.stopClones.length > 0;
@@ -617,13 +649,14 @@ unasked, tools) {
     // ⛔ Codex rvprb3 F3 (P6 ruling): the account-sync notes print whether or not the block does. Inside the block they sit where they always
     // did (byte-identical output); with no block they print alone at the same point. One copy of the note lines, built once here.
     const untold = accountNoteLines(ctx, accountSync, rerun);
+    const gone = confirmed.gone();
     if (machineCapture(ctx.home).kind === "on") {
         // ⛔ #6: a joined repo's clone (its hooks were just installed above) counts: "no clone of it is here yet" would be false.
         // ⛔ Codex rvprb3 F5: "No clone of it is here yet" only when no clone here exists. A clone here that this change adds and the deny lists refuse
         // is a clone that exists, so the block keeps its names and drops that one sentence.
         // W8 (prb3 F5 follow-up): "here" in that sentence is this MACHINE, so a denied clone anywhere the scan found counts, not only the cwd's.
         const deniedHere = addedCloneDenied(ctx.home, here, scanned.repos, change, g.snapshot?.excluded ?? []);
-        captureOnBlock(ctx, model, change, clones.length + joinedClones.length === 0, joined, untold, working, deniedHere);
+        captureOnBlock(ctx, model, change, clones.length + joinedClones.length === 0, joined, untold, working, deniedHere, gone);
     }
     else if (untold.length > 0) {
         writeLines(ctx.stdout, ["", ...untold]);
@@ -880,12 +913,34 @@ export function pickUnasked(ctx, model, here, keys, run) {
 function reposByOwner(model) {
     return new Map(model.owners.map((group) => [normalizeOwner(group.owner), group.repos.length]));
 }
+/** The repositories that this machine's own choices have on and the account, as last heard, has off. */
+function onHereOffThere(home, grants, perClone) {
+    const clones = new Set(perClone.flatMap(({ slug }) => (slug === null ? [] : [normalizeSlug(slug)])));
+    const off = lastAccountState(home)?.excluded ?? [];
+    return off.filter((slug) => !grants.excluded.includes(slug) && (grants.repos.includes(slug) || clones.has(slug) || grants.owners.includes(ownerOfSlug(slug))));
+}
+/** Names that `connect` got, as the choice they stand for. A folder isn't one the account hears of. */
+function namedChange(names) {
+    const keys = (kind) => names.filter((name) => name.kind === kind).map(({ key }) => key);
+    return { ...NO_CHANGE, addOwners: keys("owner"), turnOn: keys("repo") };
+}
+/** The word for names that are on here already, queued for the account's next sync. It takes the same word twice without a change. */
+function tellAgain(ctx, change) {
+    if (change.addOwners.length + change.turnOn.length === 0)
+        return;
+    const isKnown = ownerIsKnown(ctx.home, change);
+    updateGrants(ctx.home, (g) => ({ ...g, pending: mergePending(g.pending, changeOps(change, (slug) => g.owners.includes(ownerOfSlug(slug)) && isKnown(slug)), ctx.now()) }));
+}
+/** An account that has never heard of the owner gets the repository by its own name: lifting its "off" alone would leave it without a yes. */
+function ownerIsKnown(home, change) {
+    return (slug) => change.addOwners.includes(ownerOfSlug(slug)) || !accountLacks(home, `${ownerOfSlug(slug)}/`);
+}
 /**
  * CR-PRB T12 (4.11): the names as a change, with no checklist. An owner, or a repo, that is already on is reported (`<name> is
  * already on.`) and skipped while the rest proceed. A turned-off repo is turned back on. A name with no clone here is accepted and
  * flagged in the grant block. Nothing new gives `none`, so the run ends as Enter does (or finishes setup, 4.4a).
  */
-export function pickFromNames(ctx, model, names) {
+export function pickFromNames(ctx, model, names, already = []) {
     const read = readGrants(ctx.home);
     const grants = read.kind === "ok" ? read.grants : EMPTY_GRANTS;
     const cloneSlugs = new Set(model.onNow.filter((r) => r.kind === "clone").map((r) => r.key));
@@ -897,17 +952,16 @@ export function pickFromNames(ctx, model, names) {
     const turnOn = new Set();
     const addFolders = new Set();
     const noClone = new Set();
-    const alreadyOn = [];
     for (const name of names) {
         if (name.kind === "folder") {
             if (folderStandingOf(ctx.home, name.key) === "granted")
-                alreadyOn.push(name.token);
+                already.push(name);
             else
                 addFolders.add(name.key);
         }
         else if (name.kind === "owner") {
             if (grants.owners.includes(name.key) || model.onNow.some((r) => r.kind === "owner" && r.key === name.key)) {
-                alreadyOn.push(name.token);
+                already.push(name);
                 continue;
             }
             addOwners.add(name.key);
@@ -918,7 +972,7 @@ export function pickFromNames(ctx, model, names) {
             turnOn.add(name.key);
         }
         else if (grants.repos.includes(name.key) || cloneSlugs.has(name.key) || grants.owners.includes(ownerOfSlug(name.key))) {
-            alreadyOn.push(name.token);
+            already.push(name);
         }
         else {
             addRepos.add(name.key);
@@ -926,8 +980,8 @@ export function pickFromNames(ctx, model, names) {
                 noClone.add(name.key);
         }
     }
-    if (alreadyOn.length > 0)
-        writeLines(ctx.stdout, alreadyOn.map((token) => `  ${PICKER.namedAlreadyOn(token)}`));
+    if (already.length > 0)
+        writeLines(ctx.stdout, already.map(({ token }) => `  ${PICKER.namedAlreadyOn(token)}`));
     const change = {
         addOwners: [...addOwners],
         addRepos: [...addRepos].filter((slug) => ![...addOwners].includes(ownerOfSlug(slug))),
@@ -1066,6 +1120,7 @@ export function applyChange(ctx, model, change, queueOps) {
     // kill cannot leave a grant the next run does not know to offer. A run with no additions passes no patch and keeps the key.
     const additions = additionEntries(change);
     const patch = additions.length > 0 ? () => ({ pending_offer: [...readPendingOffer(ctx.home), ...additions] }) : undefined;
+    const isKnown = ownerIsKnown(ctx.home, change);
     updateGrants(ctx.home, (g) => {
         const owners = [...new Set([...g.owners.filter((o) => !change.stopOwners.includes(o)), ...change.addOwners])];
         const covered = (slug) => owners.includes(ownerOfSlug(slug));
@@ -1087,7 +1142,7 @@ export function applyChange(ctx, model, change, queueOps) {
             ],
             refused: g.refused,
             // Slice 2: what the account is to hear, queued in the same write (the last word on each axis wins: `mergePending`).
-            pending: queueOps ? mergePending(g.pending, changeOps(change, covered), ctx.now()) : g.pending,
+            pending: queueOps ? mergePending(g.pending, changeOps(change, (slug) => covered(slug) && isKnown(slug)), ctx.now()) : g.pending,
             synced_at: g.synced_at,
         };
     }, patch);
@@ -1160,6 +1215,16 @@ export function onSlugs(ctx, model, change) {
     return (slug) => !grants.excluded.includes(slug) &&
         (grants.owners.includes(ownerOfSlug(slug)) || grants.repos.includes(slug) || kept.has(slug));
 }
+/** What this change turned on, as far as it is on at this moment: owners as `owner/`, and repositories. Asked right after the change, and again at the end for what is left of it. */
+export function turnedOnBy(ctx, model, change) {
+    const read = readGrants(ctx.home);
+    const on = onSlugs(ctx, model, change);
+    return [...change.addOwners.filter((owner) => read.kind === "ok" && read.grants.owners.includes(owner)).map((owner) => `${owner}/`), ...[...change.addRepos, ...change.turnOn].filter((slug) => on(slug))];
+}
+/** What another command has turned off since. */
+export function offAgainLines(ctx, gone) {
+    return [...wrap(PICKER.offAgain(gone.map((name) => terminalSafe(name)).join(", "), gone.length), 2), ...wrap(OFF.wayBack(channelCommand(ctx.env, ctx.selfPath, `${COMMANDS.connect} ${gone.filter(isShellSafeToken).join(" ")}`)), 2)];
+}
 /** `~/code/x   core.hooksPath is set` — one exception row, the path cut from the left to leave the reason room (§13.4). */
 function exceptionRow(ctx, path, reason) {
     const room = 80 - 4 - 3 - reason.length;
@@ -1223,7 +1288,9 @@ untold = [],
 /** T8 (4.2, DX-13): the agents set up this run. The proof names only these; with none, there is no proof sentence. */
 working = [], 
 /** Codex rvprb3 F5: a clone here that this change adds is refused by the deny lists, so it exists: no "No clone of it is here yet". */
-cloneDenied = false) {
+cloneDenied = false, 
+/** What this run turned on and another command has turned off since. */
+gone = []) {
     // What is on NOW, read back from disk after the write: the same counts `status` and `auth` give.
     const summary = machineSummary(machineCapture(ctx.home));
     if (noClones) {
@@ -1233,12 +1300,12 @@ cloneDenied = false) {
             ...change.addRepos,
             ...change.turnOn,
             ...joined,
-        ];
+        ].filter((name) => !gone.includes(name));
         writeLines(ctx.stdout, [
             "",
             ...renderErrorBlock({
                 kind: "ok",
-                what: PICKER.onNewLaptop(names.length <= 3 ? names.join(", ") : summary),
+                what: PICKER.onNewLaptop(names.length > 0 && names.length <= 3 ? names.join(", ") : summary),
                 why: cloneDenied ? [] : [PICKER.onNewLaptopProof],
             }, ctx.colour),
             ...untold,

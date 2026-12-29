@@ -23,7 +23,7 @@ const readJson = (path) => {
 };
 const record = (value) => (value !== null && typeof value === "object" && !Array.isArray(value) ? value : {});
 /** The `index.js` this path starts, when it is a copy of this client. */
-function clientAt(path) {
+export function clientAt(path) {
     try {
         const real = realpathSync(path);
         const root = dirname(dirname(real));

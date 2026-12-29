@@ -9,6 +9,7 @@
  */
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
+import { wrap } from "./term.js";
 /** A person is typing into this command, so it may ask. */
 export function canAsk(ctx) {
     return ctx.stdinIsTty;
@@ -34,6 +35,11 @@ export async function askLine(input, output, question, terminal) {
     finally {
         rl.close();
     }
+}
+/** A line for a person who watches a command wait for longer than a second. An agent or a script gets nothing: it would read it as an error. */
+export function sayWait(text) {
+    if (process.stderr.isTTY === true)
+        process.stderr.write(`${wrap(text, 2).join("\n")}\n`);
 }
 /**
  * The streams a command gets. Only a person whose output is redirected needs anything special: they can type and cannot see. Everything

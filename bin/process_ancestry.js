@@ -7,7 +7,7 @@
  *
  * ⛔ **IT RUNS INSIDE `git commit`, SO IT IS BOUNDED ON EVERY AXIS, AND ANY BOUND HIT IS `null`, NEVER A GUESS** (`post_commit.ts` never throws, prints nothing, uses no network):
  *   - at most `ANCESTRY_MAX_DEPTH` ancestors (an agent further away than that is not "the agent that ran this commit");
- *   - at most `ANCESTRY_MAX_MS` of wall clock for the WHOLE walk (the one `ps` spawn carries what is left as its own timeout; `/proc` reads check the deadline per hop);
+ *   - at most `ANCESTRY_MAX_MS` of wall clock for the WHOLE walk, more only for a command (`command_ancestry.ts`) (the one `ps` spawn carries what is left as its own timeout; `/proc` reads check the deadline per hop);
  *   - at most `ANCESTRY_MAX_BYTES` of listing (`ps` on macOS prints every process; its `maxBuffer` is this bound).
  * macOS: ONE `ps -A -o pid=,ppid=,comm=` spawn, parsed in memory. Linux: `/proc/<pid>/stat` for the parent and `/proc/<pid>/exe` for the name (the `stat` name when the
  * link is unreadable). Any other platform: `null`.
@@ -32,7 +32,7 @@ export function readAncestors(seams = {}) {
     try {
         const platform = seams.platform ?? process.platform;
         const now = seams.now ?? Date.now;
-        const deadline = now() + ANCESTRY_MAX_MS;
+        const deadline = now() + (seams.maxMs ?? ANCESTRY_MAX_MS);
         const start = seams.ppid ?? process.ppid;
         if (!Number.isSafeInteger(start) || start <= 0)
             return null;

@@ -18,9 +18,9 @@ import { setUpCommandFor } from "../install.js";
 import { authorizedAccessToken, rotateUnderLock } from "../oauth/authorized.js";
 import { CLIENT_VERSION } from "../version.js";
 import { agentKind } from "./agent_kind.js";
-import { CALLER_SESSION_ARG } from "../hooks/stamp.js";
+import { CALLER_SESSION_ARG, SAVE_TOOL } from "../hooks/stamp.js";
 import { callerSession } from "./caller_session.js";
-import { scrubbedSave } from "./scrub_save.js";
+import { asksForSecretPath, scrubbedArguments, scrubbedTool } from "./scrub_call.js";
 import { askServer } from "./server_request.js";
 import { PACKAGED_INSTRUCTIONS, PACKAGED_TOOLS } from "./tool_list.js";
 /** Every version whose handshake and tool messages are the ones below, newest first. An agent that asks for another is offered the newest. */
@@ -155,12 +155,14 @@ export function createBridge(deps) {
             const asked = withCallerSession(agent, name, given.arguments ?? {});
             let sent;
             try {
-                sent = scrubbedSave(name, asked);
+                if (asksForSecretPath(name, asked))
+                    return reply({ content: [{ type: "text", text: MCP.secretPath }] });
+                sent = scrubbedArguments(name, asked);
             }
             catch {
-                return reply(toolError(MCP.saveUnread));
+                return reply(toolError(name === SAVE_TOOL ? MCP.saveUnread : MCP.questionUnread));
             }
-            const call = () => ask(endpoint, { method: "tools/call", name, arguments: sent, sessionId }, AbortSignal.any([cancel.signal, late]));
+            const call = () => ask(endpoint, { method: "tools/call", name: scrubbedTool(name), arguments: sent, sessionId }, AbortSignal.any([cancel.signal, late]));
             let answer = await call();
             let note = null;
             const shown = name === RESUME_TOOL && answer.kind === "result" && isObject(sent) && sent.cursor === undefined ? sessionShown(answer.result) : undefined;

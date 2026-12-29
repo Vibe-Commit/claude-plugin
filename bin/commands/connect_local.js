@@ -43,7 +43,7 @@ import { uploadIdentity } from "../upload_account.js";
 import { uploaderView } from "../uploader_view.js";
 import { applyTools, chooseTools, toolsExit, toolsLeftOut, unaskedToolsLines } from "./agent_tools.js";
 import { agentHookBeat, atHome, cancelled, connect, connectRerunOf, grantsUnreadableBlock, HERE, installOneCommitHook, readNames, setupBeatStart, toolsRun } from "./connect.js";
-import { applyChange, choose, installCommitHooksForReport, onSlugs, pickFromNames, pickUnasked } from "./connect_picker.js";
+import { applyChange, choose, installCommitHooksForReport, offAgainLines, onSlugs, pickFromNames, pickUnasked, turnedOnBy } from "./connect_picker.js";
 import { writeLines } from "./context.js";
 import { waitingLines } from "./off_local.js";
 import { leftToRead, startAndSay } from "./read_old_sessions.js";
@@ -389,6 +389,7 @@ async function chooseHere(ctx, options, deps, names) {
     const change = pick.kind === "change" ? pick.change : NO_CHANGE;
     if (!isNoChange(change))
         applyChange(ctx, model, change, false);
+    const turnedOn = turnedOnBy(ctx, model, change);
     const stillOff = await turnOnInPackage(ctx);
     if (tools !== null && !(await chooseTools(ctx, tools, (options.names ?? []).length > 0 && setUp ? "no" : "yes")))
         return { code: cancelled(ctx), scanned: null };
@@ -401,13 +402,17 @@ async function chooseHere(ctx, options, deps, names) {
     await applyTools(ctx, tools);
     if (stillOff.length > 0)
         return { code: refuse(ctx, "LOCAL_PACKAGE_UNUSABLE", LOCAL.stillOffWhat(terminalSafe(stillOff.join(", "))), [LOCAL.stillOffWhy], [LOCAL.turnOnCommand(stillOff.filter(isShellSafeToken))]), scanned: null };
+    const stillOn = turnedOnBy(ctx, model, change);
+    const gone = turnedOn.filter((name) => !stillOn.includes(name));
+    if (gone.length > 0)
+        writeLines(ctx.stderr, ["", ...offAgainLines(ctx, gone)]);
     writeLines(ctx.stdout, ["", ...stateLines(ctx)]);
     if (unasked !== null)
         writeLines(ctx.stdout, [...unaskedLines(ctx, unasked), ...(tools === null ? [] : unaskedToolsLines(ctx, tools))]);
     const without = tools === null || unasked === null ? null : toolsLeftOut(ctx, tools);
     if (without !== null)
         writeLines(ctx.stdout, ["", ...wrap(without, 2)]);
-    return { code: toolsExit(EXIT.ok, tools), scanned };
+    return { code: toolsExit(gone.length > 0 ? EXIT.failure : EXIT.ok, tools), scanned };
 }
 /** What is recorded now, and what to do next. */
 function stateLines(ctx) {

@@ -59,11 +59,21 @@ async function answerLocally(home, url, init, ask) {
         const left = oldSessionsLeft(home);
         return left === null ? request : { ...request, headers: { ...request.headers, [LEFT_HEADER]: left } };
     };
-    const answer = await ask(home, question(), signal);
+    const { savesNow, whenSaved } = await import("./saves_now.js");
+    const saves = savesNow(home, process.env);
+    let answer = await ask(home, question(), signal);
+    // The answer that is there stands when a second can't be had.
+    const again = async () => await ask(home, question(), signal).catch(() => answer);
     const first = answer.headers["x-read-first"];
-    // The first answer stands when the second can't be had.
-    return asResponse(first !== undefined && (await readFirst(home, process.env, first)) ? await ask(home, question(), signal).catch(() => answer) : answer);
+    if (first !== undefined && (await readFirst(home, process.env, first)))
+        answer = await again();
+    // ⛔ A session that has just ended isn't in the package yet, and of its commits the answer would say that no session made them.
+    if (NO_SESSION.test(Buffer.from(answer.body).toString("latin1")) && (await whenSaved(home, process.env, saves)))
+        answer = await again();
+    return asResponse(answer);
 }
+/** What the package says of a commit it knows no session for, in the text of its answer. */
+const NO_SESSION = /\bno_session\b/;
 function asResponse(answer) {
     return new Response(answer.status === 204 || answer.status === 304 ? null : new Uint8Array(answer.body), { status: answer.status, headers: { ...answer.headers } });
 }

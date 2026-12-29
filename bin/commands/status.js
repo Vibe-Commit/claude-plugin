@@ -32,7 +32,7 @@ import { renderVerbHelp } from "../verb_help.js";
 import { shownToken } from "../args.js";
 import { authCommandFor, channelCommand } from "../install.js";
 import { credentialFingerprint, ingestUrl } from "../post.js";
-import { GrantsUnreadableError, excludeSlug, grantsUnreadable, isCaptureAllowed, isLocalSlug, normalizeSlug, ownerOfSlug, readAccountState, slugGrantedHere, readAllowList, readGrants, revokeProject, } from "../consent.js";
+import { GrantsUnreadableError, excludeSlug, grantsUnreadable, isCaptureAllowed, isLocalSlug, normalizeSlug, ownerOfSlug, readAccountState, slugGrantedHere, readAllowList, readGrants, revokeProject, onHereOnly, } from "../consent.js";
 import { excludeFolder, isFolderGranted } from "../folder_grants.js";
 import { mergePending } from "../grants_sync.js";
 import { fetchCaptureRoute } from "../capture_route.js";
@@ -211,6 +211,7 @@ local = null) {
     const stuckSpoolLines = stuckSpoolLinesForRepo(ctx.home, projectKey, nowMs);
     const receipt = lastReceiptForRepo(ctx.home, projectKey);
     const load = loadCredential({ env: ctx.env, home: ctx.home });
+    const hereOnly = on && local === null && load.kind === "ok" && onHereOnly(ctx.home, resolveRepoSlug(projectKey));
     // `11A`: a standing 401 stop for THE CREDENTIAL IN USE. Keyed on its fingerprint like the stop
     // itself, so a reconnect clears it with nothing to reset — which is how the user sees the fix worked.
     const fingerprint = load.kind === "ok" ? credentialFingerprint(load.credential) : null;
@@ -222,6 +223,7 @@ local = null) {
     const endsText = endsAt === null ? null : endDateText(endsAt);
     const kind = !unfinished &&
         on &&
+        !hereOnly &&
         stopped === null &&
         endsText === null &&
         writtenOff.gaps === 0 &&
@@ -248,7 +250,10 @@ local = null) {
     ];
     // T51b: the destination sentence, only for a repo that is on (an Off switch prints none). A 401 says nothing here: the credential's
     // own screen owns it. Anything else that did not answer says so, and never guesses a reason.
-    if (on && route !== null && route.kind !== "unauthorized") {
+    if (hereOnly) {
+        lines.push(...wrap(STATUS.onHereOnly(channelCommand(ctx.env, ctx.selfPath, `${COMMANDS.connect} ${normalizeSlug(resolveRepoSlug(projectKey))}`)), ROW_INDENT));
+    }
+    else if (on && route !== null && route.kind !== "unauthorized") {
         lines.push(...wrap(route.kind === "ok" ? STATUS.routeLine(route.reason, route.orgName, route.ownerName) : STATUS.routeUnavailable, ROW_INDENT));
     }
     // Question 2: the last successful send FOR THIS REPO. `status` has no
@@ -622,9 +627,9 @@ function offLocal(ctx, argv, checkName) {
     //
     // Slice 2: a repo the ACCOUNT has turned off is not "on" here either (`account.excluded` denies), yet the user running `off`
     // in it is asking for it to be off on THIS machine too, so that is recorded as well.
-    const accountWasOff = readAccountState(ctx.home).account?.excluded.includes(slug) === true;
+    const accountWasOff = accountHasOff(ctx, slug);
     let recorded = false;
-    if (wasOn || accountWasOff || grantsUnreadable(ctx.home)) {
+    if (wasOn || accountWasOff || offHereWithAccount(ctx, slug) || grantsUnreadable(ctx.home)) {
         try {
             changed = excludeSlug(ctx.home, slug, tellOff(ctx, slug)) || changed;
             recorded = true;
@@ -672,11 +677,21 @@ function refuseSeveralNames(ctx, names, checkName) {
         fixes: [channelCommand(ctx.env, ctx.selfPath, fix)],
     });
 }
+/** Off in the account as far as this machine knows: from its last list, or from an upload the account refused since then. */
+function accountHasOff(ctx, slug) {
+    const state = readAccountState(ctx.home);
+    return state.account?.excluded.includes(slug) === true || state.refused.includes(slug);
+}
 /** The word for the account, when there is one to tell. It waits in the file, so a sync that can't happen (offline, a first sync waiting for a terminal) loses nothing. */
 function tellOff(ctx, slug) {
     if (loadCredential({ env: ctx.env, home: ctx.home }).kind === "absent")
         return undefined;
     return (pending) => mergePending(pending, [{ op: "exclude", kind: "repo", value: slug }], ctx.now());
+}
+/** Turned off on this machine before, and there is an account that may still have it on: it is told again. Local mode has none. */
+function offHereWithAccount(ctx, slug) {
+    const read = readGrants(ctx.home);
+    return read.kind === "ok" && read.grants.excluded.includes(slug) && modeAt(ctx.home) !== "local" && loadCredential({ env: ctx.env, home: ctx.home }).kind !== "absent";
 }
 /** One name: a refused one names the token and offers its fix target; an accepted repository is turned off by slug. `offVerb` takes an owner. */
 function offNamed(ctx, token, checkName) {
@@ -693,11 +708,11 @@ function offNamed(ctx, token, checkName) {
     }
     const slug = check.key;
     const matched = clonesOfSlug(ctx.home, slug);
-    const accountWasOff = readAccountState(ctx.home).account?.excluded.includes(slug) === true;
+    const accountWasOff = accountHasOff(ctx, slug);
     // "On" is decided before anything is written: a clone whose consent names the repository, or the grants. Nothing on: nothing to undo.
     const wasOn = matched.length > 0 || slugGrantedHere(ctx.home, slug);
     // The same condition as the in-repo path (an unreadable file may hold exclusions we cannot see, so it is not "not on").
-    if (!wasOn && !accountWasOff && !grantsUnreadable(ctx.home)) {
+    if (!wasOn && !accountWasOff && !offHereWithAccount(ctx, slug) && !grantsUnreadable(ctx.home)) {
         writeLines(ctx.stdout, wrap(OFF.nameNotOn(slug), 2));
         return { kind: "exit", code: EXIT.ok };
     }
@@ -769,12 +784,16 @@ async function offOwner(ctx, owner, deps) {
     const now = readGrants(ctx.home);
     const owed = now.kind === "ok" && now.grants.pending.some(({ kind, value }) => kind === "owner" && value === owner);
     const sync = tells ? await syncForVerb(ctx, false, deps) : null;
+    // Asked also when it was off here already: it is on now only if another command turned it on since.
+    const again = onAgain(ctx, name);
+    if (again !== null)
+        return again;
     // Local mode has no account and no other computers.
     const here = modeAt(ctx.home) === "local";
     const synced = sync?.kind === "ran" && sync.result.kind === "synced";
-    const lines = wrap(!wasOn && !owed ? OFF.nameNotOn(name) : synced && !here ? OFF.doneSlugAccount(name) : wasOn ? OFF.doneSlug(name) : OFF.nameNotOn(name), 2);
+    const lines = wrap(!wasOn && !owed ? OFF.nameNotOn(name) : synced && !here ? OFF.doneOwnerAccount(name) : wasOn ? OFF.doneSlug(name) : OFF.nameNotOn(name), 2);
     if (!here && sync !== null && !synced && owed)
-        lines.push(...notSentLines(ctx, sync));
+        lines.push(...notSentLines(ctx, sync, "owner"));
     const capture = machineCapture(ctx.home);
     const still = capture.kind === "on" ? capture.repoEntries.flatMap(({ slug }) => (slug !== null && ownerOfSlug(normalizeSlug(slug)) === owner ? [normalizeSlug(slug)] : [])) : [];
     // Repositories of this owner that stay on by name keep their waiting records and keys.
@@ -786,14 +805,27 @@ async function offOwner(ctx, owner, deps) {
     writeLines(ctx.stdout, lines);
     return EXIT.ok;
 }
+/** Another command turned it on after this one had turned it off. ⛔ Then nothing may say that it's off. Null: it still is. */
+function onAgain(ctx, name) {
+    const read = readGrants(ctx.home);
+    if (read.kind !== "ok" || (name.endsWith("/") ? !read.grants.owners.includes(name.slice(0, -1)) : read.grants.excluded.includes(name)))
+        return null;
+    writeLines(ctx.stderr, [...wrap(OFF.onAgain(name), 2), ...wrap(OFF.offOnceMore(channelCommand(ctx.env, ctx.selfPath, OFF.offCommand(name))), 2)]);
+    return EXIT.failure;
+}
 /**
  * The account was not told. "It will retry" is true only of a write that could not be sent or was not attempted; a 400, a 401, a body over
  * the cap or an unreadable `grants.json` stops it ("0.8.0 truth fixes" F5), and the sentence must not promise a retry that will fail the
  * same way. R2-1: then say WHY, as `connect` does. An over-cap body or an unreadable file has no reason line of its own.
  */
-function notSentLines(ctx, sync) {
+function notSentLines(ctx, sync, about = "repository") {
     const stopped = sync.kind === "ran" && ["rejected", "unauthorized", "too-large", "unreadable"].includes(sync.result.kind);
-    return [...wrap(stopped ? OFF.notSentStopped : OFF.notSentYet, 2), ...(stopped && sync.kind === "ran" ? (stoppedSyncReason(ctx, sync.result) ?? []) : [])];
+    const said = {
+        repository: stopped ? OFF.notSentStopped : OFF.notSentYet,
+        repeated: stopped ? OFF.repeatNotSentStopped : OFF.repeatNotSentYet,
+        owner: stopped ? OFF.ownerNotSentStopped : OFF.ownerNotSentYet,
+    }[about];
+    return [...wrap(said, 2), ...(stopped && sync.kind === "ran" ? (stoppedSyncReason(ctx, sync.result) ?? []) : [])];
 }
 /**
  * The real `off` (slice 2, S4, brief §2 and §5): the local turn-off first, then — on a machine that has a credential — the
@@ -817,6 +849,9 @@ export async function offVerb(ctx, argv, deps) {
         return EXIT.ok;
     }
     const sync = await syncForVerb(ctx, false, deps);
+    const again = recorded ? onAgain(ctx, slug) : null;
+    if (again !== null)
+        return again;
     // Local mode has no account and no other computers.
     if (modeAt(ctx.home) === "local") {
         writeLines(ctx.stdout, [...wrap(localWords(local), 2), ...wrap(OFF.note, 2), ...wayBackLines(ctx, slug)]);
@@ -824,8 +859,13 @@ export async function offVerb(ctx, argv, deps) {
     }
     const synced = sync.kind === "ran" && sync.result.kind === "synced" ? sync.result : null;
     const lines = [];
+    // It was off here already, and the account is told once more.
+    const repeated = recorded && !changed && !accountWasOff;
     if (named && accountWasOff) {
         lines.push(...wrap(OFF.nameAlreadyOffAccount(slug), 2));
+    }
+    else if (repeated) {
+        lines.push(...wrap(synced !== null ? OFF.alreadyOffTold(slug) : OFF.alreadyOffHere(slug), 2));
     }
     else if (!changed) {
         lines.push(...wrap(OFF.alreadyOff, 2));
@@ -840,7 +880,7 @@ export async function offVerb(ctx, argv, deps) {
         lines.push(...wrap(OFF.unsyncedOthers(synced.unsyncedMachines), 2));
     }
     if (synced === null && recorded)
-        lines.push(...notSentLines(ctx, sync));
+        lines.push(...notSentLines(ctx, sync, repeated ? "repeated" : "repository"));
     lines.push(...wrap(OFF.note, 2));
     lines.push(...wayBackLines(ctx, slug));
     writeLines(ctx.stdout, lines);

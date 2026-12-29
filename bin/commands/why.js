@@ -34,6 +34,7 @@ import { renderVerbHelp } from "../verb_help.js";
 import { EXIT } from "../exit.js";
 import { diffOfFile, gitProbe, isShallowClone, resolveRepoSlug } from "../git.js";
 import { emitJson } from "../json.js";
+import { asksForSecretPath } from "../mcp/scrub_call.js";
 import { mcpUrl } from "../oauth/discovery.js";
 import { terminalSafe } from "../printable.js";
 import { readWithSession } from "../oauth/signin.js";
@@ -624,6 +625,14 @@ export async function why(ctx, argv, deps = {}) {
             emitJson(ctx.stdout, "why", "uncommitted", { target: { path: local.path, lines, side: "working_tree" }, page: null });
         else
             writeLines(ctx.stdout, [...wrap(WHY.uncommittedWhat, BODY), ...wrap(WHY.uncommittedFix, BODY)]);
+        return EXIT.empty;
+    }
+    if (asksForSecretPath("explain_code", { path: local.path })) {
+        // ⛔ The path is said nowhere, not in the document either.
+        if (json)
+            emitJson(ctx.stdout, "why", "secret_path", { target: { path: null, lines, side: local.side }, page: null });
+        else
+            writeLines(ctx.stdout, wrap(WHY.secretPath, BODY));
         return EXIT.empty;
     }
     const endpoint = mcpUrl(ctx.env);

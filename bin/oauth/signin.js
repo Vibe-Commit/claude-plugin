@@ -22,6 +22,7 @@ import { listenForCallback } from "./loopback.js";
 import { authorizedAccessToken, rotateUnderLock } from "./authorized.js";
 import { generatePkce, generateState } from "./pkce.js";
 import { mintUrl, requestMint } from "./mint.js";
+import { scrubbedArguments } from "../mcp/scrub_call.js";
 import { callTool } from "./read.js";
 import { beginSignIn, saveSignIn } from "./session.js";
 import { endSession } from "./end_session.js";
@@ -155,13 +156,15 @@ export async function readWithSession(mcpEndpoint, name, args, given) {
     const first = await authorizedAccessToken(deps);
     if (first.kind !== "ok")
         return { kind: "not-authorized", authorized: first };
-    const outcome = await callTool(mcpEndpoint, first.access, name, args, deps.read);
+    // ⛔ Here and not in each command, so that no secret in a branch, a path or a typed word leaves the machine, whoever asks.
+    const sent = scrubbedArguments(name, args);
+    const outcome = await callTool(mcpEndpoint, first.access, name, sent, deps.read);
     if (outcome.kind !== "unauthorized")
         return outcome;
     const second = await rotateUnderLock(deps, first.refresh);
     if (second.kind !== "ok")
         return { kind: "not-authorized", authorized: second };
-    return await callTool(mcpEndpoint, second.access, name, args, deps.read);
+    return await callTool(mcpEndpoint, second.access, name, sent, deps.read);
 }
 /**
  * Buy this machine's ingest credential with the signed-in user's token —

@@ -48,7 +48,7 @@ import { firstReflogSeconds, onceStrictRepoSlug, strictProbe, unlessSilent } fro
 import { FOLDER_REPOSITORY_FORBIDDEN, planChunk } from "../policy.js";
 import { CAPTURE_NOT_APPROVED, ingestUrl } from "../post.js";
 import { antigravityConversationOf, isCodexFoldId, packedCopyOf, piSessionOf, sessionFileStem } from "../paths.js";
-import { readAncestry } from "../process_ancestry.js";
+import { commandAncestry } from "../command_ancestry.js";
 import { resolveProjectKeys } from "../project.js";
 import { TOP_LEVEL_CWD_ONLY, capOf, codexFoldSkipOf, findSubagentTranscriptsChecked, forgetCodexFoldSkips, groupKey, loadTargetRecord, scanTranscriptKeys, stopKeyOf, stopTarget, workTreeRootOf } from "../session_targets.js";
 import { SESSION_LIVE_WINDOW_MS } from "../spool.js";
@@ -1557,7 +1557,7 @@ export async function backfill(ctx, argv = [], deps = {}) {
     if (result.exit !== EXIT.ok)
         return result.exit;
     // An agent given the tools a moment ago, by the `connect` that led here, loads them when a session starts.
-    const next = recallStep(ctx, uploaded, "all", () => runningAgent(ctx.env, deps.ancestry ?? readAncestry));
+    const next = recallStep(ctx, uploaded, "all", () => runningAgent(ctx.env, deps.ancestry ?? commandAncestry));
     if (next !== null)
         writeLines(ctx.stdout, ["", ...wrap(next, 2)]);
     return result.exit;
