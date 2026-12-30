@@ -19,16 +19,16 @@
   ],
   "capture": {
     "repo": "Vibe-Commit/vibecommit-capture",
-    "commit": "b92993477b1a0196cc41b110bb9aaa5590b76a97",
+    "commit": "2deae6da1fdebf38a0ab5fbd586387842390029e",
     "npmPackage": "@vibe-commit/capture",
-    "npmVersion": "0.31.2"
+    "npmVersion": "0.32.0"
   },
   "bundle": {
     "root": "bin",
     "algorithm": "sha256",
-    "digest": "6e8fa0261fdadea3fd180a25a56bf7d0b1b3f108286e3f48174741db16643382",
+    "digest": "861f47a5d7c9acd282097b6144a9753db711094f0500148d8a69f753fa99c2c0",
     "fileCount": 251,
-    "byteCount": 4064222,
+    "byteCount": 4065262,
     "files": {
       "account_not_here.js": "c53aa1f6f1bc6734db8c2c377f9fafc83903973a201fc421b203e193287452de",
       "agent_hooks.js": "50c2f5782bc632206fe60851eec46e3f23071eed4f7b77cecd25873f223e36eb",
@@ -192,7 +192,7 @@
       "mcp/scrub_call.js": "cb0e1529685ca15589fa7b48a0f8593e2115ae839f62a7c3a636b372c1aa84cd",
       "mcp/serve.js": "d0f25893aa006d0817f4bcc4800d5debb6895a79a83e6eb146985bdbda3c3b48",
       "mcp/server_request.js": "2a1e7dd8be5c0df7480e997cc735dcecd1ef9944e353bb6424c5df9dc175eb31",
-      "mcp/tool_list.js": "3826f3fc955bfa7526c3e20db7543e9c23dc2dc3f91228e42f1523f86ad62af4",
+      "mcp/tool_list.js": "215f09e3e784bdeab36354978de2465c601f1432d9bee2a46f3a98d254777337",
       "mode.js": "aba19ae7810ff973bc05a03d1391b77a3d9f24c576a34799ab04a252af2e40ef",
       "mode_switch.js": "967c263d3645129f791f560cea6f15a9cd7e6454800a63e709aa1f9bb42bf7c5",
       "oauth/account.js": "2846ac4708e13af3afa8fc26b5bb2f4824b179d9c2f54503ea480fb72c8549e0",
@@ -279,7 +279,7 @@
       "verb_help.js": "52d38e61546855b496d243b45c0817d3c850280a68897eef40fe151540028c39",
       "verb_start.js": "38339abbafbb83b3670c2aa252fa0aba3f4f69754a92a8b09ef43999285d3e63",
       "verbs.js": "baef09977478c92588b8cd163b0ef23593756801ef33d546b52a1a91bb20522b",
-      "version.js": "65eb7ae8d57973912f1d60feb51326b70320673793da957de14332564f0ce588",
+      "version.js": "dbe8842f6958f591a2b7f6da79f6e7bbce2013720620e1ab295108a19c4e11bb",
       "work_tree.js": "3a7c5ec00e0b18bab01023c21c0f8c75bda806c8d3a79807d9e79eb8dfac7cd2"
     }
   }

@@ -2,6 +2,16 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.30]
+
+### Changed
+
+- **The bundled client is capture 0.32.0.** What changed in it is in [the client's README](https://www.npmjs.com/package/@vibe-commit/capture),
+  under "Searching with a question (0.32.0)".
+- **Your agent can look for earlier sessions with a question or a few words.** The best match comes first. Before, every word had to stand in
+  one message. In local mode the search stays as it is until the next version of `@vibe-commit/local`.
+- If the npm package is installed on the same computer, update it too, and restart your coding agents.
+
 ## [1.1.29]
 
 ### Changed
