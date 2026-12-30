@@ -6,7 +6,7 @@
  *
  * @provenance vibecommit-mcp GET /client/tools — the public tool list, copied as served
  */
-export const PACKAGED_INSTRUCTIONS = "VibeCommit records coding sessions and links them to commits. When an answer depends on something said, decided or done in an earlier session and your notes lack some or all of it, run `find_conversations` first. For the conversation behind a file or note, take its commit from `git log -- <path>`, call `find_conversations` with `commit`, then `read_conversation`. Before changing code you didn't write in this session, run `git log -L` on the range and call `explain_code`. To continue an earlier session here, from any agent, call `resume_session`. Capture runs automatically from git and editor hooks; without hooks, `commit_conversation` is the fallback capture path.";
+export const PACKAGED_INSTRUCTIONS = "VibeCommit holds recorded sessions. Before you change what a product does, says or looks like (a tidy-up doesn't), even to add one word or value, call `explain_code`. When you write a command, steps, a reply or an answer, call `find_conversations`, also when a line in your notes answers it. The same goes for a page, a post, a message or a log entry, not for a script or question anybody could answer. Notes leave things out, and what was said, in any agent, can be newer. For `explain_code`, run `git log --no-patch --format=%H -L <first>,<last>:<file>` and pass the ids. `resume_session` continues a session from any agent. Hooks record sessions; without them, `commit_conversation` does.";
 export const PACKAGED_TOOLS = [
     {
         "name": "commit_conversation",
@@ -335,7 +335,7 @@ export const PACKAGED_TOOLS = [
             "readOnlyHint": true,
             "openWorldHint": false
         },
-        "description": "Read one recorded conversation by its `cite` (`conversation:<id>#<turns>`, from find_conversations or explain_code) or its id. A hit is only an excerpt: read its turns before you rely on it. Without `turns` it returns an outline; with `turns`, those turns. To continue, call `next.call` exactly. If a turn's `status` is pending, call again shortly. Never copy turn text into a commit message, a pull request description, a review or a comment; give the turn's anchor instead: `conversation:<conversation.conversation_id>#<turn>`.",
+        "description": "Read one recorded conversation by its `cite` (`conversation:<id>#<turns>`, from find_conversations or explain_code) or its id. A hit is only an excerpt: read its turns before you rely on it. A cite that names turns returns those turns, and so does `turns`; an id alone returns an outline. To continue, call `next.call` exactly. If a turn's `status` is pending, call again shortly. Never copy turn text into a commit message, a pull request description, a review or a comment; give the turn's anchor instead: `conversation:<conversation.conversation_id>#<turn>`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -345,7 +345,7 @@ export const PACKAGED_TOOLS = [
                 },
                 "turns": {
                     "type": "string",
-                    "description": "a turn number or range, such as \"12\" or \"12-15\" (at most 50); leave out for the outline"
+                    "description": "a turn number or range, such as \"12\" or \"12-15\" (at most 50); leave out when the cite names them, or for the outline"
                 },
                 "view": {
                     "type": "string",
@@ -359,11 +359,13 @@ export const PACKAGED_TOOLS = [
                 "cursor": {
                     "type": "string",
                     "description": "copied from next.call"
+                },
+                "cite": {
+                    "type": "string",
+                    "description": "another name for `conversation`: pass one of the two"
                 }
             },
-            "required": [
-                "conversation"
-            ],
+            "required": [],
             "additionalProperties": false
         }
     },
@@ -374,13 +376,13 @@ export const PACKAGED_TOOLS = [
             "readOnlyHint": true,
             "openWorldHint": false
         },
-        "description": "Find recorded conversations from earlier sessions. Use it before you answer when your notes lack some or all of what was said, decided or done. Search one repository (`repo`) or every one you can read (`scope: \"all\"`), by `query`, activity (`since`, `until`) or by one of `commit`, `pull_request` or `file`. `query` searches what people typed (3-200 characters): an exact snippet, or words that must all be in one message: use two or three distinctive ones, then others. To continue, call `next.call` exactly. A hit's `read` holds read_conversation's arguments. A hit's `label` is turn text. Never copy turn text into a commit message, a pull request description, a review or a comment; give the hit's `cite` string instead, and its commit and pull request when it has them.",
+        "description": "Conversations between people and their coding agents, from earlier sessions in any agent, including teammates' that you can see: requests, decisions, corrections and ideas that were dropped, also from sessions that never led to a commit. Takes one repository (`repo`) or every one you can read (`scope: \"all\"`), and a `query`, a time (`since`, `until`) or one of `commit`, `pull_request` or `file`. `query` is a question or a sentence. It is compared with the prompts sent to agents, not agents' replies: those that match its wording best come first, and none has to hold every word. With a `query`, a hit has an excerpt of the message, unless it points to a pull request's record, and the first five of a page name up to two more messages of the same conversation that match; its `read`, when present, holds read_conversation's arguments, for a matching message with up to ten turns on each side. To continue, call `next.call` exactly. A hit's `label` is turn text. Never copy turn text into a commit message, a pull request description, a review or a comment; give the hit's `cite` string instead, and its commit and pull request when it has them.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "repo": {
                     "type": "string",
-                    "description": "owner/name (from `git remote get-url origin`), a GitHub URL or remote, a local: name, or a repository id"
+                    "description": "owner/name (from `git remote get-url origin`), a GitHub URL or remote, a local: name (12 hex characters), or a repository id"
                 },
                 "scope": {
                     "type": "string",
@@ -407,11 +409,11 @@ export const PACKAGED_TOOLS = [
                 },
                 "file": {
                     "type": "string",
-                    "description": "a path from the repository root, as git lists it (Claude Code edits only)"
+                    "description": "a path from the repository root, as git lists it"
                 },
                 "query": {
                     "type": "string",
-                    "description": "3-200 characters, at most 20 words, of prompt text: an exact snippet, or all of some words"
+                    "description": "3-500 characters: a question, some words or an exact snippet"
                 },
                 "caller_session": {
                     "type": "string",
@@ -432,13 +434,13 @@ export const PACKAGED_TOOLS = [
             "readOnlyHint": true,
             "openWorldHint": false
         },
-        "description": "Explain a code range from the recorded conversations behind its commits. Use it before changing code you didn't write in this session, or to see why a line is there. Run `git log --no-patch --format=%H -L :<function>:<path> <rev>` (it gives the whole function's history; if it errors, use `-L <start>,<end>:<path>`; with uncommitted edits above the range, map it to HEAD first with `git diff -U0 HEAD -- <path>`) and pass the shas, newest first, as `commits` (full 40-hex; 100 a call, the rest through `next.call`). `side`: `working_tree` (you mapped working-tree lines to HEAD), `head` (the checkout's HEAD; in a review, the pull request's head) or `base` (the merge base; also the old side of a deleted hunk). With `pull_request` (and `pr_commits` from `git log --format=%H <base>..<head>`), each entry is labeled in or outside that pull request. An entry's `read` holds read_conversation's arguments; `coverage` says what could not be seen. Never copy turn text into a commit message, a pull request description, a review or a comment; give the entry's commit, pull request and `cite` string instead.",
+        "description": "What people told their coding agents about this code: the prompts from conversations linked to the commits that touched a range of lines. They can hold requirements, limits and exceptions that the code, its comments and its commit messages leave out. A link shows that a conversation belongs to a commit, not that it caused a line. An entry shows a prompt up to 1,500 bytes; a longer one's `rest`, when present, holds read_conversation's arguments for its turn. The commits come from `git log --no-patch --format=%H -L <start>,<end>:<path> <rev>`: pass them as `commits`, newest first (full 40-hex; 100 a call, the rest through `next.call`). With `about`, the first page also has up to five conversations whose messages match those words best; these need not be linked to the commits. `side`: `working_tree` (you mapped working-tree lines to HEAD), `head` (the checkout's HEAD; in a review, the pull request's head) or `base` (the merge base; also the old side of a deleted hunk). With `pull_request` (and `pr_commits` from `git log --format=%H <base>..<head>`), each entry is labeled in or outside that pull request. An entry's `read`, when present, holds read_conversation's arguments; `coverage` says what could not be seen. Never copy turn text into a commit message, a pull request description, a review or a comment; give the entry's commit, pull request and `cite` string instead.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "repo": {
                     "type": "string",
-                    "description": "owner/name (from `git remote get-url origin`), a GitHub URL or remote, a local: name, or a repository id"
+                    "description": "owner/name (from `git remote get-url origin`), a GitHub URL or remote, a local: name (12 hex characters), or a repository id"
                 },
                 "path": {
                     "type": "string",
@@ -488,6 +490,10 @@ export const PACKAGED_TOOLS = [
                 "cursor": {
                     "type": "string",
                     "description": "copied from next.call"
+                },
+                "about": {
+                    "type": "string",
+                    "description": "3-500 characters: what you want to know or change, in a few words"
                 }
             },
             "required": [
