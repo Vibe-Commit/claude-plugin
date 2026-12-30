@@ -2,6 +2,19 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.31]
+
+### Changed
+
+- **The bundled client is capture 0.32.1.**
+- **Opening a conversation by its `cite` no longer fails for about 1 in 600 conversations.** Before, the client changed digits in the ID of such a
+  conversation, and nothing was found.
+- **What `vibecommit connect` says about your commits, before you say yes, is shorter.** It also says now that the name of your branch, the ID of the
+  commit checked out and a hash of the folder path go with each session, even if you never commit. That was so before.
+- **The files in `bin/` are minified,** so the plugin is smaller. They do the same as before. The one file that is ported from SpecStory keeps its
+  notice, and its license is here now: [LICENSE-APACHE](https://github.com/Vibe-Commit/claude-plugin/blob/main/LICENSE-APACHE).
+- If the npm package is installed on the same computer, update it too, and restart your coding agents.
+
 ## [1.1.30]
 
 ### Changed

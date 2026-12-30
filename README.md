@@ -134,4 +134,6 @@ receive updates when this field is bumped — no surprise rebuilds on every comm
 
 MIT. See [LICENSE](LICENSE).
 
+One file of the bundled client, `bin/resume/cursor_store.js`, is ported from [SpecStory](https://github.com/specstoryai/getspecstory) and is under the Apache License 2.0. See [LICENSE-APACHE](LICENSE-APACHE).
+
 This MIT license covers the plugin bundle in this repository (the rules files and `.mcp.json` configuration) only; the hosted VibeCommit MCP server it connects to at `https://api.vibecommit.ai/mcp` is a separate work licensed under the Business Source License 1.1, not MIT.
