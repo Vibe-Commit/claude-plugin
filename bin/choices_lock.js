@@ -1,7 +1,7 @@
-import{existsSync as a,readFileSync as S,rmSync as A}from"node:fs";import{claimPath as _}from"./lock_file.js";import{choicesLockPath as m}from"./paths.js";const w=2e3;
-const p=3e3;const h=5;const y=1e3;const O=500;const T=100;const L=3;const M=3;const k=10;function u(t){Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,
-t)}function I(t){try{const{at:r,nonce:n}=JSON.parse(S(t,"utf8"));return typeof r==="number"&&r-Date.now()>y?String(n):null}catch{return null}}function d(t,r){const n=m(
-t);let o=null;for(let e=0;;){const c=_(n,w);if(c!==null||Date.now()>=r)return c;const s=I(n);if(s===null)o=null;else if(o?.whose!==s)o={whose:s,since:performance.
-now()};else if(performance.now()-o.since>O)A(n,{force:true});e=a(n)?0:e+1;if(e>=k)return null;u(h)}}function P(t,r,n=p){let o=M;for(;;){const e=d(t,Date.now()+n);
-try{const{value:c,write:s,offAgain:f}=r();const l=e!==null&&e.refresh();if(e!==null&&!l&&o>0){o-=1;continue}s();if(l||f===void 0)return c;for(let i=0;i<L;i+=1){
-u(T);if(!f())break}return c}finally{e?.release()}}}export{P as inTurn};
+import{existsSync as S,readFileSync as A,rmSync as _}from"node:fs";import{claimPath as m}from"./lock_file.js";import{noteChoices as f}from"./off_times.js";import{
+choicesLockPath as w}from"./paths.js";const p=2e3;const y=3e3;const O=5;const T=1e3;const h=500;const L=100;const M=3;const k=3;const I=10;function a(n){Atomics.
+wait(new Int32Array(new SharedArrayBuffer(4)),0,0,n)}function d(n){try{const{at:o,nonce:t}=JSON.parse(A(n,"utf8"));return typeof o==="number"&&o-Date.now()>T?String(
+t):null}catch{return null}}function D(n,o){const t=w(n);let r=null;for(let e=0;;){const c=m(t,p);if(c!==null||Date.now()>=o)return c;const s=d(t);if(s===null)r=
+null;else if(r?.whose!==s)r={whose:s,since:performance.now()};else if(performance.now()-r.since>h)_(t,{force:true});e=S(t)?0:e+1;if(e>=I)return null;a(O)}}function b(n,o,t=y){
+let r=k;for(;;){const e=D(n,Date.now()+t);try{f(n,"own",true);const{value:c,write:s,offAgain:i}=o();const l=e!==null&&e.refresh();if(e!==null&&!l&&r>0){r-=1;continue}
+s();f(n);if(l||i===void 0)return c;for(let u=0;u<M;u+=1){a(L);if(!i())break;f(n)}return c}finally{e?.release()}}}export{b as inTurn};
