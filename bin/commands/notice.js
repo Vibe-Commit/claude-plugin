@@ -1,8 +1,2 @@
-/** The settled notice (`copy/sign_in.ts`), as `connect` and `auth` print it. */
-import { NOTICE } from "../copy/sign_in.js";
-import { paint } from "../term.js";
-export function noticeLines(colour) {
-    const gutter = Math.max(...NOTICE.links.map(({ label }) => label.length)) + 3;
-    return [...NOTICE.lines.map((line) => `  ${line}`), "", ...NOTICE.links.map(({ label, url }) => `    ${label.padEnd(gutter)}${paint(colour, "accent", url)}`)];
-}
-//# sourceMappingURL=notice.js.map
+import{NOTICE as t}from"../copy/sign_in.js";import{paint as m}from"../term.js";function r(i){const a=Math.max(...t.links.map(({label:n})=>n.length))+3;return[...t.
+lines.map(n=>`  ${n}`),"",...t.links.map(({label:n,url:e})=>`    ${n.padEnd(a)}${m(i,"accent",e)}`)]}export{r as noticeLines};

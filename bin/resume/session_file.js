@@ -1,232 +1,41 @@
-/**
- * A recorded conversation as the messages of a session another agent can open, as Claude Code's session file, which Codex's importer reads too, and as Pi's.
- *
- *   - The person's and the agent's messages, whole and in order. A message another session or a plugin sent says so on its first line.
- *   - A shell command is a `Bash` call directly followed by its result. Every other call is a labelled line in the agent's own text: no tool names are
- *     made up, and an agent is never shown a call to a tool it does not have.
- *   - `MAX_LOADED_BYTES` in all. The messages go in first, newest first, and what tools printed fills the rest, newest first too. The message where the
- *     room ends is loaded from its end. What is not loaded is named in a line at the top, with how to read it.
- */
-import { randomBytes, randomUUID } from "node:crypto";
-import { arr, int, obj, str } from "../commands/read.js";
-import { RESUME } from "../copy/resume.js";
-import { isEarlierLink } from "./marker.js";
-/** About 120,000 tokens. */
-export const MAX_LOADED_BYTES = 480 * 1024;
-/** Less room than this is no use to a message that does not fit. */
-const MIN_TAIL_BYTES = 1024;
-/** The Claude Code version whose session format this writes. */
-const FORMAT_VERSION = "2.1.357";
-/** The conversations that `pages` of `resume_session` hold, in the order they were read. A turn split over pages is put together again. */
-export function recordedFrom(pages) {
-    const all = new Map();
-    for (const page of pages) {
-        const conversation = str(obj(page.conversation).conversation_id) ?? "";
-        const one = all.get(conversation) ?? { conversation, continuedFrom: str(obj(page.conversation).continued_from), turns: [] };
-        all.set(conversation, one);
-        for (const row of arr(page.turns).map(obj)) {
-            const turn = int(row.turn) ?? 0;
-            let into = one.turns.at(-1);
-            if (into?.turn !== turn)
-                one.turns.push((into = { turn, status: str(row.status) ?? "", reason: str(row.reason), items: [] }));
-            for (const item of arr(row.items).map(obj)) {
-                const before = into.items.at(-1);
-                if (item.continued !== true || before === undefined)
-                    into.items.push({ ...item });
-                else
-                    for (const key of ["user", "agent", "input", "output"])
-                        if (typeof item[key] === "string")
-                            before[key] = `${str(before[key]) ?? ""}${item[key]}`;
-            }
-        }
-    }
-    return [...all.values()];
-}
-function entriesOf(of) {
-    const opening = of.turns[0]?.items.find((item) => typeof item.user === "string");
-    return of.turns.flatMap(({ turn, status, reason, items }) => {
-        const at = { of, turn };
-        if (status !== "served")
-            return [{ ...at, kind: "agent", text: RESUME.turnNotHere(turn, reason ?? status) }];
-        return items.flatMap((item) => {
-            if (typeof item.user === "string") {
-                if (item.user.trim() === "")
-                    return [];
-                // the message that only says which conversation this one goes on from: that one stands right before it here, or is named at the top
-                if (item === opening && isEarlierLink(item.user, RESUME.openingRest))
-                    return [];
-                return [{ ...at, kind: "user", text: item.from === undefined ? item.user : `[Message from ${String(item.from)}]\n${item.user}` }];
-            }
-            if (typeof item.agent === "string")
-                return item.agent.trim() === "" ? [] : [{ ...at, kind: "agent", text: item.agent }];
-            if (typeof item.omitted === "string")
-                return [{ ...at, kind: "agent", text: RESUME.leftOut(item.omitted) }];
-            if (typeof item.tool !== "string")
-                return [];
-            const input = str(item.input) ?? "";
-            const outcome = str(item.outcome) ?? "";
-            return [{ ...at, kind: "call", command: item.shell === true && input.trim() !== "" ? input : null, line: RESUME.toolLine(item.tool, input, outcome), output: str(item.output) ?? "", outcome }];
-        });
-    });
-}
-const bytes = (text) => Buffer.byteLength(text, "utf8");
-/** How much of the room the messages of these conversations take, counted as `compose` does. */
-export const messageBytes = (recorded) => recorded.flatMap(entriesOf).reduce((sum, entry) => sum + (entry.kind === "call" ? 0 : bytes(entry.text)), 0);
-/** The last `room` bytes of a text, from the start of a character. */
-function endOf(text, room) {
-    const all = Buffer.from(text, "utf8");
-    let from = all.length - room;
-    while (from < all.length && (all[from] & 0xc0) === 0x80)
-        from += 1;
-    return all.subarray(from).toString("utf8");
-}
-/**
- * The messages to load. `recorded`: oldest conversation first, the picked one last. `notes`: what else the agent must know, for the line at the top.
- */
-export function compose(recorded, notes = [], room = MAX_LOADED_BYTES) {
-    const entries = recorded.flatMap(entriesOf);
-    let first = entries.length;
-    /** The message loaded from its end, whose beginning is missing like all before it. */
-    let edge = -1;
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-        const entry = entries[i];
-        if (entry.kind === "call")
-            continue;
-        const size = bytes(entry.text);
-        if (size > room) {
-            if (room >= MIN_TAIL_BYTES) {
-                entry.text = `${RESUME.endOnly}\n${endOf(entry.text, room)}`;
-                first = edge = i;
-                room = 0;
-            }
-            break;
-        }
-        room -= size;
-        first = i;
-    }
-    // nothing but calls stands before the first message: they belong to what is loaded
-    if (entries.slice(0, first).every((entry) => entry.kind === "call"))
-        first = 0;
-    const loaded = entries.slice(first);
-    const cut = new Map();
-    for (const entry of [...loaded].reverse()) {
-        if (entry.kind !== "call")
-            continue;
-        const head = bytes(entry.command ?? entry.line);
-        const size = head + bytes(entry.output);
-        if (size <= room) {
-            room -= size;
-            continue;
-        }
-        cut.set(entry.of, (cut.get(entry.of) ?? 0) + 1);
-        entry.output = RESUME.outputLeftOut;
-        if (head + bytes(entry.output) <= room)
-            room -= head + bytes(entry.output);
-        else
-            entry.dropped = true;
-    }
-    const top = [...notes];
-    for (const one of recorded) {
-        const last = Math.max(0, ...entries.filter((e, i) => (i < first || i === edge) && e.of === one).map((e) => e.turn));
-        if (last > 0)
-            top.push(RESUME.turnsNotLoaded(one.conversation, last));
-        if (cut.has(one))
-            top.push(RESUME.callsCut(one.conversation, cut.get(one)));
-    }
-    const messages = [];
-    const say = (role, text) => {
-        const before = messages.at(-1);
-        if (role === "agent" && before?.role === "agent")
-            messages[messages.length - 1] = { role, text: `${before.text}\n\n${text}` };
-        else
-            messages.push({ role, text });
-    };
-    if (top.length > 0)
-        say("agent", RESUME.topNote(top));
-    for (const entry of loaded) {
-        if (entry.kind !== "call")
-            say(entry.kind, entry.text);
-        else if (entry.dropped === true)
-            continue;
-        else if (entry.command === null)
-            say("agent", entry.output === "" ? entry.line : `${entry.line}\n${entry.output}`);
-        else {
-            const ok = entry.outcome === "exit 0";
-            messages.push({ role: "shell", command: entry.command, output: ok ? entry.output : `[${entry.outcome}]\n${entry.output}`.trimEnd(), failed: !ok && entry.outcome.startsWith("exit ") });
-        }
-    }
-    const picked = recorded.at(-1);
-    const here = new Set(loaded.filter((e) => e.of === picked).map((e) => e.turn));
-    const notLoaded = new Set(entries.filter((e, i) => (i < first || i === edge) && e.of === picked).map((e) => e.turn));
-    const total = picked?.turns.length ?? 0;
-    return { messages, turnsLoaded: total - [...notLoaded].filter((turn) => !here.has(turn)).length, turnsTotal: total, turnCut: [...notLoaded].some((turn) => here.has(turn)), whole: first === 0 && edge === -1 && cut.size === 0 };
-}
-/** Claude Code's session file: `text` between its two marker messages, under a new id. */
-export function claudeSessionFile(text, given) {
-    const lines = [];
-    let parentUuid = null;
-    const add = (role, content) => {
-        const uuid = randomUUID();
-        const message = role === "user"
-            ? { role, content }
-            : { id: `msg_${randomBytes(10).toString("hex")}`, type: "message", role, model: "<synthetic>", content, stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } };
-        const timestamp = new Date(given.atMs + lines.length).toISOString();
-        lines.push(JSON.stringify({ parentUuid, isSidechain: false, userType: "external", cwd: given.cwd, sessionId: given.sessionId, version: FORMAT_VERSION, type: role, message, uuid, timestamp }));
-        parentUuid = uuid;
-    };
-    add("user", text.start);
-    for (const message of text.messages) {
-        if (message.role === "shell") {
-            const id = `toolu_${randomBytes(12).toString("hex")}`;
-            add("assistant", [{ type: "tool_use", id, name: "Bash", input: { command: message.command } }]);
-            add("user", [{ type: "tool_result", tool_use_id: id, content: message.output, ...(message.failed ? { is_error: true } : {}) }]);
-        }
-        else if (message.role === "user")
-            add("user", message.text);
-        else
-            add("assistant", [{ type: "text", text: message.text }]);
-    }
-    add("user", text.end);
-    return `${lines.join("\n")}\n`;
-}
-/** The version of Pi's session format this writes. */
-const PI_FORMAT = 3;
-const NO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-/**
- * Pi's session file: its name, then `text` between its two marker messages. Pi picks up the model of the last answer. It can't know the one here, so it says so
- * in one line and goes on with the person's own.
- */
-export function piSessionFile(text, given) {
-    const lines = [JSON.stringify({ type: "session", version: PI_FORMAT, id: given.sessionId, timestamp: new Date(given.atMs).toISOString(), cwd: given.cwd })];
-    const ids = new Set();
-    let parentId = null;
-    const add = (entry) => {
-        let id = "";
-        do
-            id = randomBytes(4).toString("hex");
-        while (ids.has(id));
-        ids.add(id);
-        const { type, ...rest } = entry;
-        lines.push(JSON.stringify({ type, id, parentId, timestamp: new Date(given.atMs + lines.length).toISOString(), ...rest }));
-        parentId = id;
-    };
-    const say = (message) => add({ type: "message", message: { ...message, timestamp: given.atMs + lines.length } });
-    const agent = (content, stopReason) => say({ role: "assistant", content, api: "openai-completions", provider: "vibecommit", model: "continued", usage: NO_USAGE, stopReason });
-    const block = (words) => [{ type: "text", text: words }];
-    add({ type: "session_info", name: given.title });
-    say({ role: "user", content: block(text.start) });
-    for (const message of text.messages) {
-        if (message.role === "shell") {
-            const id = `call_${randomBytes(12).toString("hex")}`;
-            agent([{ type: "toolCall", id, name: "bash", arguments: { command: message.command } }], "toolUse");
-            say({ role: "toolResult", toolCallId: id, toolName: "bash", content: block(message.output), isError: message.failed });
-        }
-        else if (message.role === "user")
-            say({ role: "user", content: block(message.text) });
-        else
-            agent(block(message.text), "stop");
-    }
-    say({ role: "user", content: block(text.end) });
-    return `${lines.join("\n")}\n`;
-}
-//# sourceMappingURL=session_file.js.map
+import{randomBytes as S,randomUUID as I}from"node:crypto";import{arr as w,int as b,obj as _,str as g}from"../commands/read.js";import{RESUME as m}from"../copy/resume.js";
+import{isEarlierLink as E}from"./marker.js";const N=480*1024;const L=1024;const R="2.1.357";function C(a){const l=new Map;for(const n of a){const r=g(_(n.conversation).
+conversation_id)??"";const i=l.get(r)??{conversation:r,continuedFrom:g(_(n.conversation).continued_from),turns:[]};l.set(r,i);for(const s of w(n.turns).map(_)){
+const u=b(s.turn)??0;let e=i.turns.at(-1);if(e?.turn!==u)i.turns.push(e={turn:u,status:g(s.status)??"",reason:g(s.reason),items:[]});for(const c of w(s.items).map(
+_)){const o=e.items.at(-1);if(c.continued!==true||o===void 0)e.items.push({...c});else for(const p of["user","agent","input","output"])if(typeof c[p]==="string")
+o[p]=`${g(o[p])??""}${c[p]}`}}}return[...l.values()]}function O(a){const l=a.turns[0]?.items.find(n=>typeof n.user==="string");return a.turns.flatMap(({turn:n,status:r,
+reason:i,items:s})=>{const u={of:a,turn:n};if(r!=="served")return[{...u,kind:"agent",text:m.turnNotHere(n,i??r)}];return s.flatMap(e=>{if(typeof e.user==="strin\
+g"){if(e.user.trim()==="")return[];if(e===l&&E(e.user,m.openingRest))return[];return[{...u,kind:"user",text:e.from===void 0?e.user:`[Message from ${String(e.from)}\
+]
+${e.user}`}]}if(typeof e.agent==="string")return e.agent.trim()===""?[]:[{...u,kind:"agent",text:e.agent}];if(typeof e.omitted==="string")return[{...u,kind:"age\
+nt",text:m.leftOut(e.omitted)}];if(typeof e.tool!=="string")return[];const c=g(e.input)??"";const o=g(e.outcome)??"";return[{...u,kind:"call",command:e.shell===
+true&&c.trim()!==""?c:null,line:m.toolLine(e.tool,c,o),output:g(e.output)??"",outcome:o}]})})}const h=a=>Buffer.byteLength(a,"utf8");const j=a=>a.flatMap(O).reduce(
+(l,n)=>l+(n.kind==="call"?0:h(n.text)),0);function T(a,l){const n=Buffer.from(a,"utf8");let r=n.length-l;while(r<n.length&&(n[r]&192)===128)r+=1;return n.subarray(
+r).toString("utf8")}function z(a,l=[],n=N){const r=a.flatMap(O);let i=r.length;let s=-1;for(let t=r.length-1;t>=0;t-=1){const f=r[t];if(f.kind==="call")continue;
+const d=h(f.text);if(d>n){if(n>=L){f.text=`${m.endOnly}
+${T(f.text,n)}`;i=s=t;n=0}break}n-=d;i=t}if(r.slice(0,i).every(t=>t.kind==="call"))i=0;const u=r.slice(i);const e=new Map;for(const t of[...u].reverse()){if(t.kind!==
+"call")continue;const f=h(t.command??t.line);const d=f+h(t.output);if(d<=n){n-=d;continue}e.set(t.of,(e.get(t.of)??0)+1);t.output=m.outputLeftOut;if(f+h(t.output)<=
+n)n-=f+h(t.output);else t.dropped=true}const c=[...l];for(const t of a){const f=Math.max(0,...r.filter((d,$)=>($<i||$===s)&&d.of===t).map(d=>d.turn));if(f>0)c.push(
+m.turnsNotLoaded(t.conversation,f));if(e.has(t))c.push(m.callsCut(t.conversation,e.get(t)))}const o=[];const p=(t,f)=>{const d=o.at(-1);if(t==="agent"&&d?.role===
+"agent")o[o.length-1]={role:t,text:`${d.text}
+
+${f}`};else o.push({role:t,text:f})};if(c.length>0)p("agent",m.topNote(c));for(const t of u){if(t.kind!=="call")p(t.kind,t.text);else if(t.dropped===true)continue;else if(t.
+command===null)p("agent",t.output===""?t.line:`${t.line}
+${t.output}`);else{const f=t.outcome==="exit 0";o.push({role:"shell",command:t.command,output:f?t.output:`[${t.outcome}]
+${t.output}`.trimEnd(),failed:!f&&t.outcome.startsWith("exit ")})}}const y=a.at(-1);const x=new Set(u.filter(t=>t.of===y).map(t=>t.turn));const k=new Set(r.filter(
+(t,f)=>(f<i||f===s)&&t.of===y).map(t=>t.turn));const M=y?.turns.length??0;return{messages:o,turnsLoaded:M-[...k].filter(t=>!x.has(t)).length,turnsTotal:M,turnCut:[
+...k].some(t=>x.has(t)),whole:i===0&&s===-1&&e.size===0}}function J(a,l){const n=[];let r=null;const i=(s,u)=>{const e=I();const c=s==="user"?{role:s,content:u}:
+{id:`msg_${S(10).toString("hex")}`,type:"message",role:s,model:"<synthetic>",content:u,stop_reason:"end_turn",stop_sequence:null,usage:{input_tokens:0,output_tokens:0}};
+const o=new Date(l.atMs+n.length).toISOString();n.push(JSON.stringify({parentUuid:r,isSidechain:false,userType:"external",cwd:l.cwd,sessionId:l.sessionId,version:R,
+type:s,message:c,uuid:e,timestamp:o}));r=e};i("user",a.start);for(const s of a.messages){if(s.role==="shell"){const u=`toolu_${S(12).toString("hex")}`;i("assist\
+ant",[{type:"tool_use",id:u,name:"Bash",input:{command:s.command}}]);i("user",[{type:"tool_result",tool_use_id:u,content:s.output,...s.failed?{is_error:true}:{}}])}else if(s.
+role==="user")i("user",s.text);else i("assistant",[{type:"text",text:s.text}])}i("user",a.end);return`${n.join("\n")}
+`}const v=3;const B={input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}};function W(a,l){const n=[
+JSON.stringify({type:"session",version:v,id:l.sessionId,timestamp:new Date(l.atMs).toISOString(),cwd:l.cwd})];const r=new Set;let i=null;const s=o=>{let p="";do
+p=S(4).toString("hex");while(r.has(p));r.add(p);const{type:y,...x}=o;n.push(JSON.stringify({type:y,id:p,parentId:i,timestamp:new Date(l.atMs+n.length).toISOString(),
+...x}));i=p};const u=o=>s({type:"message",message:{...o,timestamp:l.atMs+n.length}});const e=(o,p)=>u({role:"assistant",content:o,api:"openai-completions",provider:"\
+vibecommit",model:"continued",usage:B,stopReason:p});const c=o=>[{type:"text",text:o}];s({type:"session_info",name:l.title});u({role:"user",content:c(a.start)});
+for(const o of a.messages){if(o.role==="shell"){const p=`call_${S(12).toString("hex")}`;e([{type:"toolCall",id:p,name:"bash",arguments:{command:o.command}}],"to\
+olUse");u({role:"toolResult",toolCallId:p,toolName:"bash",content:c(o.output),isError:o.failed})}else if(o.role==="user")u({role:"user",content:c(o.text)});else
+e(c(o.text),"stop")}u({role:"user",content:c(a.end)});return`${n.join("\n")}
+`}export{N as MAX_LOADED_BYTES,J as claudeSessionFile,z as compose,j as messageBytes,W as piSessionFile,C as recordedFrom};

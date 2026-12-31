@@ -1,190 +1,25 @@
-/**
- * CodeRabbit's connections API, from `vibecommit integrations`: create, update or delete the one MCP connection that points at VibeCommit.
- *
- * ⛔ The API key is read from `CODERABBIT_API_KEY` by the caller, used for these requests and nothing else: never stored, never printed, never
- *   sent anywhere but CodeRabbit's own address. A key goes only to https, or to a loopback address a test stands up.
- * ⛔ The VibeCommit token goes into the one request body that sets the connection's header, and is never printed or kept.
- * ⛔ Nothing here is a body CodeRabbit sent: only a status is ever shown, because an error body can echo what was sent.
- *
- * NOT TRIED AGAINST A LIVE CODERABBIT. The shapes are the documented OpenAPI's (`POST` and `PUT /v1/connections`, `x-coderabbitai-api-key`).
- * `POST` and `PUT` take the same body: `connection` (which requires sourceId, connectionName, description, fieldValues, apiKeys and mcp) and, beside
- * it, `mcpSettings`. The Usage guidance is `mcpSettings.userPrompt` (max 10000); the connection's `description` is display metadata and gets one
- * short sentence. `mcpSettings.custom_headers` (max 3000, a string) is where the follow-up trial's `{{ pr.url }}` header test goes: it is not sent now.
- * ⛔ `PUT` replaces the whole connection and `DELETE` removes it, so a connection is ours only when its name AND its `mcp.serverOrigin` are
- *   VibeCommit's. Someone's own connection that happens to share the name is never overwritten or deleted.
- * ⛔ A key belongs to one CodeRabbit organization, and `find()` can't tell whose connection it is looking at. So nothing is made, replaced or deleted
- *   before `GET /v1/me` has said the key is for the GitHub account being connected (`accountOf`), and our connections carry a MARK in `description`
- *   (`markText`): the GitHub account and our connection's id. A connection with our name and address is replaced only when its mark names the same
- *   account AND this connection's id, and deleted only then too. One marked for another account or another connection (an earlier one, or another
- *   VibeCommit organization's), or with no mark (made by hand), is never touched.
- */
-const TIMEOUT_MS = 20_000;
-export const CODERABBIT_API = "https://api.coderabbit.ai";
-/** The sentence a connection's description always starts with: what it is for. The mark follows it. */
-export const DESCRIPTION = "Reads the conversations behind a pull request, from VibeCommit.";
-const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const MARK = new RegExp(`^${escaped(DESCRIPTION)} GitHub account ([a-z0-9][a-z0-9-]{0,38})\\. Connection (${UUID})\\.$`);
-/** The description of a connection we made: the sentence, then `GitHub account <owner>. Connection <id>.` */
-export const markText = (m) => `${DESCRIPTION} GitHub account ${m.account.toLowerCase()}. Connection ${m.connectionId.toLowerCase()}.`;
-/** A description's mark, parsed strictly: the whole text is exactly what `markText` makes, or there is no mark. */
-export function parseMark(description) {
-    if (typeof description !== "string")
-        return null;
-    const m = MARK.exec(description);
-    return m === null ? null : { account: m[1], connectionId: m[2] };
-}
-/**
- * The GitHub account a key is for, or null when that can't be told: the provider is GitHub, the key is of type `user` (an agentic key passes `/v1/me`
- * but CodeRabbit refuses its changes to connections, and a workspace key needs an organization named), and the organization's login is a GitHub login.
- * Lower case.
- */
-export function accountOf(me) {
-    if (me.provider === null || me.provider.toLowerCase() !== "github")
-        return null;
-    if (me.keyType !== "user")
-        return null;
-    return me.name !== null && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(me.name) ? me.name.toLowerCase() : null;
-}
-/**
- * A connection is replaced only when it is the one marked for this account and `connectionId`, the account's own VibeCommit connection. With no
- * connection yet (`null`) nothing that is there is ever replaced. None of the name at all: a new one. Anything else: blocked.
- */
-export function pickConnection(found, account, connectionId) {
-    const named = account.toLowerCase();
-    const own = (m) => connectionId !== null && m.account === named && m.connectionId === connectionId.toLowerCase();
-    const mine = found.filter((f) => f.mark !== null && own(f.mark));
-    if (mine.length === 1)
-        return { kind: "replace", id: mine[0].id, updatedAt: mine[0].updatedAt };
-    if (found.length === 0)
-        return { kind: "create" };
-    const marks = found.flatMap((f) => (f.mark === null || own(f.mark) ? [] : [f.mark]));
-    return {
-        kind: "blocked",
-        elsewhere: [...new Set(marks.filter((m) => m.account !== named).map((m) => m.account))],
-        earlier: [...new Set(marks.filter((m) => m.account === named).map((m) => m.connectionId))],
-        unmarked: found.some((f) => f.mark === null),
-        ambiguous: mine.length > 1,
-    };
-}
-/** The origin of an address, or null when it isn't one. */
-const originOf = (v) => {
-    if (typeof v !== "string")
-        return null;
-    try {
-        return new URL(v).origin;
-    }
-    catch {
-        return null;
-    }
-};
-const obj = (v) => (v !== null && typeof v === "object" && !Array.isArray(v) ? v : {});
-/**
- * CodeRabbit's own address, or, for a test's stand-in, a LOOPBACK address in `CODERABBIT_API_URL`. Any other override is not used: the key goes to
- * CodeRabbit's address or to this machine and nowhere else.
- */
-export function codeRabbitBase(env) {
-    const raw = env.CODERABBIT_API_URL;
-    if (raw === undefined || raw === "")
-        return CODERABBIT_API;
-    try {
-        const u = new URL(raw);
-        const loopback = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]";
-        return loopback && (u.protocol === "http:" || u.protocol === "https:") ? u.origin : CODERABBIT_API;
-    }
-    catch {
-        return CODERABBIT_API;
-    }
-}
-export function codeRabbit(fetchImpl, base, key, setup) {
-    const call = async (method, path, body) => {
-        let res;
-        try {
-            res = await fetchImpl(new URL(path, base), {
-                method,
-                headers: { "x-coderabbitai-api-key": key, accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }) },
-                ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-                signal: AbortSignal.timeout(TIMEOUT_MS),
-                // The key is a header: never follow it to another address.
-                redirect: "error",
-            });
-        }
-        catch {
-            return { kind: "no-answer" };
-        }
-        if (!res.ok)
-            return { kind: "refused", status: res.status };
-        try {
-            return { kind: "ok", value: (await res.json()) };
-        }
-        catch {
-            return { kind: "ok", value: null };
-        }
-    };
-    const connection = (token, updatedAt, mark) => ({
-        // The guidance the bot is given. (`custom_headers` would go here too, for the header trial; it is not sent.)
-        mcpSettings: { userPrompt: setup.coderabbit.usageGuidance },
-        connection: {
-            sourceId: "custom",
-            connectionName: setup.coderabbit.serverName,
-            description: markText(mark),
-            fieldValues: {},
-            apiKeys: [],
-            authKind: "mcp",
-            connectionPurpose: "runtime_access",
-            policyMode: "read_only",
-            mcp: {
-                enabled: true,
-                serverName: setup.coderabbit.serverName,
-                serverUrl: setup.mcpUrl,
-                transport: setup.coderabbit.transport,
-                authMethod: "api_keys",
-                authHeaderName: setup.coderabbit.authHeaderName,
-                authHeaderValue: `${setup.coderabbit.authorizationScheme} ${token}`,
-            },
-            ...(updatedAt === null ? {} : { expectedUpdatedAt: updatedAt }),
-        },
-    });
-    return {
-        async me() {
-            const a = await call("GET", "/v1/me");
-            if (a.kind !== "ok")
-                return a;
-            // Only the three fields are read; anything else CodeRabbit says is never kept or shown.
-            const scope = obj(obj(a.value).scope);
-            const text = (v) => (typeof v === "string" && v !== "" ? v : null);
-            return { kind: "ok", value: { provider: text(scope.provider), name: text(scope.name), keyType: text(obj(obj(a.value).principal).key_type) } };
-        },
-        async find() {
-            const a = await call("GET", "/v1/connections");
-            if (a.kind !== "ok")
-                return a;
-            const list = obj(a.value).connections;
-            // A list without a `connections` array isn't CodeRabbit's answer: it is a failure, never "no connection".
-            if (!Array.isArray(list))
-                return { kind: "no-answer" };
-            const ours = originOf(setup.mcpUrl);
-            const found = [];
-            for (const c of list.map(obj)) {
-                if (c.connectionName !== setup.coderabbit.serverName || ours === null || originOf(obj(c.mcp).serverOrigin) !== ours || typeof c.integrationId !== "string")
-                    continue;
-                found.push({ id: c.integrationId, updatedAt: typeof c.updatedAt === "string" ? c.updatedAt : null, mark: parseMark(c.description) });
-            }
-            return { kind: "ok", value: found };
-        },
-        async save(token, existing, mark) {
-            const a = existing === null ? await call("POST", "/v1/connections", connection(token, null, mark)) : await call("PUT", `/v1/connections/${encodeURIComponent(existing.id)}`, connection(token, existing.updatedAt, mark));
-            if (a.kind !== "ok")
-                return a;
-            // A write whose body isn't `ok: true` was not taken.
-            return obj(a.value).ok === true ? { kind: "ok", value: existing === null ? "created" : "updated" } : { kind: "no-answer" };
-        },
-        async remove(id) {
-            const a = await call("DELETE", `/v1/connections/${encodeURIComponent(id)}`);
-            if (a.kind !== "ok")
-                return a;
-            return obj(a.value).ok === true ? { kind: "ok", value: null } : { kind: "no-answer" };
-        },
-    };
-}
-//# sourceMappingURL=coderabbit.js.map
+const f=2e4;const p="https://api.coderabbit.ai";const k="Reads the conversations behind a pull request, from VibeCommit.";const b="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a\
+-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";const y=e=>e.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");const h=new RegExp(`^${y(k)} GitHub account ([a-z0-9][a-z0-9-]{0,38})\\. Conn\
+ection (${b})\\.$`);const w=e=>`${k} GitHub account ${e.account.toLowerCase()}. Connection ${e.connectionId.toLowerCase()}.`;function v(e){if(typeof e!=="string")
+return null;const c=h.exec(e);return c===null?null:{account:c[1],connectionId:c[2]}}function g(e){if(e.provider===null||e.provider.toLowerCase()!=="github")return null;
+if(e.keyType!=="user")return null;return e.name!==null&&/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(e.name)?e.name.toLowerCase():null}function A(e,c,i){const o=c.
+toLowerCase();const s=n=>i!==null&&n.account===o&&n.connectionId===i.toLowerCase();const l=e.filter(n=>n.mark!==null&&s(n.mark));if(l.length===1)return{kind:"re\
+place",id:l[0].id,updatedAt:l[0].updatedAt};if(e.length===0)return{kind:"create"};const t=e.flatMap(n=>n.mark===null||s(n.mark)?[]:[n.mark]);return{kind:"blocke\
+d",elsewhere:[...new Set(t.filter(n=>n.account!==o).map(n=>n.account))],earlier:[...new Set(t.filter(n=>n.account===o).map(n=>n.connectionId))],unmarked:e.some(
+n=>n.mark===null),ambiguous:l.length>1}}const m=e=>{if(typeof e!=="string")return null;try{return new URL(e).origin}catch{return null}};const u=e=>e!==null&&typeof e===
+"object"&&!Array.isArray(e)?e:{};function I(e){const c=e.CODERABBIT_API_URL;if(c===void 0||c==="")return p;try{const i=new URL(c);const o=i.hostname==="127.0.0.\
+1"||i.hostname==="localhost"||i.hostname==="[::1]";return o&&(i.protocol==="http:"||i.protocol==="https:")?i.origin:p}catch{return p}}function C(e,c,i,o){const s=async(t,n,r)=>{
+let a;try{a=await e(new URL(n,c),{method:t,headers:{"x-coderabbitai-api-key":i,accept:"application/json",...r===void 0?{}:{"content-type":"application/json"}},...r===
+void 0?{}:{body:JSON.stringify(r)},signal:AbortSignal.timeout(f),redirect:"error"})}catch{return{kind:"no-answer"}}if(!a.ok)return{kind:"refused",status:a.status};
+try{return{kind:"ok",value:await a.json()}}catch{return{kind:"ok",value:null}}};const l=(t,n,r)=>({mcpSettings:{userPrompt:o.coderabbit.usageGuidance},connection:{
+sourceId:"custom",connectionName:o.coderabbit.serverName,description:w(r),fieldValues:{},apiKeys:[],authKind:"mcp",connectionPurpose:"runtime_access",policyMode:"\
+read_only",mcp:{enabled:true,serverName:o.coderabbit.serverName,serverUrl:o.mcpUrl,transport:o.coderabbit.transport,authMethod:"api_keys",authHeaderName:o.coderabbit.
+authHeaderName,authHeaderValue:`${o.coderabbit.authorizationScheme} ${t}`},...n===null?{}:{expectedUpdatedAt:n}}});return{async me(){const t=await s("GET","/v1/\
+me");if(t.kind!=="ok")return t;const n=u(u(t.value).scope);const r=a=>typeof a==="string"&&a!==""?a:null;return{kind:"ok",value:{provider:r(n.provider),name:r(n.
+name),keyType:r(u(u(t.value).principal).key_type)}}},async find(){const t=await s("GET","/v1/connections");if(t.kind!=="ok")return t;const n=u(t.value).connections;
+if(!Array.isArray(n))return{kind:"no-answer"};const r=m(o.mcpUrl);const a=[];for(const d of n.map(u)){if(d.connectionName!==o.coderabbit.serverName||r===null||m(
+u(d.mcp).serverOrigin)!==r||typeof d.integrationId!=="string")continue;a.push({id:d.integrationId,updatedAt:typeof d.updatedAt==="string"?d.updatedAt:null,mark:v(
+d.description)})}return{kind:"ok",value:a}},async save(t,n,r){const a=n===null?await s("POST","/v1/connections",l(t,null,r)):await s("PUT",`/v1/connections/${encodeURIComponent(
+n.id)}`,l(t,n.updatedAt,r));if(a.kind!=="ok")return a;return u(a.value).ok===true?{kind:"ok",value:n===null?"created":"updated"}:{kind:"no-answer"}},async remove(t){
+const n=await s("DELETE",`/v1/connections/${encodeURIComponent(t)}`);if(n.kind!=="ok")return n;return u(n.value).ok===true?{kind:"ok",value:null}:{kind:"no-answ\
+er"}}}}export{p as CODERABBIT_API,k as DESCRIPTION,g as accountOf,C as codeRabbit,I as codeRabbitBase,w as markText,v as parseMark,A as pickConnection};

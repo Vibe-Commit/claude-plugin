@@ -1,61 +1,16 @@
-/** What `status` says in local mode: where the sessions are kept and how many there are, and what keeps the package from saving more. */
-import { existsSync } from "node:fs";
-import { COMMANDS } from "../copy/index.js";
-import { LOCAL } from "../copy/local.js";
-import { channelCommand } from "../install.js";
-import { lookForOldCopies } from "../client_copies.js";
-import { greetPackage, historyPath, packageFault } from "../local_package.js";
-import { readIn, readingNow } from "../old_sessions.js";
-import { deleteDue, personsEnv } from "../mode.js";
-import { labelled, renderErrorBlock, tildePath, wrap } from "../term.js";
-import { terminalSafe } from "../printable.js";
-import { waitingLines } from "./off_local.js";
-const INDENT = 4;
-const NOTHING_YET = { bytes: 0, sessions: { read: 0, waiting: 0, unreadable: 0 }, notReadYet: 0 };
-function size(bytes) {
-    if (bytes < 1_000_000)
-        return `${Math.ceil(bytes / 1_000)} KB`;
-    return bytes < 1_000_000_000 ? `${(bytes / 1_000_000).toFixed(1)} MB` : `${(bytes / 1_000_000_000).toFixed(1)} GB`;
-}
-/** The older copies of this client, what they keep from happening, and what to do about each. `again`: the command to run after the copies are gone, when recording doesn't start by itself. */
-export function oldCopyBlock(ctx, copies, what, why, again = null) {
-    return renderErrorBlock({
-        kind: "warn",
-        what,
-        why: [why, ...copies.map(({ path }) => LOCAL.copyAt(terminalSafe(tildePath(path, ctx.home)))), ...(copies.some(({ found }) => found === "plugin") ? [LOCAL.restartClaude] : [])],
-        fixLabel: LOCAL.fixLabel,
-        fixes: [...copies.flatMap(({ fix }) => fix ?? []), ...(again === null ? [] : [channelCommand(ctx.env, ctx.selfPath, again)])],
-    }, ctx.colour);
-}
-export async function localView(ctx) {
-    const due = deleteDue(ctx.home);
-    if (due !== null)
-        return { fault: "deleting", rows: [labelled(INDENT, LOCAL.modeLabel, LOCAL.deleteMode)], problem: ["", ...waitingLines(ctx, due)], json: { problem: "deleting", delete_due_ms: due } };
-    // The package makes its folder when it starts. After everything was deleted, asking alone shouldn't bring one back.
-    const said = existsSync(historyPath(ctx.home)) ? await greetPackage(ctx.home, { size: true }) : (packageFault(ctx.home) ?? NOTHING_YET);
-    const old = lookForOldCopies(ctx);
-    const token = personsEnv(ctx.env).VIBECOMMIT_TOKEN === undefined ? [] : ["", ...wrap(LOCAL.tokenIgnored, 2)];
-    const mode = labelled(INDENT, LOCAL.modeLabel, old.length > 0 ? LOCAL.modeNotYet : LOCAL.modeValue);
-    const copies = old.length === 0 ? [] : ["", ...oldCopyBlock(ctx, old, LOCAL.notLocalYetWhat, LOCAL.notLocalYetWhy)];
-    if (typeof said === "string") {
-        return {
-            fault: said,
-            rows: [mode],
-            problem: ["", ...wrap(LOCAL.fault(said), 2), `  ${LOCAL.fixLabel}:`, ...LOCAL.fixes(said).map((command) => `    ${channelCommand(ctx.env, ctx.selfPath, command)}`), ...copies, ...token],
-            json: { problem: said, old_copies: old.map(({ path }) => path) },
-        };
-    }
-    const { read, unreadable } = said.sessions;
-    const reading = readingNow(ctx.home);
-    const goOn = channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill);
-    // `backfill` tries the failed ones again with the rest.
-    const left = reading === null || reading.running ? null : reading.done < reading.of ? LOCAL.readingStopped(readIn(reading), reading.of, goOn) : reading.failed > 0 ? LOCAL.readingFailed(reading.failed, goOn) : null;
-    const earlier = reading === null ? null : reading.running ? LOCAL.reading(readIn(reading), reading.of) : reading.nowhere > 0 ? LOCAL.readNowhere(reading.nowhere) : null;
-    return {
-        fault: old.length > 0 ? "old-copy" : null,
-        rows: [mode, labelled(INDENT, LOCAL.keptLabel, LOCAL.kept(size(said.bytes ?? 0), read + said.notReadYet)), ...(said.notReadYet === 0 ? [] : [labelled(INDENT, "", LOCAL.keptSearchable(read))]), ...(earlier === null ? [] : [labelled(INDENT, LOCAL.earlierLabel, earlier)])],
-        problem: [...copies, ...(left === null ? [] : ["", ...wrap(left, 2)]), ...((reading?.never ?? 0) > 0 ? ["", ...wrap(LOCAL.neverReadable(reading.never), 2)] : []), ...(unreadable > 0 ? ["", ...wrap(LOCAL.unreadable(unreadable), 2)] : []), ...token],
-        json: { problem: old.length > 0 ? "old-copy" : null, old_copies: old.map(({ path }) => path), bytes: said.bytes, sessions: said.sessions, reading },
-    };
-}
-//# sourceMappingURL=status_local.js.map
+import{existsSync as k}from"node:fs";import{COMMANDS as L}from"../copy/index.js";import{LOCAL as o}from"../copy/local.js";import{channelCommand as f}from"../install.js";
+import{lookForOldCopies as y}from"../client_copies.js";import{greetPackage as N,historyPath as v,packageFault as M}from"../local_package.js";import{readIn as w,
+readingNow as C}from"../old_sessions.js";import{deleteDue as O,personsEnv as Y}from"../mode.js";import{labelled as d,renderErrorBlock as B,tildePath as E,wrap as m}from"../term.js";
+import{terminalSafe as I}from"../printable.js";import{waitingLines as P}from"./off_local.js";const u=4;const F={bytes:0,sessions:{read:0,waiting:0,unreadable:0},
+notReadYet:0};function S(e){if(e<1e6)return`${Math.ceil(e/1e3)} KB`;return e<1e9?`${(e/1e6).toFixed(1)} MB`:`${(e/1e9).toFixed(1)} GB`}function T(e,a,l,r,i=null){
+return B({kind:"warn",what:l,why:[r,...a.map(({path:t})=>o.copyAt(I(E(t,e.home)))),...a.some(({found:t})=>t==="plugin")?[o.restartClaude]:[]],fixLabel:o.fixLabel,
+fixes:[...a.flatMap(({fix:t})=>t??[]),...i===null?[]:[f(e.env,e.selfPath,i)]]},e.colour)}async function q(e){const a=O(e.home);if(a!==null)return{fault:"deletin\
+g",rows:[d(u,o.modeLabel,o.deleteMode)],problem:["",...P(e,a)],json:{problem:"deleting",delete_due_ms:a}};const l=k(v(e.home))?await N(e.home,{size:true}):M(e.home)??
+F;const r=y(e);const i=Y(e.env).VIBECOMMIT_TOKEN===void 0?[]:["",...m(o.tokenIgnored,2)];const t=d(u,o.modeLabel,r.length>0?o.modeNotYet:o.modeValue);const p=r.
+length===0?[]:["",...T(e,r,o.notLocalYetWhat,o.notLocalYetWhy)];if(typeof l==="string"){return{fault:l,rows:[t],problem:["",...m(o.fault(l),2),`  ${o.fixLabel}:`,
+...o.fixes(l).map(s=>`    ${f(e.env,e.selfPath,s)}`),...p,...i],json:{problem:l,old_copies:r.map(({path:s})=>s)}}}const{read:h,unreadable:g}=l.sessions;const n=C(
+e.home);const b=f(e.env,e.selfPath,L.backfill);const c=n===null||n.running?null:n.done<n.of?o.readingStopped(w(n),n.of,b):n.failed>0?o.readingFailed(n.failed,b):
+null;const _=n===null?null:n.running?o.reading(w(n),n.of):n.nowhere>0?o.readNowhere(n.nowhere):null;return{fault:r.length>0?"old-copy":null,rows:[t,d(u,o.keptLabel,
+o.kept(S(l.bytes??0),h+l.notReadYet)),...l.notReadYet===0?[]:[d(u,"",o.keptSearchable(h))],..._===null?[]:[d(u,o.earlierLabel,_)]],problem:[...p,...c===null?[]:
+["",...m(c,2)],...(n?.never??0)>0?["",...m(o.neverReadable(n.never),2)]:[],...g>0?["",...m(o.unreadable(g),2)]:[],...i],json:{problem:r.length>0?"old-copy":null,
+old_copies:r.map(({path:s})=>s),bytes:l.bytes,sessions:l.sessions,reading:n}}}export{q as localView,T as oldCopyBlock};

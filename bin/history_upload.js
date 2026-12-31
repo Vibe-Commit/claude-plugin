@@ -1,404 +1,56 @@
-/**
- * ONE SESSION OF LOCAL MODE, TO THE CLOUD. The text comes from the copy that was recorded on this computer, because the agent's own file may be gone. It goes
- * through the same upload as any session (`post.ts`), once for each repository somebody chose.
- *
- * ⛔ THE SERVER IS ASKED FIRST HOW FAR IT IS, and the upload goes on from there. It keeps a commit's place for good, and works it out from the request that
- * brings the commit: a session sent again from its start, when the server has a part of it, can put one at the wrong prompt. So nothing goes before the answer,
- * and a commit whose place the server already has is not sent. No usable answer: nothing of that session is sent.
- *
- * ⛔ EVERY COMMIT GOES WITH ITS PLACE, as the line it came after (`x-commits-pos`), in the piece that holds that line. One without a place isn't sent.
- */
-import { zstdCompressSync } from "node:zlib";
-import { elsewhereLine } from "./elsewhere_line.js";
-import { planTrailer } from "./commit_files.js";
-import { classify, deltaLimits } from "./policy.js";
-import { buildIngestHeaders, send } from "./post.js";
-import { overwriteSecretsInSpan } from "./secrets/overwrite.js";
-import { MAX_CLOSING_SHAS, MAX_INFERRED_PAIRS, MAX_SPOOLED_PAIRS, MAX_SPOOLED_SHAS, WIRE_RUNGS } from "./spool.js";
-const NO_BYTES = zstdCompressSync(Buffer.alloc(0));
-/** The words the server knows. */
-const RUNGS = new Set(WIRE_RUNGS);
-/** How many lines begin at or before `byte`. */
-const lineAt = (starts, byte) => {
-    let [low, high] = [0, starts.length];
-    while (low < high) {
-        const middle = (low + high) >> 1;
-        if (starts[middle] <= byte)
-            low = middle + 1;
-        else
-            high = middle;
-    }
-    return low;
-};
-/** Where each line of a piece begins, in the file. */
-function lineStarts(piece, from) {
-    const starts = piece.length === 0 ? [] : [from];
-    const bytes = Buffer.from(piece.buffer, piece.byteOffset, piece.byteLength);
-    for (let at = bytes.indexOf(0x0a); at !== -1 && at + 1 < bytes.length; at = bytes.indexOf(0x0a, at + 1))
-        starts.push(from + at + 1);
-    return starts;
-}
-const inside = (starts, ranges) => ranges === undefined ? [] : starts.flatMap((start, line) => (ranges.some(([from, to]) => from <= start && start < to) ? [line] : []));
-class Stop extends Error {
-    result;
-    constructor(result) {
-        super(result.kind);
-        this.result = result;
-    }
-}
-/** One request, and what its answer means for the session. */
-class Copier {
-    r;
-    /** The session's ID in the account, once an answer said it. */
-    conversation;
-    /** Where the last piece of the main file began that was answered. */
-    reached = 0;
-    lost;
-    partly;
-    skipped;
-    constructor(r) {
-        this.r = r;
-        this.lost = new Set(r.under?.lost);
-        this.partly = r.under?.partly === true;
-        this.skipped = r.under?.skipped === true;
-    }
-    note(shas) {
-        this.r.note?.({ shas, lost: [...this.lost], partly: this.partly, ...(this.skipped ? { skipped: true } : {}) });
-    }
-    headers(delta) {
-        const { session } = this.r.exported;
-        return buildIngestHeaders(this.r.credential, {
-            sessionId: session.session_id,
-            repoSlug: this.r.slug,
-            agent: session.agent,
-            ...(typeof session.folder === "string" ? { sessionFolder: session.folder } : {}),
-            ...delta,
-        });
-    }
-    async post(headers, body) {
-        const outcome = await send(this.r.url, headers, body, this.r.timeoutMs, { readPlace: true });
-        if (!this.r.held())
-            throw new Stop({ kind: "stopped" });
-        if (outcome.kind === "response" && this.conversation === undefined && outcome.place?.conversation !== undefined) {
-            this.conversation = outcome.place.conversation;
-            this.r.named?.(this.conversation);
-        }
-        const means = classify(outcome);
-        if (outcome.kind === "unreachable")
-            throw new Stop({ kind: "later" });
-        if (means === "later")
-            throw new Stop({ kind: "later", status: outcome.status, ...(outcome.detail === null ? {} : { code: outcome.detail.code }), ...(outcome.retryAfterMs === null ? {} : { retryAfterMs: outcome.retryAfterMs }) });
-        if (means === "fatal")
-            throw new Stop({ kind: "signed-out" });
-        return outcome;
-    }
-    go() {
-        if (!this.r.before())
-            throw new Stop({ kind: "stopped" });
-    }
-    /**
-     * How far is the server with this file? An empty request at byte 1: it can't be taken for a session that begins anew, and holds nothing to store. For a
-     * session the server doesn't know it makes a conversation with nothing in it, which the next request fills. So it's asked right before that one.
-     */
-    async place(fileKey) {
-        this.go();
-        const { status, place } = await this.post(this.headers({ seq: 2, byteOffset: 1, fileKey }), NO_BYTES);
-        if (status !== 200)
-            throw new Stop({ kind: "refused" });
-        if (place === undefined)
-            throw new Stop({ kind: "later" });
-        // Nothing was there before the question.
-        return place.offset <= 1 ? { offset: 0, seq: place.seq } : place;
-    }
-    /** ⛔ The server's place has to be the end of a line of this copy. Where it isn't, the server has something else under this session. */
-    async goesOn(file, { offset }) {
-        if (offset === 0)
-            return true;
-        const before = await this.piece(file, offset - 1);
-        return before === null || before.from >= offset || before.bytes[0] === 0x0a;
-    }
-    /** The next piece of the saved copy at or after `from`. Null: there's no more. ⛔ Not to be taken for the end: part of a damaged copy is answered so too. */
-    async piece(file, from) {
-        const end = file.spans.at(-1)?.[1] ?? 0;
-        if (from >= end)
-            return null;
-        const answer = await this.r.ask({ schema: 1, session_id: this.r.exported.session.session_id, file: file.file, from });
-        const at = Number(answer.headers["x-from"]);
-        if (answer.status === 404)
-            return null;
-        if (answer.status !== 200 || !Number.isSafeInteger(at) || at < from || answer.body.length === 0)
-            throw new Stop(answer.status === 503 ? { kind: "later", local: true } : { kind: "unreadable" });
-        // ⛔ Not past the end that was named: the copy can have grown since.
-        return at >= end ? null : { from: at, bytes: answer.body.subarray(0, end - at) };
-    }
-    /** Send a file from the server's place to its end. */
-    async sendFile(file, start, carry) {
-        const limits = deltaLimits(false);
-        const labels = file.labels?.[this.r.repo];
-        const isSaved = (from, to) => from < to && file.spans.some(([a, b]) => a < to && b > from);
-        let { offset, seq } = start;
-        let next = await this.piece(file, offset);
-        while (next !== null) {
-            let { from, bytes } = next;
-            if (isSaved(offset, from))
-                this.partly = this.skipped = true;
-            const following = await this.piece(file, from + bytes.length);
-            while (bytes.length > 0) {
-                const starts = lineStarts(bytes, from);
-                let lines = carry.lines(starts, from + bytes.length);
-                let made = this.body(bytes, starts, lines, labels);
-                // One request can hold less than a piece. ⛔ Only a single line is ever too long.
-                while (lines > 1 && (made.frame.length > limits.frameBytes || made.size > limits.rawBytes))
-                    made = this.body(bytes, starts, (lines = lines >> 1), labels);
-                const size = made.size;
-                const isLast = following === null && size === bytes.length;
-                if (made.frame.length > limits.frameBytes || size > limits.rawBytes) {
-                    // One line longer than a request may be: it's left out, as in any upload.
-                    this.partly = this.skipped = true;
-                    if (isLast)
-                        await this.request(file.file, (seq += 1), from + size, NO_BYTES, carry.take({ from: from + size, to: from + size, starts: [], isLast }));
-                }
-                else {
-                    await this.request(file.file, (seq += 1), from, made.frame, carry.take({ from, to: from + size, starts: starts.slice(0, lines), isLast }), made.label);
-                }
-                from += size;
-                bytes = bytes.subarray(size);
-            }
-            offset = from;
-            next = following;
-        }
-        if (isSaved(offset, Infinity))
-            this.partly = true;
-        return seq;
-    }
-    body(bytes, starts, lines, labels) {
-        const size = lines === starts.length ? bytes.length : starts[lines] - starts[0];
-        const taken = starts.slice(0, lines);
-        const label = labels === undefined ? null : elsewhereLine(inside(taken, labels.elsewhere), inside(taken, labels.placed));
-        // The copy was made with secrets overwritten. Once more, by the rules of this version: it never changes a length.
-        const text = overwriteSecretsInSpan(Buffer.from(bytes.subarray(0, size)));
-        return { size, frame: zstdCompressSync(label === null ? text : Buffer.concat([text, label])), label: label?.length ?? 0 };
-    }
-    async request(fileKey, seq, byteOffset, frame, load, label = 0) {
-        const { commits, positions, rewrites, inferred, final, omitted, settle } = load;
-        this.go();
-        for (const { sha } of omitted)
-            this.lost.add(sha);
-        if (commits.length + omitted.length > 0 || this.partly)
-            this.note(commits.map(({ sha }) => sha));
-        const observed = {
-            shas: commits.map(({ sha }) => sha),
-            attributions: commits.map(({ evidence }) => evidence),
-            files: commits.map(({ paths }) => paths ?? []),
-            count: commits.length,
-        };
-        const withFiles = planTrailer({ granted: true, isLast: true, lean: false, frameBytes: deltaLimits(false).frameBytes, commits: observed }, frame);
-        const headers = this.headers({
-            seq,
-            byteOffset,
-            fileKey,
-            final,
-            ...(commits.length === 0 ? {} : { commits: observed, commitsPos: positions.join(",") }),
-            ...(rewrites.length === 0 ? {} : { rewrites }),
-            ...(inferred.length === 0 ? {} : { inferredRewrites: inferred }),
-            ...(label === 0 ? {} : { elsewhereLength: label }),
-            ...(withFiles === null ? {} : { commitFilesLength: withFiles.length }),
-        });
-        const { status, commitsRetry, captureId, inferredStored } = await this.post(headers, withFiles?.body ?? frame);
-        if (status !== 200)
-            throw new Stop({ kind: "refused" });
-        if (fileKey === "main")
-            this.reached = byteOffset;
-        // Asked for again because no turn was closed: the turn is still open, and the next piece begins in it. After a closed turn that place would be wrong, so
-        // these stay without a link, and are counted.
-        const again = captureId === "" ? (commitsRetry ?? []) : [];
-        if (captureId !== "")
-            for (const sha of commitsRetry ?? [])
-                this.lost.add(sha);
-        settle(new Set(again));
-        if (commits.length > 0)
-            this.note(again);
-        return inferredStored;
-    }
-    /** What is known about rewritten commits needs no place: requests of their own, with no bytes. ⛔ Before the text: a stop after that would end the session without them. */
-    async sendRewrites(rewrites, { offset, seq: last }) {
-        let seq = last;
-        for (const pairs of pairsOf(rewrites)) {
-            // It says how many of the inferred ones it stored. None: once or twice more, as any upload does.
-            for (let tries = 0; tries < 3; tries += 1)
-                if ((await this.request("main", (seq += 1), Math.max(1, offset), NO_BYTES, { ...NOTHING, ...pairs })) !== 0 || pairs.inferred.length === 0)
-                    break;
-        }
-        return seq;
-    }
-}
-const NOTHING = { commits: [], positions: [], rewrites: [], inferred: [], final: false, omitted: [], settle: () => { } };
-const EMPTY = { lines: (starts) => starts.length, take: () => NOTHING };
-/** Which commits go with which piece of the main file. The last piece closes the session. */
-class Commits {
-    end;
-    closes;
-    /** They went, and no turn was closed by then. The next piece begins in their turn, so there they come before its first line. */
-    again;
-    waiting;
-    sent = new Set();
-    /** `open`: commits of the turn that is open where this upload begins. `end`: where the copy should end. */
-    constructor(commits, open, end, closes) {
-        this.end = end;
-        this.closes = closes;
-        this.again = open;
-        this.waiting = [...commits].sort((a, b) => a.byte - b.byte);
-    }
-    /** Sent, and not linked yet, because their turn is still open. */
-    get open() {
-        return this.again;
-    }
-    /** ⛔ A request takes a number of commits, and one that has to wait would come too late for its turn. So the piece ends before the first that has no room. */
-    lines(starts, to) {
-        const over = this.waiting.filter(({ byte }) => byte < to)[Math.max(0, MAX_SPOOLED_SHAS - this.again.length)];
-        return over === undefined ? starts.length : Math.max(1, lineAt(starts, over.byte) - 1);
-    }
-    take({ from, to, starts, isLast }) {
-        const due = this.waiting.filter(({ byte }) => byte < to || isLast);
-        this.waiting = this.waiting.filter((commit) => !due.includes(commit));
-        const omitted = due.filter(({ byte }) => byte < from || (byte >= to && to < this.end));
-        const here = due.filter((commit) => !omitted.includes(commit));
-        // Only one line with more commits than that has no room for all of them.
-        const now = [...this.again.map((commit) => ({ commit, at: "b" })), ...here.map((commit) => ({ commit, at: String(lineAt(starts, commit.byte) || "b") }))].slice(0, MAX_CLOSING_SHAS);
-        return {
-            ...NOTHING,
-            commits: now.map(({ commit }) => commit),
-            positions: now.map(({ at }) => at),
-            final: isLast && this.closes,
-            omitted,
-            settle: (again) => {
-                for (const { commit } of now)
-                    this.sent.add(commit.sha);
-                this.again = now.flatMap(({ commit }) => (again.has(commit.sha) ? [commit] : []));
-            },
-        };
-    }
-}
-/** One session's copy for one repository. Never throws. */
-export async function uploadCopy(r) {
-    const copier = new Copier(r);
-    const named = () => (copier.conversation === undefined ? {} : { conversation: copier.conversation });
-    const { session, commits, rewrites } = r.exported;
-    const main = session.files.find(({ file }) => file === "main");
-    const end = main?.spans.at(-1)?.[1];
-    if (main === undefined || end === undefined)
-        return { kind: "unreadable" };
-    try {
-        const place = await copier.place("main");
-        const unsure = new Set(r.under?.shas);
-        const reached = { main: Math.max(end, place.offset) };
-        let highest = place.seq;
-        const isThere = place.offset >= end && unsure.size === 0;
-        if (!isThere && !(await copier.goesOn(main, place)))
-            return { kind: "refused" };
-        // Sub-agents first: a turn is closed with what they did in it.
-        for (const file of session.files) {
-            if (file === main)
-                continue;
-            const at = await copier.place(file.file);
-            if (!(await copier.goesOn(file, at))) {
-                copier.partly = true;
-                continue;
-            }
-            // ⛔ A session that is whole there stays exactly as it is. Its last turn is closed, and what a sub-agent's file brings later belongs to no turn: nobody would see it.
-            if (isThere && r.goesOn !== true) {
-                if (at.offset < (file.spans.at(-1)?.[1] ?? 0))
-                    copier.partly = true;
-                reached[file.file] = at.offset;
-                continue;
-            }
-            highest = Math.max(highest, await copier.sendFile(file, at, EMPTY));
-            reached[file.file] = Math.max(file.spans.at(-1)?.[1] ?? 0, at.offset);
-        }
-        if (isThere)
-            return { kind: "there", without: copier.lost.size, partly: copier.partly, ...(copier.skipped ? { skipped: true } : {}), ...named(), reached: { seq: highest, files: reached, open: [] } };
-        const mine = commits.filter((commit) => commit.repo === r.repo);
-        const placed = mine.filter(({ byte, evidence }) => byte !== null && RUNGS.has(evidence));
-        // ⛔ Before the account's place, only a commit of the turn that is open there may go: before the first line that goes now is that turn's place, and a wrong
-        // one for a turn that is closed. A request whose answer nobody heard was taken with the bytes the account has, so its other commits are there.
-        const isOpen = ({ byte, sha, turn_to: to }) => byte < place.offset && (to === null || to > place.offset || (to === place.offset && unsure.has(sha)));
-        // Past the place where it was asked for again, a commit that waits went with such a request too. Its turn is open there still only if Local's copy says so.
-        const asked = place.offset === 0 ? [] : (r.waits ?? []);
-        const waits = asked.filter((one) => place.offset <= one.byte || placed.some((commit) => commit.sha === one.sha && isOpen(commit)));
-        const others = placed.filter(({ sha }) => !asked.some((one) => one.sha === sha));
-        const carry = new Commits(others.filter(({ byte }) => byte >= place.offset), [...waits, ...others.filter(isOpen)], end, r.goesOn !== true);
-        for (const { sha } of asked)
-            if (!waits.some((one) => one.sha === sha))
-                carry.sent.add(sha);
-        const told = await copier.sendRewrites(rewrites.filter(({ repo }) => repo === r.repo), place);
-        let seq = await copier.sendFile(main, { ...place, seq: told }, carry);
-        // Local's copy has lost all of it that should go now.
-        if (seq === told && place.offset < end)
-            return { kind: "unreadable" };
-        // All of it went before, and nobody heard the answer to the last request.
-        if (place.offset >= end)
-            await copier.request("main", (seq += 1), end, NO_BYTES, carry.take({ from: end, to: end, starts: [], isLast: true }));
-        return { kind: "moved", shas: [...carry.sent], without: mine.length - placed.length + copier.lost.size, partly: copier.partly, ...(copier.skipped ? { skipped: true } : {}), ...named(), reached: { seq: Math.max(highest, seq), files: reached, open: carry.open } };
-    }
-    catch (error) {
-        // Only the package's side can throw something else: `send` answers for the network.
-        const result = error instanceof Stop ? error.result : { kind: "later", local: true };
-        return result.kind === "later" ? { ...result, reached: copier.reached } : result;
-    }
-}
-/** The session's ID in the account, and the number of the last request: the question alone, for a session that goes without Local's copy. */
-export async function askConversation(r) {
-    const nothing = { session: { ...r.session, repos: [], last_ms: null, files: [] }, commits: [], rewrites: [] };
-    const copier = new Copier({ ...r, repo: r.slug, exported: nothing, ask: () => Promise.reject(new Error("not asked")) });
-    try {
-        const { seq } = await copier.place("main");
-        return { conversation: copier.conversation, seq };
-    }
-    catch (error) {
-        return error instanceof Stop ? error.result : { kind: "later" };
-    }
-}
-/** As many as one request takes: what git said, and one group of what the client worked out. */
-function pairsOf(rewrites) {
-    const exact = rewrites.filter(({ how }) => how === "git").map(({ ancestor, successor }) => `${ancestor}:${successor}`);
-    const groups = new Map();
-    for (const { how, ancestor, successor, patch_id } of rewrites) {
-        if (how !== "inferred" || patch_id === null)
-            continue;
-        const name = `${successor}:${patch_id}`;
-        groups.set(name, [...(groups.get(name) ?? []), `${ancestor}:${name}`]);
-    }
-    const inferred = [...groups.values()].map((group) => group.slice(0, MAX_INFERRED_PAIRS));
-    const out = [];
-    while (exact.length + inferred.length > 0)
-        out.push({ rewrites: exact.splice(0, MAX_SPOOLED_PAIRS), inferred: inferred.shift() ?? [] });
-    return out;
-}
-/** Bytes this repository was never sent are about another one: they go with that said. */
-export function withLabels(exported, repo) {
-    const { session } = exported;
-    return {
-        ...exported,
-        session: {
-            ...session,
-            files: session.files.map((file) => {
-                const has = file.saved?.[repo] ?? [];
-                const elsewhere = [...(file.labels?.[repo]?.elsewhere ?? [])];
-                for (const [from, to] of file.spans) {
-                    let at = from;
-                    for (const [a, b] of has) {
-                        if (b <= at || a >= to)
-                            continue;
-                        if (a > at)
-                            elsewhere.push([at, a]);
-                        at = Math.max(at, b);
-                    }
-                    if (at < to)
-                        elsewhere.push([at, to]);
-                }
-                return { ...file, labels: { [repo]: { elsewhere, placed: file.labels?.[repo]?.placed ?? [] } } };
-            }),
-        },
-    };
-}
-//# sourceMappingURL=history_upload.js.map
+import{zstdCompressSync as A}from"node:zlib";import{elsewhereLine as E}from"./elsewhere_line.js";import{planTrailer as N}from"./commit_files.js";import{classify as z,
+deltaLimits as I}from"./policy.js";import{buildIngestHeaders as P,send as F}from"./post.js";import{overwriteSecretsInSpan as C}from"./secrets/overwrite.js";import{
+MAX_CLOSING_SHAS as $,MAX_INFERRED_PAIRS as T,MAX_SPOOLED_PAIRS as G,MAX_SPOOLED_SHAS as H,WIRE_RUNGS as X}from"./spool.js";const q=A(Buffer.alloc(0));const D=new Set(
+X);const B=(f,e)=>{let[s,t]=[0,f.length];while(s<t){const n=s+t>>1;if(f[n]<=e)s=n+1;else t=n}return s};function j(f,e){const s=f.length===0?[]:[e];const t=Buffer.
+from(f.buffer,f.byteOffset,f.byteLength);for(let n=t.indexOf(10);n!==-1&&n+1<t.length;n=t.indexOf(10,n+1))s.push(e+n+1);return s}const L=(f,e)=>e===void 0?[]:f.
+flatMap((s,t)=>e.some(([n,o])=>n<=s&&s<o)?[t]:[]);class k extends Error{result;constructor(e){super(e.kind);this.result=e}}class R{r;conversation;reached=0;lost;partly;skipped;constructor(e){
+this.r=e;this.lost=new Set(e.under?.lost);this.partly=e.under?.partly===true;this.skipped=e.under?.skipped===true}note(e){this.r.note?.({shas:e,lost:[...this.lost],
+partly:this.partly,...this.skipped?{skipped:true}:{}})}headers(e){const{session:s}=this.r.exported;return P(this.r.credential,{sessionId:s.session_id,repoSlug:this.
+r.slug,agent:s.agent,...typeof s.folder==="string"?{sessionFolder:s.folder}:{},...e})}async post(e,s){const t=await F(this.r.url,e,s,this.r.timeoutMs,{readPlace:true});
+if(!this.r.held())throw new k({kind:"stopped"});if(t.kind==="response"&&this.conversation===void 0&&t.place?.conversation!==void 0){this.conversation=t.place.conversation;
+this.r.named?.(this.conversation)}const n=z(t);if(t.kind==="unreachable")throw new k({kind:"later"});if(n==="later")throw new k({kind:"later",status:t.status,...t.
+detail===null?{}:{code:t.detail.code},...t.retryAfterMs===null?{}:{retryAfterMs:t.retryAfterMs}});if(n==="fatal")throw new k({kind:"signed-out"});return t}go(){
+if(!this.r.before())throw new k({kind:"stopped"})}async place(e){this.go();const{status:s,place:t}=await this.post(this.headers({seq:2,byteOffset:1,fileKey:e}),
+q);if(s!==200)throw new k({kind:"refused"});if(t===void 0)throw new k({kind:"later"});return t.offset<=1?{offset:0,seq:t.seq}:t}async goesOn(e,{offset:s}){if(s===
+0)return true;const t=await this.piece(e,s-1);return t===null||t.from>=s||t.bytes[0]===10}async piece(e,s){const t=e.spans.at(-1)?.[1]??0;if(s>=t)return null;const n=await this.
+r.ask({schema:1,session_id:this.r.exported.session.session_id,file:e.file,from:s});const o=Number(n.headers["x-from"]);if(n.status===404)return null;if(n.status!==
+200||!Number.isSafeInteger(o)||o<s||n.body.length===0)throw new k(n.status===503?{kind:"later",local:true}:{kind:"unreadable"});return o>=t?null:{from:o,bytes:n.
+body.subarray(0,t-o)}}async sendFile(e,s,t){const n=I(false);const o=e.labels?.[this.r.repo];const h=(c,d)=>c<d&&e.spans.some(([g,y])=>g<d&&y>c);let{offset:l,seq:i}=s;
+let r=await this.piece(e,l);while(r!==null){let{from:c,bytes:d}=r;if(h(l,c))this.partly=this.skipped=true;const g=await this.piece(e,c+d.length);while(d.length>
+0){const y=j(d,c);let w=t.lines(y,c+d.length);let p=this.body(d,y,w,o);while(w>1&&(p.frame.length>n.frameBytes||p.size>n.rawBytes))p=this.body(d,y,w=w>>1,o);const m=p.
+size;const b=g===null&&m===d.length;if(p.frame.length>n.frameBytes||m>n.rawBytes){this.partly=this.skipped=true;if(b)await this.request(e.file,i+=1,c+m,q,t.take(
+{from:c+m,to:c+m,starts:[],isLast:b}))}else{await this.request(e.file,i+=1,c,p.frame,t.take({from:c,to:c+m,starts:y.slice(0,w),isLast:b}),p.label)}c+=m;d=d.subarray(
+m)}l=c;r=g}if(h(l,Infinity))this.partly=true;return i}body(e,s,t,n){const o=t===s.length?e.length:s[t]-s[0];const h=s.slice(0,t);const l=n===void 0?null:E(L(h,n.
+elsewhere),L(h,n.placed));const i=C(Buffer.from(e.subarray(0,o)));return{size:o,frame:A(l===null?i:Buffer.concat([i,l])),label:l?.length??0}}async request(e,s,t,n,o,h=0){
+const{commits:l,positions:i,rewrites:r,inferred:c,final:d,omitted:g,settle:y}=o;this.go();for(const{sha:a}of g)this.lost.add(a);if(l.length+g.length>0||this.partly)
+this.note(l.map(({sha:a})=>a));const w={shas:l.map(({sha:a})=>a),attributions:l.map(({evidence:a})=>a),files:l.map(({paths:a})=>a??[]),count:l.length};const p=N(
+{granted:true,isLast:true,lean:false,frameBytes:I(false).frameBytes,commits:w},n);const m=this.headers({seq:s,byteOffset:t,fileKey:e,final:d,...l.length===0?{}:
+{commits:w,commitsPos:i.join(",")},...r.length===0?{}:{rewrites:r},...c.length===0?{}:{inferredRewrites:c},...h===0?{}:{elsewhereLength:h},...p===null?{}:{commitFilesLength:p.
+length}});const{status:b,commitsRetry:M,captureId:S,inferredStored:v}=await this.post(m,p?.body??n);if(b!==200)throw new k({kind:"refused"});if(e==="main")this.
+reached=t;const x=S===""?M??[]:[];if(S!=="")for(const a of M??[])this.lost.add(a);y(new Set(x));if(l.length>0)this.note(x);return v}async sendRewrites(e,{offset:s,
+seq:t}){let n=t;for(const o of W(e)){for(let h=0;h<3;h+=1)if(await this.request("main",n+=1,Math.max(1,s),q,{..._,...o})!==0||o.inferred.length===0)break}return n}}
+const _={commits:[],positions:[],rewrites:[],inferred:[],final:false,omitted:[],settle:()=>{}};const U={lines:f=>f.length,take:()=>_};class Y{end;closes;again;waiting;sent=new Set;constructor(e,s,t,n){
+this.end=t;this.closes=n;this.again=s;this.waiting=[...e].sort((o,h)=>o.byte-h.byte)}get open(){return this.again}lines(e,s){const t=this.waiting.filter(({byte:n})=>n<
+s)[Math.max(0,H-this.again.length)];return t===void 0?e.length:Math.max(1,B(e,t.byte)-1)}take({from:e,to:s,starts:t,isLast:n}){const o=this.waiting.filter(({byte:r})=>r<
+s||n);this.waiting=this.waiting.filter(r=>!o.includes(r));const h=o.filter(({byte:r})=>r<e||r>=s&&s<this.end);const l=o.filter(r=>!h.includes(r));const i=[...this.
+again.map(r=>({commit:r,at:"b"})),...l.map(r=>({commit:r,at:String(B(t,r.byte)||"b")}))].slice(0,$);return{..._,commits:i.map(({commit:r})=>r),positions:i.map(({
+at:r})=>r),final:n&&this.closes,omitted:h,settle:r=>{for(const{commit:c}of i)this.sent.add(c.sha);this.again=i.flatMap(({commit:c})=>r.has(c.sha)?[c]:[])}}}}async function se(f){
+const e=new R(f);const s=()=>e.conversation===void 0?{}:{conversation:e.conversation};const{session:t,commits:n,rewrites:o}=f.exported;const h=t.files.find(({file:i})=>i===
+"main");const l=h?.spans.at(-1)?.[1];if(h===void 0||l===void 0)return{kind:"unreadable"};try{const i=await e.place("main");const r=new Set(f.under?.shas);const c={
+main:Math.max(l,i.offset)};let d=i.seq;const g=i.offset>=l&&r.size===0;if(!g&&!await e.goesOn(h,i))return{kind:"refused"};for(const a of t.files){if(a===h)continue;
+const u=await e.place(a.file);if(!await e.goesOn(a,u)){e.partly=true;continue}if(g&&f.goesOn!==true){if(u.offset<(a.spans.at(-1)?.[1]??0))e.partly=true;c[a.file]=
+u.offset;continue}d=Math.max(d,await e.sendFile(a,u,U));c[a.file]=Math.max(a.spans.at(-1)?.[1]??0,u.offset)}if(g)return{kind:"there",without:e.lost.size,partly:e.
+partly,...e.skipped?{skipped:true}:{},...s(),reached:{seq:d,files:c,open:[]}};const y=n.filter(a=>a.repo===f.repo);const w=y.filter(({byte:a,evidence:u})=>a!==null&&
+D.has(u));const p=({byte:a,sha:u,turn_to:O})=>a<i.offset&&(O===null||O>i.offset||O===i.offset&&r.has(u));const m=i.offset===0?[]:f.waits??[];const b=m.filter(a=>i.
+offset<=a.byte||w.some(u=>u.sha===a.sha&&p(u)));const M=w.filter(({sha:a})=>!m.some(u=>u.sha===a));const S=new Y(M.filter(({byte:a})=>a>=i.offset),[...b,...M.filter(
+p)],l,f.goesOn!==true);for(const{sha:a}of m)if(!b.some(u=>u.sha===a))S.sent.add(a);const v=await e.sendRewrites(o.filter(({repo:a})=>a===f.repo),i);let x=await e.
+sendFile(h,{...i,seq:v},S);if(x===v&&i.offset<l)return{kind:"unreadable"};if(i.offset>=l)await e.request("main",x+=1,l,q,S.take({from:l,to:l,starts:[],isLast:true}));
+return{kind:"moved",shas:[...S.sent],without:y.length-w.length+e.lost.size,partly:e.partly,...e.skipped?{skipped:true}:{},...s(),reached:{seq:Math.max(d,x),files:c,
+open:S.open}}}catch(i){const r=i instanceof k?i.result:{kind:"later",local:true};return r.kind==="later"?{...r,reached:e.reached}:r}}async function ne(f){const e={
+session:{...f.session,repos:[],last_ms:null,files:[]},commits:[],rewrites:[]};const s=new R({...f,repo:f.slug,exported:e,ask:()=>Promise.reject(new Error("not a\
+sked"))});try{const{seq:t}=await s.place("main");return{conversation:s.conversation,seq:t}}catch(t){return t instanceof k?t.result:{kind:"later"}}}function W(f){
+const e=f.filter(({how:o})=>o==="git").map(({ancestor:o,successor:h})=>`${o}:${h}`);const s=new Map;for(const{how:o,ancestor:h,successor:l,patch_id:i}of f){if(o!==
+"inferred"||i===null)continue;const r=`${l}:${i}`;s.set(r,[...s.get(r)??[],`${h}:${r}`])}const t=[...s.values()].map(o=>o.slice(0,T));const n=[];while(e.length+
+t.length>0)n.push({rewrites:e.splice(0,G),inferred:t.shift()??[]});return n}function ie(f,e){const{session:s}=f;return{...f,session:{...s,files:s.files.map(t=>{
+const n=t.saved?.[e]??[];const o=[...t.labels?.[e]?.elsewhere??[]];for(const[h,l]of t.spans){let i=h;for(const[r,c]of n){if(c<=i||r>=l)continue;if(r>i)o.push([i,
+r]);i=Math.max(i,c)}if(i<l)o.push([i,l])}return{...t,labels:{[e]:{elsewhere:o,placed:t.labels?.[e]?.placed??[]}}}})}}}export{ne as askConversation,se as uploadCopy,ie as withLabels};

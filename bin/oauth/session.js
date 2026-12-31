@@ -1,179 +1,21 @@
-/**
- * The signed-in session on disk — the human lane's persistence.
- *
- * Lands in `~/.vibecommit/session.json` and therefore inherits the two checks
- * `credential.ts`'s `readSecretFile` makes: the DIRECTORY must not be writable
- * by group or other (`/cso` finding 3 — a writable `~/.vibecommit` lets a second
- * local account unlink the file and drop in its own), and the FILE must not be
- * readable by group or other, checked with `lstat` so a symlink cannot report
- * its target's mode instead.
- *
- * ## What is stored, and what deliberately is not
- *
- * The refresh token, the access token, the access token's expiry as an epoch
- * millisecond, and the two discovered endpoints. **Not** the code verifier or
- * the `state` — both are per-attempt secrets that die with the sign-in that
- * minted them, and a verifier surviving on disk would let a stolen code be
- * exchanged later by whoever could read the file.
- *
- * The endpoints are cached because a read verb that re-ran discovery on every
- * invocation would put two network round trips in front of every command, and
- * because the ISSUER is the value RFC 9207's `iss` check compares against — so
- * it has to be the one this session was established with, not whatever the
- * server says today.
- */
-import { chmodSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
-import { writeFileAtomic } from "../atomic_write.js";
-import { isGithubLogin } from "../github_login.js";
-import { AccessToken, RefreshToken, isAccessTokenShape, isRefreshTokenShape, readSecretFile, } from "../credential.js";
-import { modeChanged } from "../mode.js";
-import { rootDir, sessionPath, signInAttemptPath, stateDir } from "../paths.js";
-import { withRefreshLock } from "./lock.js";
-import { EXPIRY_SKEW_MS } from "./token.js";
-/** Has the access token expired, allowing for the refresh margin? */
-export function isFresh(session, nowMs) {
-    return session.tokens.expiresAtMs - EXPIRY_SKEW_MS > nowMs;
-}
-/**
- * Read the session.
- *
- * Returns a discriminated union rather than throwing, for the same reason
- * `loadCredential` does: the caller wants to distinguish "not signed in" from
- * "signed in but the file is unsafe" so it can print two different fixes.
- */
-export function loadSession(home) {
-    const path = sessionPath(home);
-    const read = readSecretFile(home, path);
-    if (read.kind !== "ok")
-        return read;
-    let doc;
-    try {
-        doc = JSON.parse(read.raw);
-    }
-    catch {
-        return { kind: "unreadable", path, cause: "form" };
-    }
-    const { refresh_token: refresh, access_token: access } = doc;
-    if (typeof refresh !== "string" || typeof access !== "string") {
-        return { kind: "unreadable", path, cause: "form" };
-    }
-    // Class before shape-of-envelope: a `vcik_` here is the interesting mistake,
-    // and reporting it as "unreadable" would send the user to fix the wrong thing.
-    if (!isRefreshTokenShape(refresh) || !isAccessTokenShape(access)) {
-        return { kind: "wrong-class", path };
-    }
-    if (typeof doc.expires_at_ms !== "number" ||
-        !Number.isFinite(doc.expires_at_ms) ||
-        typeof doc.issuer !== "string" ||
-        doc.issuer === "" ||
-        typeof doc.token_endpoint !== "string" ||
-        doc.token_endpoint === "") {
-        return { kind: "unreadable", path, cause: "form" };
-    }
-    return {
-        kind: "ok",
-        session: {
-            tokens: {
-                access: new AccessToken(access),
-                refresh: new RefreshToken(refresh),
-                expiresAtMs: doc.expires_at_ms,
-                scope: typeof doc.scope === "string" ? doc.scope : "",
-            },
-            issuer: doc.issuer,
-            tokenEndpoint: doc.token_endpoint,
-            ...(isAttempt(doc.attempt) ? { attempt: doc.attempt } : {}),
-            ...(typeof doc.account === "string" && isGithubLogin(doc.account) ? { account: doc.account } : {}),
-            ...(typeof doc.machine_id === "string" && doc.machine_id !== "" ? { machineId: doc.machine_id } : {}),
-            ...(typeof doc.upload_credential === "string" ? { uploadCredential: doc.upload_credential } : {}),
-            ...(typeof doc.signed_in_at_ms === "number" && Number.isFinite(doc.signed_in_at_ms) ? { signedInAtMs: doc.signed_in_at_ms } : {}),
-        },
-    };
-}
-const isAttempt = (value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
-/**
- * Write the session whole. 0700 on the directory, 0600 on the file.
- *
- * ⛔ TEMP + RENAME, never in place: every `vibecommit mcp` process reads this file on every call, with no lock, and an in-place write lets
- * one read half a file and tell the person they are not signed in. The `chmod` on the folder stays because `mkdirSync`'s mode is masked
- * by the umask and ignored when the folder exists; `writeFileAtomic` does the same for the file.
- *
- * ⛔ CALL IT UNDER `withRefreshLock`. A rotation and a sign-in that write at the same moment would otherwise lose one of the two.
- *
- * The two `expose()` calls here are the only ones outside the request boundary,
- * and they are unavoidable: persisting a secret means writing its bytes. They
- * are greppable, which is the property the wrapper buys.
- */
-export function saveSession(home, session) {
-    if (modeChanged(home))
-        throw new Error("this computer was switched to another mode, so the sign-in was not saved");
-    const path = sessionPath(home);
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    chmodSync(rootDir(home), 0o700);
-    const body = {
-        refresh_token: session.tokens.refresh.expose(),
-        access_token: session.tokens.access.expose(),
-        expires_at_ms: session.tokens.expiresAtMs,
-        scope: session.tokens.scope,
-        issuer: session.issuer,
-        token_endpoint: session.tokenEndpoint,
-        // `JSON.stringify` leaves out the ones this sign-in does not have.
-        attempt: session.attempt,
-        account: session.account,
-        machine_id: session.machineId,
-        upload_credential: session.uploadCredential,
-        signed_in_at_ms: session.signedInAtMs,
-    };
-    writeFileAtomic(path, `${JSON.stringify(body, null, 2)}\n`, 0o600);
-}
-/** The last attempt number handed out, or 0. A lost or unreadable counter is safe: the saved session's own number is the other floor. */
-function lastAttempt(home) {
-    try {
-        const value = JSON.parse(readFileSync(signInAttemptPath(home), "utf8")).attempt;
-        return isAttempt(value) ? value : 0;
-    }
-    catch {
-        return 0;
-    }
-}
-/** The attempt that saved the session now on disk. 0: none, or one an older version saved. */
-function savedAttempt(home) {
-    const load = loadSession(home);
-    return load.kind === "ok" ? (load.session.attempt ?? 0) : 0;
-}
-/**
- * Number a sign-in as it STARTS. A sign-in can wait five minutes for a person, in a background process, while another one starts and
- * finishes, so "which is newer" is decided here and not by who saves last.
- */
-export async function beginSignIn(home) {
-    // The lock file lives in this folder, and a first sign-in has no folder yet.
-    mkdirSync(rootDir(home), { recursive: true, mode: 0o700 });
-    const locked = await withRefreshLock(home, async () => {
-        const attempt = Math.max(lastAttempt(home), savedAttempt(home)) + 1;
-        mkdirSync(stateDir(home), { recursive: true, mode: 0o700 });
-        writeFileAtomic(signInAttemptPath(home), `${JSON.stringify({ attempt })}\n`, 0o600);
-        return attempt;
-    });
-    return locked.kind === "ok" ? { kind: "ok", attempt: locked.value } : { kind: "busy" };
-}
-/**
- * Save a finished sign-in, unless a newer one is already saved. `alongside` writes what belongs with it (the upload credential) under the
- * same lock and the same check, so the two are always from one sign-in. False from it: it could not, so the sign-in is not saved either.
- */
-export async function saveSignIn(home, session, alongside = () => true) {
-    const locked = await withRefreshLock(home, async () => {
-        // ⛔ Under the lock: the switch writes the mode first and deletes the saved sign-in under this lock, so a sign-in is deleted there or not saved here.
-        if (modeChanged(home))
-            return { kind: "mode-changed" };
-        if (savedAttempt(home) > session.attempt)
-            return { kind: "superseded" };
-        // Read here and not before the wait: another process may have renewed it since, and only the newest token ends it.
-        const before = loadSession(home);
-        if (!alongside())
-            return { kind: "refused" };
-        saveSession(home, session);
-        return { kind: "saved", replaced: before.kind === "ok" ? before.session : null };
-    });
-    return locked.kind === "ok" ? locked.value : { kind: "busy" };
-}
-//# sourceMappingURL=session.js.map
+import{chmodSync as l,mkdirSync as s,readFileSync as g}from"node:fs";import{dirname as y}from"node:path";import{writeFileAtomic as a}from"../atomic_write.js";import{
+isGithubLogin as h}from"../github_login.js";import{AccessToken as S,RefreshToken as b,isAccessTokenShape as x,isRefreshTokenShape as w,readSecretFile as A}from"../credential.js";
+import{modeChanged as c}from"../mode.js";import{rootDir as d,sessionPath as p,signInAttemptPath as u,stateDir as v}from"../paths.js";import{withRefreshLock as m}from"./lock.js";
+import{EXPIRY_SKEW_MS as I}from"./token.js";function L(n,e){return n.tokens.expiresAtMs-I>e}function f(n){const e=p(n);const r=A(n,e);if(r.kind!=="ok")return r;
+let t;try{t=JSON.parse(r.raw)}catch{return{kind:"unreadable",path:e,cause:"form"}}const{refresh_token:i,access_token:o}=t;if(typeof i!=="string"||typeof o!=="st\
+ring"){return{kind:"unreadable",path:e,cause:"form"}}if(!w(i)||!x(o)){return{kind:"wrong-class",path:e}}if(typeof t.expires_at_ms!=="number"||!Number.isFinite(t.
+expires_at_ms)||typeof t.issuer!=="string"||t.issuer===""||typeof t.token_endpoint!=="string"||t.token_endpoint===""){return{kind:"unreadable",path:e,cause:"for\
+m"}}return{kind:"ok",session:{tokens:{access:new S(o),refresh:new b(i),expiresAtMs:t.expires_at_ms,scope:typeof t.scope==="string"?t.scope:""},issuer:t.issuer,tokenEndpoint:t.
+token_endpoint,...k(t.attempt)?{attempt:t.attempt}:{},...typeof t.account==="string"&&h(t.account)?{account:t.account}:{},...typeof t.machine_id==="string"&&t.machine_id!==
+""?{machineId:t.machine_id}:{},...typeof t.upload_credential==="string"?{uploadCredential:t.upload_credential}:{},...typeof t.signed_in_at_ms==="number"&&Number.
+isFinite(t.signed_in_at_ms)?{signedInAtMs:t.signed_in_at_ms}:{}}}}const k=n=>typeof n==="number"&&Number.isSafeInteger(n)&&n>0;function M(n,e){if(c(n))throw new Error(
+"this computer was switched to another mode, so the sign-in was not saved");const r=p(n);s(y(r),{recursive:true,mode:448});l(d(n),448);const t={refresh_token:e.
+tokens.refresh.expose(),access_token:e.tokens.access.expose(),expires_at_ms:e.tokens.expiresAtMs,scope:e.tokens.scope,issuer:e.issuer,token_endpoint:e.tokenEndpoint,
+attempt:e.attempt,account:e.account,machine_id:e.machineId,upload_credential:e.uploadCredential,signed_in_at_ms:e.signedInAtMs};a(r,`${JSON.stringify(t,null,2)}\
+
+`,384)}function N(n){try{const e=JSON.parse(g(u(n),"utf8")).attempt;return k(e)?e:0}catch{return 0}}function _(n){const e=f(n);return e.kind==="ok"?e.session.attempt??
+0:0}async function $(n){s(d(n),{recursive:true,mode:448});const e=await m(n,async()=>{const r=Math.max(N(n),_(n))+1;s(v(n),{recursive:true,mode:448});a(u(n),`${JSON.
+stringify({attempt:r})}
+`,384);return r});return e.kind==="ok"?{kind:"ok",attempt:e.value}:{kind:"busy"}}async function G(n,e,r=()=>true){const t=await m(n,async()=>{if(c(n))return{kind:"\
+mode-changed"};if(_(n)>e.attempt)return{kind:"superseded"};const i=f(n);if(!r())return{kind:"refused"};M(n,e);return{kind:"saved",replaced:i.kind==="ok"?i.session:
+null}});return t.kind==="ok"?t.value:{kind:"busy"}}export{$ as beginSignIn,L as isFresh,f as loadSession,M as saveSession,G as saveSignIn};

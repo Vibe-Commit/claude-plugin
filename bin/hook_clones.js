@@ -1,43 +1,6 @@
-/** The clones that got our git hooks in local mode, so that `off --local --delete` can take them out of every one. It lies with the local records and goes with them. */
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { machineDir, modeAt } from "./mode.js";
-import { stateDir } from "./paths.js";
-const listPath = (home) => join(stateDir(home), "hook-clones");
-/** Local mode's list, asked from the cloud's mode. */
-export const localClones = (home) => clonesIn(join(machineDir(home), "local", "state", "hook-clones"));
-export const hookClones = (home) => clonesIn(listPath(home));
-function clonesIn(path) {
-    try {
-        return readFileSync(path, "utf8").split("\n").flatMap((line) => {
-            try {
-                const path = JSON.parse(line);
-                return typeof path === "string" ? [path] : [];
-            }
-            catch {
-                return []; // the empty end, or a line that was cut off
-            }
-        });
-    }
-    catch {
-        return [];
-    }
-}
-/** Never throws: a hook that can't be noted still does its work. In the cloud's mode nothing is noted. */
-export function noteHookClones(home, clones) {
-    if (modeAt(home) !== "local")
-        return;
-    try {
-        const known = new Set(hookClones(home));
-        const more = [...new Set(clones)].filter((clone) => !known.has(clone));
-        if (more.length === 0)
-            return;
-        mkdirSync(dirname(listPath(home)), { recursive: true, mode: 0o700 });
-        // The line break first: what a stop in the middle of a line left stays a line of its own.
-        appendFileSync(listPath(home), more.map((clone) => `\n${JSON.stringify(clone)}`).join(""), { mode: 0o600 });
-    }
-    catch {
-        // `off --local --delete` also looks at the sessions' own records.
-    }
-}
-//# sourceMappingURL=hook_clones.js.map
+import{appendFileSync as a,mkdirSync as l,readFileSync as p}from"node:fs";import{dirname as f,join as i}from"node:path";import{machineDir as m,modeAt as u}from"./mode.js";
+import{stateDir as h}from"./paths.js";const e=t=>i(h(t),"hook-clones");const w=t=>s(i(m(t),"local","state","hook-clones"));const y=t=>s(e(t));function s(t){try{
+return p(t,"utf8").split("\n").flatMap(n=>{try{const o=JSON.parse(n);return typeof o==="string"?[o]:[]}catch{return[]}})}catch{return[]}}function x(t,n){if(u(t)!==
+"local")return;try{const o=new Set(y(t));const c=[...new Set(n)].filter(r=>!o.has(r));if(c.length===0)return;l(f(e(t)),{recursive:true,mode:448});a(e(t),c.map(r=>`\
+
+${JSON.stringify(r)}`).join(""),{mode:384})}catch{}}export{y as hookClones,w as localClones,x as noteHookClones};

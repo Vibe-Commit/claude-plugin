@@ -1,260 +1,40 @@
-/**
- * `vibecommit status` from a folder that is not a git work tree — the MACHINE-level screen (0.7.0, design review D6 · 2A).
- *
- * Inside a repo `status` answers about that repo (§10.3). From anywhere else there is no repo to be about, and the old
- * answer — "Not a git repository" — was the very precondition 0.7.0 removes from `connect`. So it answers for the machine:
- * what is on, what is turned off, when anything last sent, where the dashboard is, and the three things to do next.
- *
- * Reads `grants.json`, `grants-account.json`, `projects.json` and session state; opens no transcript, makes no request and
- * writes nothing — the one bounded account sync (slice 2) is `statusVerb`'s, which runs before this and hands in its outcome.
- * It spawns one `git remote get-url` per per-clone consent (to count them as repos), and nothing else.
- *
- * ⚠ **`last sent` names no repo.** The drawn screen says `4 minutes ago · alexvibecommit/example-repo`, but session state
- * is kept under a one-way digest of the repo's path, so the machine-wide scan can say WHEN and not WHICH. Naming the repo
- * needs the digest inverted or a slug recorded beside it — a state-format change for another PR, reported to the design.
- * ⚠ **`owners` rows carry no clone count** ("3 clones here"): counting them is a filesystem scan (`scan`'s 2-3 s on a
- * heavy machine), which `status` must not pay. The row says what is true without one: later clones are covered.
- */
-import { EXIT } from "../exit.js";
-import { COMMANDS, PICKER, STATUS, URLS, relativeAge } from "../copy/index.js";
-import { LOCAL } from "../copy/local.js";
-import { emitJson } from "../json.js";
-import { terminalSafe } from "../printable.js";
-import { credentialProblemBlock } from "./credential_problem.js";
-import { authCommandFor, channelCommand } from "../install.js";
-import { loadCredential } from "../credential.js";
-import { machineCapture, machineSummary, refusedFoldersNow, undecidedNow } from "../machine_state.js";
-import { normalizeSlug } from "../consent.js";
-import { lastSendOnMachine, writtenOffOnMachine } from "../state.js";
-import { uploaderJson, uploaderRows, uploaderView } from "../uploader_view.js";
-import { LABEL_GUTTER, WRAP_COLUMNS, glyph, labelled, paint, tildePath, truncatePath, wrap } from "../term.js";
-import { writeFailure, writeLines } from "./context.js";
-import { waitingLines, waitingNames } from "./held.js";
-import { readAccountView } from "../grants_verb.js";
-import { revokeThisMachine } from "./status_account.js";
-import { heldSessionLines, heldSessions } from "../held_sessions.js";
-import { oldSignInLines } from "../old_sign_in.js";
-import { setupState } from "../setup_state.js";
-import { agentConfigWarnLines, agentOwnWayLines, hookStateLines, setupUnfinished, setupUnfinishedJson, setupUnfinishedLines } from "./status_hooks.js";
-/** §10.3 indents the gutter rows four columns under the state line. */
-const ROW_INDENT = 4;
-/** `rows` on the label gutter: the first carries the label, the rest hang under it. Values wrap at 80 columns. */
-function rows(label, values) {
-    if (values.length === 0)
-        return [];
-    const out = [];
-    let line = "";
-    const flush = () => {
-        out.push(out.length === 0 ? labelled(ROW_INDENT, label, line) : `${" ".repeat(ROW_INDENT + LABEL_GUTTER)}${line}`);
-        line = "";
-    };
-    for (const [i, value] of values.entries()) {
-        const piece = i === 0 || line === "" ? value : `, ${value}`;
-        if (line !== "" && ROW_INDENT + LABEL_GUTTER + line.length + piece.length > WRAP_COLUMNS) {
-            flush();
-            line = value;
-        }
-        else
-            line += piece;
-    }
-    flush();
-    return out;
-}
-/** A labelled row whose VALUE is a sentence: wrapped at 80 columns, the continuation hanging under the value. */
-function sentenceRow(label, text) {
-    const hang = ROW_INDENT + LABEL_GUTTER;
-    const lines = wrap(text, hang);
-    return lines.map((line, i) => (i === 0 ? labelled(ROW_INDENT, label, line.slice(hang)) : line));
-}
-/** How a repository that is on is named in its row: its slug, or its clone's path with the reason there is no slug (Q3). */
-function repoRowName(entry, home) {
-    if (entry.state === "slug" && entry.slug !== null)
-        return entry.slug;
-    const path = truncatePath(tildePath(entry.path ?? entry.key, home), 56);
-    return entry.state === "missing" ? STATUS.missingClone(path) : STATUS.noRemoteClone(path);
-}
-/** Recent sessions' repos and folders nobody has chosen or turned off (R8 · D11 · B): the hook said nothing, so this is where they wait. */
-function undecidedRows(ctx) {
-    const names = undecidedNow(ctx.home, ctx.now().getTime() - UNDECIDED_WINDOW_MS);
-    if (names.length === 0)
-        return [];
-    const shown = names.map((row) => (row.kind === "folder" || row.name.startsWith("/") ? truncatePath(tildePath(row.name, ctx.home), 56) : row.name));
-    return [
-        ...rows(STATUS.undecidedLabel, shown),
-        ...wrap(STATUS.undecidedHint(channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)), ROW_INDENT + LABEL_GUTTER),
-    ];
-}
-/** Granted folders the server refused for good (C3): the hook stopped that target and said nothing, so this is where it is named. */
-function refusedFolderRows(ctx) {
-    const refused = refusedFoldersNow(ctx.home, ctx.now().getTime() - UNDECIDED_WINDOW_MS);
-    if (refused.length === 0)
-        return [];
-    return [
-        ...rows(STATUS.refusedFolderLabel, refused.map((row) => STATUS.refusedFolder(truncatePath(tildePath(row.folder, ctx.home), 56)))),
-        ...wrap(STATUS.refusedFolderWhy, ROW_INDENT + LABEL_GUTTER),
-    ];
-}
-/** "Recent": Claude Code keeps about 30 days of transcripts, so a name older than that has nothing left to capture. */
-const UNDECIDED_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-/**
- * Slice 2 (S4), brief §3.3: what the user's account grants that this machine has not named, and the changes queued for it.
- * Between `off` and `held`; and on a machine that names nothing, right under the heading.
- */
-function accountRows(ctx, view) {
-    const out = [];
-    if (view.notHere.length > 0) {
-        // #7 (round prb1, W8): the server's names, printed as the terminal's text.
-        out.push(...rows(STATUS.accountLabel, view.notHere.map((name) => terminalSafe(name))));
-        out.push(...wrap(STATUS.accountNotHere(channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)), ROW_INDENT + LABEL_GUTTER));
-    }
-    const retrying = view.pending - view.pendingRejected;
-    if (view.pendingRejected > 0)
-        out.push(...sentenceRow(STATUS.pendingRefusedLabel, STATUS.pendingRejectedValue(view.pendingRejected)));
-    if (retrying > 0)
-        out.push(...sentenceRow(view.pendingRejected > 0 ? "" : STATUS.pendingLabel, STATUS.pendingValue(retrying)));
-    return out;
-}
-/**
- * "0.8.0 truth fixes" F6: the same `on account` and `pending` rows, for the screen of a repo. They are about the machine and the
- * account, not the repo, but they are what notice 10, `connect`'s "They stay granted on your account" and the README say `status`
- * lists, and a person reads `status` from inside a clone. Empty when there is nothing to say (or `grants.json` is unreadable).
- * Text only: the in-repo `--json` document is unchanged.
- */
-export function accountRowsFor(ctx, sync) {
-    const capture = machineCapture(ctx.home);
-    if (capture.kind === "unreadable")
-        return [];
-    const view = readAccountView(ctx.home, capture.kind === "on" ? capture.perClone.flatMap((c) => (c.slug === null ? [] : [normalizeSlug(c.slug)])) : [], sync);
-    return view === null ? [] : accountRows(ctx, view);
-}
-export function machineStatus(ctx, argv, sync = { kind: "skipped" }, deps, account = [], 
-/** `status`: what local mode has to say. */
-local = null) {
-    const capture = machineCapture(ctx.home);
-    // CR-PRB T9a (plan §4.4a). Machine-level status names no clone, so it passes no toplevels and never evaluates (b) (ENG-29).
-    const setup = setupState({ home: ctx.home, env: ctx.env, selfPath: ctx.selfPath, grantsOn: capture.kind === "on", toplevels: [], syncUnauthorized: false }, deps);
-    // Branch (a) only: the heading says setup is unfinished. Repairs never change it (ENG-3).
-    const unfinished = setupUnfinished(setup);
-    // Slice 2 (S4). `null` when `grants.json` is unreadable: the pending queue is unknowable, so no account rows.
-    const view = capture.kind === "unreadable"
-        ? null
-        : readAccountView(ctx.home, capture.kind === "on" ? capture.perClone.flatMap((c) => (c.slug === null ? [] : [normalizeSlug(c.slug)])) : [], sync);
-    const undecidedJson = argv.includes("--json") ? undecidedNow(ctx.home, ctx.now().getTime() - UNDECIDED_WINDOW_MS) : [];
-    const refusedJson = argv.includes("--json") ? refusedFoldersNow(ctx.home, ctx.now().getTime() - UNDECIDED_WINDOW_MS) : [];
-    const load = loadCredential({ env: ctx.env, home: ctx.home });
-    const last = lastSendOnMachine(ctx.home);
-    const nowMs = ctx.now().getTime();
-    const upload = uploaderView(ctx.home, ctx.env, nowMs);
-    const held = argv.includes("--json") ? heldSessions(ctx.home, ctx.env, ctx.now().getTime()) : 0;
-    const writtenOff = writtenOffOnMachine(ctx.home);
-    const waiting = waitingNames(ctx.home);
-    if (argv.includes("--json")) {
-        if (load.kind !== "ok" && load.kind !== "absent") {
-            writeFailure(ctx, credentialProblemBlock(load, authCommandFor(ctx.env, ctx.selfPath)), "status");
-            return EXIT.failure;
-        }
-        const on = capture.kind === "on";
-        emitJson(ctx.stdout, "status", on ? "on" : "off", {
-            scope: "machine",
-            owners: on ? capture.grants.owners : [],
-            repos: on ? capture.grants.repos : [],
-            excluded: on ? capture.grants.excluded : [],
-            per_clone: on ? capture.perClone.length : 0,
-            // Any-folder capture (R3 · R8): present only when there is something to say, so a machine with no folders and nothing
-            // undecided keeps the exact document it always had (the key set is a pinned contract).
-            ...(on && capture.folders.length > 0 ? { folders: capture.folders } : {}),
-            ...(undecidedJson.length > 0 ? { undecided: undecidedJson } : {}),
-            // C3: a granted folder the server refused (another member's machine uploaded that path first). Same rule: only when non-empty.
-            ...(refusedJson.length > 0 ? { refused_folders: refusedJson.map((row) => ({ folder: row.folder, at_ms: row.at })) } : {}),
-            // Admin approval is retired (spec §5.3, A78): always `[]`. The key stays so a reader of the 0.7.0+ document keeps its shape.
-            org_pending: [],
-            grants_unreadable: capture.kind === "unreadable",
-            // U7 (plan §3.8): the background uploader. ⛔ A contract change, recorded in `json-read-verbs.test.ts`.
-            uploader: uploaderJson(upload),
-            // Only when there is something to say: the key set is a pinned contract.
-            ...(held > 0 ? { held_since_local_mode: held } : {}),
-            ...(waiting.length > 0 ? { not_in_account: waiting } : {}),
-            // Slice 2 (S4): the last synced account state (`null` before the first sync); what it grants that this machine has not
-            // named (an owner as `owner/`); the changes queued for it; and how many of those the server refused in this run.
-            account: view === null || view.account === null
-                ? null
-                : {
-                    owners: view.account.owners,
-                    repos: view.account.repos,
-                    excluded: view.account.excluded,
-                    epoch: view.account.epoch,
-                    synced_at: view.account.synced_at,
-                },
-            account_not_here: view === null ? [] : view.notHere,
-            pending: view === null ? 0 : view.pending,
-            pending_rejected: view === null ? 0 : view.pendingRejected,
-            last_send: last === null ? null : { at_ms: last.at, seq: last.seq },
-            // The same object as a repository's document, zeros included, summed over the machine. ⛔ A contract change, recorded in `status-machine.test.ts`.
-            written_off: { bytes: writtenOff.bytes, gaps: writtenOff.gaps, sessions: writtenOff.sessions },
-            ...(local === null ? { dashboard: URLS.dashboard } : { local: local.json }),
-            credential: load.kind === "ok" ? load.credential.source : null,
-            // CR-PRB T9a (DX-1): present only when branch (a) holds.
-            ...setupUnfinishedJson(ctx, setup),
-        });
-        return on ? EXIT.ok : EXIT.notConnected;
-    }
-    // `ok` only when something is on and nothing was lost, as in a repository; `warn` for "nothing is" and for an unreadable file (§13.2 glyph).
-    const kind = capture.kind === "on" && !unfinished && writtenOff.gaps === 0 && local?.fault == null ? "ok" : "warn";
-    const heading = local?.fault === "deleting" ? LOCAL.deleteHeading : unfinished
-        ? STATUS.setupUnfinishedHeading
-        : capture.kind === "on"
-            ? PICKER.onFor(machineSummary(capture))
-            : STATUS.offMachine;
-    const lines = [`  ${paint(ctx.colour, kind, glyph(ctx.colour, kind))} ${paint(ctx.colour, "strong", heading)}`];
-    lines.push(...(unfinished ? setupUnfinishedLines(ctx) : []));
-    if (capture.kind === "unreadable") {
-        lines.push("", ...wrap(STATUS.grantsUnreadable(channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)), 2));
-    }
-    else if (capture.kind === "on") {
-        const { grants } = capture;
-        for (const [i, owner] of grants.owners.entries()) {
-            lines.push(labelled(ROW_INDENT, i === 0 ? STATUS.ownersLabel : "", `${owner}/  ${STATUS.ownerTail}`));
-        }
-        // ⛔ ONE LIST, whose length is the heading's count (Q3): a clone with no remote, or gone, is a row like any other.
-        lines.push(...rows(STATUS.reposLabel, capture.repoEntries.map((entry) => repoRowName(entry, ctx.home))));
-        lines.push(...rows(STATUS.foldersLabel, capture.folders.map((path) => truncatePath(tildePath(path, ctx.home), 60))));
-        lines.push(...refusedFolderRows(ctx));
-        lines.push(...rows(STATUS.offLabel, grants.excluded));
-        lines.push(...undecidedRows(ctx));
-        if (view !== null)
-            lines.push(...accountRows(ctx, view));
-        lines.push(...waitingLines(ctx, waiting, ROW_INDENT));
-    }
-    // A machine that names nothing still shows what its account grants and what is queued, right under the heading.
-    if (capture.kind === "none")
-        lines.push(...undecidedRows(ctx));
-    if (capture.kind === "none" && view !== null)
-        lines.push(...accountRows(ctx, view));
-    // Repairs (c) and (f), and the predicate's `unknown`. Machine-level, so no (b) line (none was evaluated).
-    lines.push(...hookStateLines(ctx, setup, capture.kind === "on"));
-    // T8 (4.2, DX-13): an agent config this installer refuses or cannot write (outside the 4.4a predicate).
-    lines.push(...agentConfigWarnLines(ctx));
-    if (last !== null)
-        lines.push(labelled(ROW_INDENT, local === null ? STATUS.lastSuccessLabel : LOCAL.savedLabel, relativeAge(last.at, nowMs)));
-    lines.push(...uploaderRows(upload, nowMs, ROW_INDENT, local !== null));
-    lines.push(...(local === null ? [labelled(ROW_INDENT, STATUS.dashboardLabel, paint(ctx.colour, "accent", URLS.dashboard))] : [...local.rows, ...local.problem]));
-    if (writtenOff.gaps > 0)
-        lines.push("", ...wrap(STATUS.writtenOff(writtenOff.bytes, writtenOff.sessions), 2));
-    if (capture.kind === "on")
-        lines.push(...agentOwnWayLines(ctx));
-    lines.push(...account, ...heldSessionLines(ctx), ...oldSignInLines(ctx));
-    const pairs = [
-        [STATUS.changeLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect)],
-        ...(capture.kind === "on" ? [[STATUS.turnOffInside, channelCommand(ctx.env, ctx.selfPath, COMMANDS.off)]] : []),
-        ...(local === null ? [revokeThisMachine(ctx)] : []),
-    ];
-    const width = Math.max(...pairs.map(([label]) => label.length));
-    lines.push("", ...pairs.map(([label, value]) => {
-        const painted = value.startsWith("https://") ? paint(ctx.colour, "accent", value) : value;
-        return `  ${`${label}:`.padEnd(width + 2)}${painted}`;
-    }));
-    writeLines(ctx.stdout, lines);
-    // Exit 3 when nothing is captured, as `status` in a repo that is off does — a wrapper can branch on it.
-    return capture.kind === "on" ? EXIT.ok : EXIT.notConnected;
-}
-//# sourceMappingURL=status_machine.js.map
+import{EXIT as L}from"../exit.js";import{COMMANDS as _,PICKER as Q,STATUS as s,URLS as H,relativeAge as Y}from"../copy/index.js";import{LOCAL as I}from"../copy/local.js";
+import{emitJson as Z}from"../json.js";import{terminalSafe as x}from"../printable.js";import{credentialProblemBlock as ee}from"./credential_problem.js";import{authCommandFor as ne,
+channelCommand as R}from"../install.js";import{loadCredential as oe}from"../credential.js";import{machineCapture as D,machineSummary as se,refusedFoldersNow as J,
+undecidedNow as V}from"../machine_state.js";import{normalizeSlug as q}from"../consent.js";import{lastSendOnMachine as te,writtenOffOnMachine as ie}from"../state.js";
+import{uploaderJson as re,uploaderRows as le,uploaderView as ae}from"../uploader_view.js";import{LABEL_GUTTER as c,WRAP_COLUMNS as ue,glyph as de,labelled as C,
+paint as S,tildePath as T,truncatePath as O,wrap as g}from"../term.js";import{writeFailure as pe,writeLines as he}from"./context.js";import{waitingLines as fe,waitingNames as me}from"./held.js";
+import{readAccountView as z}from"../grants_verb.js";import{revokeThisMachine as ce}from"./status_account.js";import{heldSessionLines as ge,heldSessions as we}from"../held_sessions.js";
+import{oldSignInLines as ke}from"../old_sign_in.js";import{setupState as be}from"../setup_state.js";import{agentConfigWarnLines as Le,agentOwnWayLines as _e,hookStateLines as Re,
+setupUnfinished as Ce,setupUnfinishedJson as Se,setupUnfinishedLines as Te}from"./status_hooks.js";const d=4;function w(e,o){if(o.length===0)return[];const t=[];
+let i="";const p=()=>{t.push(t.length===0?C(d,e,i):`${" ".repeat(d+c)}${i}`);i=""};for(const[u,n]of o.entries()){const m=u===0||i===""?n:`, ${n}`;if(i!==""&&d+c+
+i.length+m.length>ue){p();i=n}else i+=m}p();return t}function B(e,o){const t=d+c;const i=g(o,t);return i.map((p,u)=>u===0?C(d,e,p.slice(t)):p)}function Oe(e,o){
+if(e.state==="slug"&&e.slug!==null)return e.slug;const t=O(T(e.path??e.key,o),56);return e.state==="missing"?s.missingClone(t):s.noRemoteClone(t)}function G(e){
+const o=V(e.home,e.now().getTime()-P);if(o.length===0)return[];const t=o.map(i=>i.kind==="folder"||i.name.startsWith("/")?O(T(i.name,e.home),56):i.name);return[
+...w(s.undecidedLabel,t),...g(s.undecidedHint(R(e.env,e.selfPath,_.connect)),d+c)]}function Pe(e){const o=J(e.home,e.now().getTime()-P);if(o.length===0)return[];
+return[...w(s.refusedFolderLabel,o.map(t=>s.refusedFolder(O(T(t.folder,e.home),56)))),...g(s.refusedFolderWhy,d+c)]}const P=30*24*60*60*1e3;function $(e,o){const t=[];
+if(o.notHere.length>0){t.push(...w(s.accountLabel,o.notHere.map(p=>x(p))));t.push(...g(s.accountNotHere(R(e.env,e.selfPath,_.connect)),d+c))}const i=o.pending-o.
+pendingRejected;if(o.pendingRejected>0)t.push(...B(s.pendingRefusedLabel,s.pendingRejectedValue(o.pendingRejected)));if(i>0)t.push(...B(o.pendingRejected>0?"":s.
+pendingLabel,s.pendingValue(i)));return t}function Xe(e,o){const t=D(e.home);if(t.kind==="unreadable")return[];const i=z(e.home,t.kind==="on"?t.perClone.flatMap(
+p=>p.slug===null?[]:[q(p.slug)]):[],o);return i===null?[]:$(e,i)}function Qe(e,o,t={kind:"skipped"},i,p=[],u=null){const n=D(e.home);const m=be({home:e.home,env:e.
+env,selfPath:e.selfPath,grantsOn:n.kind==="on",toplevels:[],syncUnauthorized:false},i);const j=Ce(m);const l=n.kind==="unreadable"?null:z(e.home,n.kind==="on"?n.
+perClone.flatMap(a=>a.slug===null?[]:[q(a.slug)]):[],t);const E=o.includes("--json")?V(e.home,e.now().getTime()-P):[];const F=o.includes("--json")?J(e.home,e.now().
+getTime()-P):[];const k=oe({env:e.env,home:e.home});const b=te(e.home);const M=e.now().getTime();const W=ae(e.home,e.env,M);const v=o.includes("--json")?we(e.home,
+e.env,e.now().getTime()):0;const f=ie(e.home);const N=me(e.home);if(o.includes("--json")){if(k.kind!=="ok"&&k.kind!=="absent"){pe(e,ee(k,ne(e.env,e.selfPath)),"\
+status");return L.failure}const a=n.kind==="on";Z(e.stdout,"status",a?"on":"off",{scope:"machine",owners:a?n.grants.owners:[],repos:a?n.grants.repos:[],excluded:a?
+n.grants.excluded:[],per_clone:a?n.perClone.length:0,...a&&n.folders.length>0?{folders:n.folders}:{},...E.length>0?{undecided:E}:{},...F.length>0?{refused_folders:F.
+map(h=>({folder:h.folder,at_ms:h.at}))}:{},org_pending:[],grants_unreadable:n.kind==="unreadable",uploader:re(W),...v>0?{held_since_local_mode:v}:{},...N.length>
+0?{not_in_account:N}:{},account:l===null||l.account===null?null:{owners:l.account.owners,repos:l.account.repos,excluded:l.account.excluded,epoch:l.account.epoch,
+synced_at:l.account.synced_at},account_not_here:l===null?[]:l.notHere,pending:l===null?0:l.pending,pending_rejected:l===null?0:l.pendingRejected,last_send:b===null?
+null:{at_ms:b.at,seq:b.seq},written_off:{bytes:f.bytes,gaps:f.gaps,sessions:f.sessions},...u===null?{dashboard:H.dashboard}:{local:u.json},credential:k.kind==="\
+ok"?k.credential.source:null,...Se(e,m)});return a?L.ok:L.notConnected}const y=n.kind==="on"&&!j&&f.gaps===0&&u?.fault==null?"ok":"warn";const K=u?.fault==="del\
+eting"?I.deleteHeading:j?s.setupUnfinishedHeading:n.kind==="on"?Q.onFor(se(n)):s.offMachine;const r=[`  ${S(e.colour,y,de(e.colour,y))} ${S(e.colour,"strong",K)}`];
+r.push(...j?Te(e):[]);if(n.kind==="unreadable"){r.push("",...g(s.grantsUnreadable(R(e.env,e.selfPath,_.connect)),2))}else if(n.kind==="on"){const{grants:a}=n;for(const[
+h,U]of a.owners.entries()){r.push(C(d,h===0?s.ownersLabel:"",`${U}/  ${s.ownerTail}`))}r.push(...w(s.reposLabel,n.repoEntries.map(h=>Oe(h,e.home))));r.push(...w(
+s.foldersLabel,n.folders.map(h=>O(T(h,e.home),60))));r.push(...Pe(e));r.push(...w(s.offLabel,a.excluded));r.push(...G(e));if(l!==null)r.push(...$(e,l));r.push(...fe(
+e,N,d))}if(n.kind==="none")r.push(...G(e));if(n.kind==="none"&&l!==null)r.push(...$(e,l));r.push(...Re(e,m,n.kind==="on"));r.push(...Le(e));if(b!==null)r.push(C(
+d,u===null?s.lastSuccessLabel:I.savedLabel,Y(b.at,M)));r.push(...le(W,M,d,u!==null));r.push(...u===null?[C(d,s.dashboardLabel,S(e.colour,"accent",H.dashboard))]:
+[...u.rows,...u.problem]);if(f.gaps>0)r.push("",...g(s.writtenOff(f.bytes,f.sessions),2));if(n.kind==="on")r.push(..._e(e));r.push(...p,...ge(e),...ke(e));const A=[
+[s.changeLabel,R(e.env,e.selfPath,_.connect)],...n.kind==="on"?[[s.turnOffInside,R(e.env,e.selfPath,_.off)]]:[],...u===null?[ce(e)]:[]];const X=Math.max(...A.map(
+([a])=>a.length));r.push("",...A.map(([a,h])=>{const U=h.startsWith("https://")?S(e.colour,"accent",h):h;return`  ${`${a}:`.padEnd(X+2)}${U}`}));he(e.stdout,r);
+return n.kind==="on"?L.ok:L.notConnected}export{Xe as accountRowsFor,Qe as machineStatus};
