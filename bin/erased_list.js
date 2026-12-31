@@ -1,9 +1,10 @@
-import{chmodSync as d,mkdirSync as m,readFileSync as y,statSync as S}from"node:fs";import{join as w}from"node:path";import{writeFileAtomic as h}from"./atomic_write.js";
-import{claimPath as p}from"./hooks/fire_lock.js";import{deletedPath as f,machineDir as a}from"./mode.js";const u=e=>w(a(e),"erased-sessions");function l(e,r=u(e)){
-try{return new Set(y(r,"utf8").split("\n").filter(t=>t!==""))}catch(t){return t.code==="ENOENT"?new Set:"unreadable"}}function O(e){try{return S(f(e),{throwIfNoEntry:false})?.
-mtimeMs??Infinity}catch{return null}}function P(e,r){const t=l(e);return t==="unreadable"||t.has(r)}const E=/^[^\s]{1,200}$/;const _=15e3;const A=2e3;const L=10;
-function x(e,r){for(const t=Date.now()+A;;Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,L)){const o=p(`${e}.lock`,_);if(o!==null){try{return r()}finally{
-o.release()}}if(Date.now()>=t)return false}}function T(e,r,t=u(e)){const o=(r.add??[]).filter(n=>E.test(n));const c=new Set(r.remove??[]);if(o.length===0&&c.size===
-0)return true;try{m(a(e),{recursive:true,mode:448});d(a(e),448)}catch{return false}return x(t,()=>{const n=l(e,t);if(n==="unreadable")return false;const s=new Set(
-[...[...n].filter(i=>!c.has(i)),...o]);if(s.size===n.size&&[...s].every(i=>n.has(i)))return true;try{h(t,[...s].map(i=>`${i}
-`).join(""),384);return true}catch{return false}})}export{T as changeErased,O as deletedLastAt,f as deletedPath,u as erasedPath,P as isErased,l as readErased};
+import{chmodSync as m,mkdirSync as y,readFileSync as S,statSync as p}from"node:fs";import{join as w}from"node:path";import{writeFileAtomic as h}from"./atomic_write.js";
+import{claimPath as E}from"./hooks/fire_lock.js";import{deletedPath as u,machineDir as a}from"./mode.js";import{forgetStruck as _}from"./off_times.js";const l=t=>w(
+a(t),"erased-sessions");function d(t,r=l(t)){try{return new Set(S(r,"utf8").split("\n").filter(e=>e!==""))}catch(e){return e.code==="ENOENT"?new Set:"unreadable"}}
+function P(t){try{return p(u(t),{throwIfNoEntry:false})?.mtimeMs??Infinity}catch{return null}}function T(t,r){const e=d(t);return e==="unreadable"||e.has(r)}const A=/^[^\s]{1,200}$/;
+const L=15e3;const x=2e3;const I=10;function b(t,r){for(const e=Date.now()+x;;Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,I)){const n=E(`${t}.lock`,
+L);if(n!==null){try{return r()}finally{n.release()}}if(Date.now()>=e)return false}}function z(t,r,e=l(t)){const n=(r.add??[]).filter(o=>A.test(o));const c=new Set(
+r.remove??[]);if(n.length===0&&c.size===0)return true;try{y(a(t),{recursive:true,mode:448});m(a(t),448)}catch{return false}const f=b(e,()=>{const o=d(t,e);if(o===
+"unreadable")return false;const s=new Set([...[...o].filter(i=>!c.has(i)),...n]);if(s.size===o.size&&[...s].every(i=>o.has(i)))return true;try{h(e,[...s].map(i=>`${i}\
+
+`).join(""),384);return true}catch{return false}});if(f)_(t,n);return f}export{z as changeErased,P as deletedLastAt,u as deletedPath,l as erasedPath,T as isErased,d as readErased};
