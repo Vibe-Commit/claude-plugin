@@ -19,16 +19,16 @@
   ],
   "capture": {
     "repo": "Vibe-Commit/vibecommit-capture",
-    "commit": "1885980666a9af493094f2d84b3f81774b919bb2",
+    "commit": "d7809889956d3ab9879b0baed37788449b295869",
     "npmPackage": "@vibe-commit/capture",
-    "npmVersion": "0.33.0"
+    "npmVersion": "0.33.1"
   },
   "bundle": {
     "root": "bin",
     "algorithm": "sha256",
-    "digest": "fe794ee3f9e376115a77c74993a597350f679d35aa30095331f659a74d7f6798",
+    "digest": "26fff4f19e6d95ac017832d76264740e8bc7f59310ddc6cb2606f7f86a3875c2",
     "fileCount": 253,
-    "byteCount": 1407879,
+    "byteCount": 1411691,
     "files": {
       "account_not_here.js": "8c57ed927b90dc88a1b468925c70cf2c9a077fc54cdfd697c939ba546f1626a1",
       "agent_hooks.js": "77c3e5d1a276ffd780bb14eeab61e6e4dc6092bee77ab5d128bfbe020f613f6c",
@@ -57,7 +57,7 @@
       "client_copies.js": "79c72b9b15f132f3068816a6f8da6bfa9567f9c828533315ad85488d9d54cc30",
       "close_session.js": "948b9b78ffcb7587e48f376690960bc39017567c835e1c6d1e17f331bb71ed0b",
       "codex_children_state.js": "e30929517dad3bc16ebae3a75e319e9b35bf108c881a2665ab69966186a7bc68",
-      "codex_folders.js": "e2e74cd66431afcd7fea6b230d7d91fdc62da0fdded47370b00b447d4e718568",
+      "codex_folders.js": "10031b61fe00637683fd073f6d64828278815b570f6f72ad9ba5215aa2a72f64",
       "command_ancestry.js": "c009f45a383ca346027a6aea881a25fc80297ea1767cc16970c9e467d1bbbcfd",
       "command_folder.js": "0f8523264d91ec79a6e1d7f2364d46c77bca9b195905945922ab75d1924458ef",
       "commands/account_request.js": "f71bc733d79aa535e9752289495738f02af647dbc15f07a86f19dabc5a2f155a",
@@ -107,7 +107,7 @@
       "commit_carry.js": "90a16f9d8eb00991e902305fe9de5f05d8eacc153017e5439b1d5f515e0310a2",
       "commit_command.js": "f35781ce42b81125ebc711f5fa808ad51a51aefa29994e61dc798a214e2cf3dd",
       "commit_files.js": "4d8d7be24da6507f6bedfded3e0b9eadcf5f5933f8c292c7fe48f871b83e2e21",
-      "commit_message.js": "84c44e181c0980a4a7ef82059aae77613a115c772d1b176dd8158f56bc507ee1",
+      "commit_message.js": "520163997e0322c4455921b73a0cad5f3a8f549b8792828d9906aba91e5e1c0b",
       "commit_observation.js": "33a17f555ba93870d70fd9bbf8fdde7a41251a455a2fa719988b6deb45d7bacd",
       "commit_outbox.js": "f382d0425bfe9406ec0dc02d2a26ded5c99026cb514b7af1bc996892ad212e8e",
       "commit_pos.js": "b84f64287d9a709548a54a888880d63e50df7eafe855f8efd9765e46869e2a91",
@@ -126,7 +126,7 @@
       "copy/mcp.js": "43d88feba2e7c87029b1625b4e20c07351fcf4608e1a23eba583ae56d000b35c",
       "copy/resume.js": "7d4c146ad002e906667733db19cf06d7080ed6e6810361bc68c21c38e34a4fe0",
       "copy/sign_in.js": "2d0a2881b55a86c7329a490986c3c76c8b7745cf9e548613fcea998c8cee2f86",
-      "copy/strings.js": "07b42ca0ec1857b1c29fa027e0eb51cf26983338ca1a1713a1c19e2e1584ab88",
+      "copy/strings.js": "106d53f254ef8eb1700f4b41e99b56d88cea34a91645755bb963935ef4ab70a2",
       "copy/time.js": "6888735082b2065862572cc4b730faf905849b7c4b07adf1ea5ef24f23f23063",
       "credential.js": "51d48ae0ea26416ecd4e892baded15ad8ef365fc08c9759a2b8df9e5aa024901",
       "credential_meta.js": "e7e2c262f43809321b09044ee1b0411d004305db2f8d8cf57e055d0ab479f567",
@@ -140,7 +140,7 @@
       "erased_list.js": "dcdb2f7932679fd42c36ebab566bb895ea1b1b6c57a36d7770686e57b47ec38a",
       "event_tally.js": "5ebf77248e49d457f8c908901b699475c216e804f1af01261c40ab27d60d7d67",
       "exit.js": "d097744ad65f7af44f7082c84c3eab742588fb6a573c4d47335916f4562878de",
-      "firing.js": "aeb146230b3544ca548e4b005c2db4494c6c4cf9d6ece041a4f16503e052b05c",
+      "firing.js": "bf165bbcf94c76429ac52eaec4923f0189d374aa25e749bcf9df46b07bf51a29",
       "folder_grants.js": "688e97a8ec7e3f2f86b45c4d91d3cf08f11c2cc683b8734f90166f428bbd183e",
       "git.js": "4e1a6885a427b43b148f86a7b9062ea243d7143bf4ed0fea906f58f9ab8a3f34",
       "git_env.js": "af2b6d4f7dbbd1d56d153af9b71e881bfdc3ae826cd36eb15bbde99892c3f42a",
@@ -221,7 +221,7 @@
       "old_sign_in.js": "ff810e14549faf29ad44fa105c10fcb497b877db777de571e2eb526439f1e9b1",
       "open_turns.js": "1a9630662f050e596a5dab24fdb2d8427bc731030c5f3a2c9931052bde3160cd",
       "our_workers.js": "b223fc2d4d4dc150394837c84758d231b3ea7bdb47b54ea92ae97ec999fa00ff",
-      "outside_commits.js": "d4f9d17aa31a160a6b9b092b2c057481a426ed4abcec51ab2d8bf0c1bec7bc84",
+      "outside_commits.js": "c2e14655858eb137f866bd4a5ae7db278c9c38e4aa1030b9932ea8b38f3474f5",
       "packed_sessions.js": "f2a6eadd6a8cd8eb18923952f22d62f8c3b142be7b3bd811661949c970bf3c87",
       "paths.js": "5334ffc499dbd7a5f9b04e7b4667124a2914645e9600730b55b5d880835473dd",
       "pending_bound.js": "c228baecdc673820abb6512f66194aeb2e0b7fa575453c7aaa7643f4e10d6acd",
@@ -255,7 +255,7 @@
       "secrets/overwrite.js": "0f40fa5a70ad2f6d1533ff0766e6428a731a529966309b2c38d01b2841219eca",
       "secrets/patterns.js": "fa2b15afa9b1c15f96de3907a616c5c86b45bb9daae68c458ae5ba205da7a633",
       "session_lines.js": "11cd333a14a9cee0e49abf375a8e94ca2d3c215d80acc27a0d61c0d2548c7af9",
-      "session_targets.js": "4dc40c2a8a3b0026672dbd794940b2e0b2113c69477daf0592079cd3827989b1",
+      "session_targets.js": "668c3596d6d2e57a047bc71e79024414179c575bc892ea2cb3c8040beba347e9",
       "setup_report.js": "7ce5daee76ba25e0effdd7442206f9bd199d42dc2037357c5a73c1d5c1bd83fc",
       "setup_state.js": "6e629b4f26c1defbe62ada5aaf8761af5c7a57c6c42a37da0281493a6722a102",
       "slug_consent.js": "78ec4fc1a75fdb873f14267042da64b08f11f3e36b64e26174c62f5a5e73a113",
@@ -281,7 +281,7 @@
       "verb_help.js": "6a5b4a3129ff154fba7b5451f7d977cfca2d379a54aa7e63114866075118f3db",
       "verb_start.js": "cb65150e1331eb11ad3da2784da146596b336bbada4ea82fd36cae32fe7881ae",
       "verbs.js": "0cf959cda298d0c2f4cff6b8f8f67393b4aa86e9c531a33b32e6ffd13b2abe0f",
-      "version.js": "695e71a668c770523eebe0ea4ff1e50ff983463be19dbf376e23c06364a70513",
+      "version.js": "9efc0bc595a0f01f45393c242cebbaf2b6c45656284c735163b8a8fba9c6a980",
       "work_tree.js": "1044d0033bffc36de992fbdf43c9a69429da756c10ac8cfba8f8c1c56a595a78"
     }
   }
