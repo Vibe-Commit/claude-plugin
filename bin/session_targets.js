@@ -6,9 +6,9 @@ storedBytes as Wn}from"./bounded_id.js";import{nearestExistingPhysical as ts,pat
 import{invokesGitCommit as Gn}from"./commit_command.js";import{workTreeRootOf as $}from"./work_tree.js";import{commitsOfOff as Yn,offParts as rs}from"./off_parts.js";
 import{carriedOver as is,heldAfter as Un}from"./resume/carried_over.js";import{backgroundRefs as ls,callReachesConversationFolder as ds,callSkipKeys as us,inputNamesConversationFolder as fs,
 startedBackgroundTask as cs}from"./conversation_files.js";import{ALL_UNKNOWN as un,CodexTracker as Xn,CONVERSATION_FILE as as,endsCommit as ps,COMMIT_IN as fn,COMMIT_UNREAD as cn,
-DROPPED_CALL as $n,IdMap as Jn,fileChangePaths as je,settledCommit as hs,UNJUDGED_FILE as We,boundedIdEntries as He,carriesNames as ms,poisonRepeated as an,folderFromValue as ys,
+DROPPED_CALL as $n,IdMap as Jn,fileChangePaths as We,settledCommit as hs,UNJUDGED_FILE as Ce,boundedIdEntries as He,carriesNames as ms,poisonRepeated as an,folderFromValue as ys,
 lookupIn as Ge,placesIn as gs,ownFoldersOf as Vn,recordFolders as pn}from"./codex_folders.js";import{writeFileAtomic as ws}from"./atomic_write.js";import{captureStanding as Ye,
-normalizeSlug as Ce}from"./consent.js";import{folderStandingOf as qn}from"./folder_grants.js";import{strictRepoSlug as Qn,unlessSilent as ks}from"./git.js";import{
+normalizeSlug as Ne}from"./consent.js";import{folderStandingOf as qn}from"./folder_grants.js";import{strictRepoSlug as Qn,unlessSilent as ks}from"./git.js";import{
 identityOfEnv as vs}from"./line_keys.js";import{announcedSubagentFileKey as Ss,isInside as Zn,isInsideAny as bs,planFolders as Os,repoKeyDigest as hn,sessionFileStem as As,
 sessionsRoot as Is,sessionStatePath as Ms,sessionTargetsPath as et,subagentFileKey as _s,subagentsDir as nt,targetsDir as ye}from"./paths.js";import{onDisk as mn}from"./packed_sessions.js";
 import{confinementRoots as Es,resolveProjectKeys as tt}from"./project.js";import{redactSpan as Fs,rulesFor as Ts,rulesForTranscript as st,WRITES as Cs}from"./redact.js";
@@ -43,27 +43,27 @@ if(s>Hs)return true;let o=false;if(Array.isArray(e)){for(const r of e)if(ge(r,t,
 if(t.pathKeys.has(r)&&l!=="")n({kind:"path",value:l});else if(t.nestedJsonKeys.has(r)&&Gs(l,t,n,s+1))o=true}else if(ge(l,t,n,s+1)){o=true}}return o}function Gs(e,t,n,s){
 try{return ge(JSON.parse(e),t,n,s)}catch{return false}}function Ys(e,t,n){const s=t.codex;if(s===void 0)return false;if(ps(e))s.ended.push(t.at);const o=s.tracker.
 turn;const r=s.tracker.step(e,t.at);if(r.turnChange!==void 0&&r.turnChange!==o)s.changes.push({at:t.at,dir:r.turnChange});if(r.open!==void 0){t.opens.push({id:r.
-open.id,at:t.at,paths:r.open.paths,tool:r.open.tool,...r.open.files===void 0?{}:{files:r.open.files},...ms(r.open)?{named:true}:{}});if(n!==void 0)for(const l of[
-...r.open.paths,...r.open.evidence??[]])n({kind:"path",value:l})}if(n!==void 0)for(const l of je(e)??[])n({kind:"path",value:l});if(r.close!==void 0)t.closes.push(
-{id:r.close,at:t.at});return r.open?.overflow===true||r.collapsed===true}const Us=new Set;const Ne=e=>e!==null&&typeof e==="object"&&!Array.isArray(e);function Xs(e,t,n){
-const s=Ne(e.input)?e.input.command:null;if(n.shell===void 0||e.name!=="Bash"||typeof s!=="string"||typeof t!=="string"||!Gn(s))return null;const o=n.shell(s,t);
-return typeof o==="object"&&$(o.folder,new Map)===null?null:o}const ft=(e,t)=>{const{unread:n,...s}=e;return n!==true||t?s:{...s,incomplete:true,commit:true}};const ct=e=>e.
-length>0&&e.every(t=>Ne(t)&&t.type==="tool_use"&&typeof t.name==="string"&&Cs.has(t.name));function at(e,t,n,s=false,o){if(t.codexFolders===true)return Ys(e,n,o);
-const r=e.message;if(r===null||typeof r!=="object")return false;const l=r.content;if(!Array.isArray(l))return false;const g=e.type!=="assistant";const v=!g&&ct(
-l);for(const w of l){if(w===null||typeof w!=="object")continue;const h=w;if(h.type==="tool_use"&&typeof h.id==="string"){const k=new Set;let c=false;const a=ge(
-h.input,t,d=>{if(d.kind!=="path")return;if(Hn(d.value))c=true;else k.add(d.value)},0);const O=ns([...k])>Te;if(O)k.clear();const E=us(t.contentKeys??Us);const A=fs(
-h.input,E,t.nestedJsonKeys,void 0,typeof h.name==="string"?h.name:null)||ds(h.input,typeof e.cwd==="string"?e.cwd:null,typeof h.name==="string"?h.name:null);const b=ls(
-h.input,E);const C=g?null:Xs(h,e.cwd,t);if(C!==null&&typeof C==="object")k.add(C.folder);const R=a||c||O||A||C==="elsewhere";if(k.size>0||R||s||C!==null||b.length>
-0){n.opens.push({id:me(h.id),at:n.at,paths:[...k],...R?{incomplete:true}:{},...A?{conversation:true}:{},...v&&!R?{edit:true}:{},...g?{copy:true}:{},...C===null?
-{}:C==="unread"?{unread:true}:{commit:true},...b.length>0?{refs:b}:{}})}}else if(h.type==="tool_result"&&typeof h.tool_use_id==="string"){const k=cs(e);n.closes.
-push({id:me(h.tool_use_id),at:n.at,...k===null?{}:{background:k}})}}return false}const $s=3;const Js=5;const Vs=8;const qs=8;function Qs(e){const t=e?.changes;return t===
-void 0||t.length===0?null:t[t.length-1].dir}const wn=256;const re=4096;const kn=4096;const pt={open:wn,closed:kn,dropped:re};const Zs=4096;function eo(e){let t=Math.
-max(0,e.length-Zs);let n=0;const s=o=>es+Buffer.byteLength(o.dir??"","utf8");for(let o=t;o<e.length;o+=1)n+=s(e[o]);while(n>Te&&t<e.length-1){n-=s(e[t]);t+=1}return e.
-slice(t).map(o=>({at:o.at,dir:o.dir}))}const no=256;function Xe(e){return{v:1,sessionId:e,launchFolder:null,scan:{},calls:{},folders:{},oversize:false,failures:{},
-roots:{},unresolved:[],ledgerOnly:[],targets:[],undecided:[],stopped:{},settled:false,transcriptPath:null,firedAt:0,updatedAt:0}}function $e(e,t){let n;try{n=Fe(
-et(e,t),"utf8")}catch{return null}try{const s=JSON.parse(n);if(s===null||typeof s!=="object"||s.v!==1||s.sessionId!==t)return null;return{...Xe(t),...s}}catch{return null}}
-function Fr(e){const[t,...n]=e===null?[]:[...new Set([...Object.keys(e.roots),...e.unresolved])].map(s=>e.roots[s]);return t?.state==="repo"&&n.length===0?t.toplevel:
-null}function ht(e,t){try{const n=et(e,t.sessionId);Ut(jn(n),{recursive:true,mode:448});ws(n,`${JSON.stringify(t)}
+open.id,at:t.at,paths:r.open.paths,tool:r.open.tool,...r.open.files===void 0?{}:{files:r.open.files},...ms(r.open)?{named:true}:{},...r.open.commit===true?{commit:true}:
+{}});if(n!==void 0)for(const l of[...r.open.paths,...r.open.evidence??[]])n({kind:"path",value:l})}if(n!==void 0)for(const l of We(e)??[])n({kind:"path",value:l});
+if(r.close!==void 0)t.closes.push({id:r.close,at:t.at});return r.open?.overflow===true||r.collapsed===true}const Us=new Set;const Le=e=>e!==null&&typeof e==="ob\
+ject"&&!Array.isArray(e);function Xs(e,t,n){const s=Le(e.input)?e.input.command:null;if(n.shell===void 0||e.name!=="Bash"||typeof s!=="string"||typeof t!=="stri\
+ng"||!Gn(s))return null;const o=n.shell(s,t);return typeof o==="object"&&$(o.folder,new Map)===null?null:o}const ft=(e,t)=>{const{unread:n,...s}=e;return n!==true||
+t?s:{...s,incomplete:true,commit:true}};const ct=e=>e.length>0&&e.every(t=>Le(t)&&t.type==="tool_use"&&typeof t.name==="string"&&Cs.has(t.name));function at(e,t,n,s=false,o){
+if(t.codexFolders===true)return Ys(e,n,o);const r=e.message;if(r===null||typeof r!=="object")return false;const l=r.content;if(!Array.isArray(l))return false;const g=e.
+type!=="assistant";const v=!g&&ct(l);for(const w of l){if(w===null||typeof w!=="object")continue;const h=w;if(h.type==="tool_use"&&typeof h.id==="string"){const k=new Set;
+let c=false;const a=ge(h.input,t,d=>{if(d.kind!=="path")return;if(Hn(d.value))c=true;else k.add(d.value)},0);const O=ns([...k])>Te;if(O)k.clear();const E=us(t.contentKeys??
+Us);const A=fs(h.input,E,t.nestedJsonKeys,void 0,typeof h.name==="string"?h.name:null)||ds(h.input,typeof e.cwd==="string"?e.cwd:null,typeof h.name==="string"?h.
+name:null);const b=ls(h.input,E);const C=g?null:Xs(h,e.cwd,t);if(C!==null&&typeof C==="object")k.add(C.folder);const R=a||c||O||A||C==="elsewhere";if(k.size>0||
+R||s||C!==null||b.length>0){n.opens.push({id:me(h.id),at:n.at,paths:[...k],...R?{incomplete:true}:{},...A?{conversation:true}:{},...v&&!R?{edit:true}:{},...g?{copy:true}:
+{},...C===null?{}:C==="unread"?{unread:true}:{commit:true},...b.length>0?{refs:b}:{}})}}else if(h.type==="tool_result"&&typeof h.tool_use_id==="string"){const k=cs(
+e);n.closes.push({id:me(h.tool_use_id),at:n.at,...k===null?{}:{background:k}})}}return false}const $s=3;const Js=5;const Vs=8;const qs=8;function Qs(e){const t=e?.
+changes;return t===void 0||t.length===0?null:t[t.length-1].dir}const wn=256;const re=4096;const kn=4096;const pt={open:wn,closed:kn,dropped:re};const Zs=4096;function eo(e){
+let t=Math.max(0,e.length-Zs);let n=0;const s=o=>es+Buffer.byteLength(o.dir??"","utf8");for(let o=t;o<e.length;o+=1)n+=s(e[o]);while(n>Te&&t<e.length-1){n-=s(e[t]);
+t+=1}return e.slice(t).map(o=>({at:o.at,dir:o.dir}))}const no=256;function Xe(e){return{v:1,sessionId:e,launchFolder:null,scan:{},calls:{},folders:{},oversize:false,
+failures:{},roots:{},unresolved:[],ledgerOnly:[],targets:[],undecided:[],stopped:{},settled:false,transcriptPath:null,firedAt:0,updatedAt:0}}function $e(e,t){let n;
+try{n=Fe(et(e,t),"utf8")}catch{return null}try{const s=JSON.parse(n);if(s===null||typeof s!=="object"||s.v!==1||s.sessionId!==t)return null;return{...Xe(t),...s}}catch{
+return null}}function Fr(e){const[t,...n]=e===null?[]:[...new Set([...Object.keys(e.roots),...e.unresolved])].map(s=>e.roots[s]);return t?.state==="repo"&&n.length===
+0?t.toplevel:null}function ht(e,t){try{const n=et(e,t.sessionId);Ut(jn(n),{recursive:true,mode:448});ws(n,`${JSON.stringify(t)}
 `,384);return true}catch{return false}}function Tr(e,t=ye(e)){let n;try{n=Ee(t)}catch{return[]}const s=[];for(const o of n){if(!o.endsWith(".targets"))continue;
 const r=de(t,o);try{const l=JSON.parse(Fe(r,"utf8"));if(l===null||typeof l!=="object"||l.v!==1||typeof l.sessionId!=="string")continue;s.push({path:r,mtimeMs:rn(
 r).mtimeMs,record:{...Xe(l.sessionId),...l}})}catch{continue}}return s}function Cr(e,t){let n;try{n=Ee(ye(e))}catch{return[]}const s=new Map;for(const o of n){if(!o.
@@ -98,7 +98,7 @@ isolatesContentRecords}function ao(e,t,n){const s=dn.filter(r=>Zn(r.transcriptRo
 t,n);return{cwdKeys:s.length===1?s[0].cwdKeys:dn.flatMap(r=>r.cwdKeys),pathKeys:o.pathKeys,nestedJsonKeys:o.nestedJsonKeys,contentKeys:o.contentKeys,...s.length===
 1&&s[0].redaction==="claude-code"?{trackCalls:true,shell:Sn(e)}:{},...s.length===1&&s[0].redaction==="codex-cli"?{trackCalls:true,codexFolders:true,shell:Sn(e)}:
 {},...s.length===1&&s[0].redaction==="antigravity"?{shell:Sn(e)}:{},...o.pi===void 0?{}:{places:o.pi.places}}}const Sn=e=>{const t=new Map;const n=s=>$(s,t);return(s,o)=>{
-const r=os(s,o,e,n);return typeof r==="object"&&n(r.folder)===null&&n(o)!==null?"elsewhere":r}};function ve(e){return ts(e)}function Le(e,t){const n=t?.get(e);if(n!==
+const r=os(s,o,e,n);return typeof r==="object"&&n(r.folder)===null&&n(o)!==null?"elsewhere":r}};function ve(e){return ts(e)}function Ke(e,t){const n=t?.get(e);if(n!==
 void 0)return n;const s=ln(e)&&ve(e)===null;t?.set(e,s);return s}const yt=new WeakMap;function po(e){if(e===void 0)return void 0;let t=yt.get(e);if(t===void 0){
 t={sessions:new Map(e.sessions??[]),cells:new Map(e.cells??[])};yt.set(e,t)}return t}function gt(e,t){const n=[];for(const[s,o]of e??[]){const r=o.dirs.filter(g=>g.
 at<t);const l=o.unknownAt!==void 0&&o.unknownAt<t?o.unknownAt:void 0;if(t>0&&l===void 0&&(o.tomb===true||s===un)){n.push([s,{dirs:[],unknownAt:t-1,...o.tomb===true?
@@ -106,22 +106,22 @@ at<t);const l=o.unknownAt!==void 0&&o.unknownAt<t?o.unknownAt:void 0;if(t>0&&l==
 {dirs:r,...l===void 0?{}:{unknownAt:l},...o.tomb===true&&l!==void 0?{tomb:true}:{},...o.files===void 0?{}:{files:o.files},...o.evidence===void 0?{}:{evidence:o.
 evidence}}])}return n}function wt(e,t){const n=e.tool==="exec_command"&&e.at<(t.commitsFrom??Number.POSITIVE_INFINITY)?[...e.files??[],cn]:e.files;return{tool:e.
 tool??"",paths:e.paths,...n===void 0?{}:{files:n},...e.named===true?{named:true}:{}}}function kt(e,t){const n=[];if(e===void 0)return n;for(const s of e.entries){
-if(s.at<t&&(s.closedAt===null||s.closedAt>=t)){n.push([s.id,wt(s,e)])}}return n}function Ke(e,t,n,s){const o=Je(e,t);if(e!==void 0&&o!==void 0&&(s?o.at<=n:o.at<
+if(s.at<t&&(s.closedAt===null||s.closedAt>=t)){n.push([s.id,wt(s,e)])}}return n}function Re(e,t,n,s){const o=Je(e,t);if(e!==void 0&&o!==void 0&&(s?o.at<=n:o.at<
 n))return wt(o,e);return mo(e,t)}const vt=new WeakMap;function Je(e,t){if(e===void 0)return void 0;let n=vt.get(e);if(n===void 0){n=new Map(e.entries.map(s=>[s.
 id,s]));vt.set(e,n)}return n.get(t)}const St=new WeakMap;function bn(e,t,n){if(e===void 0)return false;if(n===0)return false;let s=St.get(e);if(s===void 0){s={entries:new Map(
 e.entries.map(r=>[r.id,r.at])),gone:new Set([...e.droppedIds??[],...e.droppedNamed??[],...e.prunedIds??[]])};St.set(e,s)}const o=s.entries.get(t);if(o!==void 0&&
 (n===void 0||o<n))return true;return s.gone.has(t)}function ho(e,t,n){const s=Je(e,t.id);return s!==void 0?s.copy!==true&&s.at!==t.at:t.at>=n&&bn(e,t.id)}function mo(e,t){
 if(e===void 0)return void 0;if(e.droppedNamedAll===true)return $n;if(e.droppedNamed===void 0)return void 0;let n=bt.get(e);if(n===void 0){n=new Set(e.droppedNamed);
-bt.set(e,n)}return n.has(t)?$n:void 0}const bt=new WeakMap;function yo(e,t,n,s){return Ke(e.calls===void 0||e.calls===null?void 0:e.calls[t],n,s,false)}function Ot(e,t,n,s){
+bt.set(e,n)}return n.has(t)?$n:void 0}const bt=new WeakMap;function yo(e,t,n,s){return Re(e.calls===void 0||e.calls===null?void 0:e.calls[t],n,s,false)}function Ot(e,t,n,s){
 const o=e.folders?.[t]?.skipped;if(o!==void 0&&o<n&&s>o)return true;if(e.calls===void 0||e.calls===null)return false;const r=e.calls[t];if(r===void 0)return s>0;
 return n<=r.horizon&&s>0}function On(e,t,n,s){const o=e.folders?.[t];const r=po(o);return{...s===void 0?{}:{shell:s},turnFolder:()=>An(o?.changes,n),callFolders:l=>{
-const g=e.calls===void 0||e.calls===null?void 0:e.calls[t];return Ke(g,l,n,false)?.paths},callFiles:l=>{const g=e.calls===void 0||e.calls===null?void 0:e.calls[t];
-return Ke(g,l,n,false)?.files??[]},ownCall:l=>{const g=e.calls===void 0||e.calls===null?void 0:e.calls[t];return Ke(g,l,n,true)},session:l=>Ge(r?.sessions,l,n),
+const g=e.calls===void 0||e.calls===null?void 0:e.calls[t];return Re(g,l,n,false)?.paths},callFiles:l=>{const g=e.calls===void 0||e.calls===null?void 0:e.calls[t];
+return Re(g,l,n,false)?.files??[]},ownCall:l=>{const g=e.calls===void 0||e.calls===null?void 0:e.calls[t];return Re(g,l,n,true)},session:l=>Ge(r?.sessions,l,n),
 cell:l=>Ge(r?.cells,l,n),sessionPlaces:()=>gs(r?.sessions,n),callsLost:()=>Ot(e,t,n,Number.POSITIVE_INFINITY)}}function An(e,t){if(e===void 0||e.length===0)return null;
 let n=0;let s=e.length-1;let o=-1;while(n<=s){const r=n+s>>1;if(e[r].at<=t){o=r;n=r+1}else{s=r-1}}return o===-1?null:e[o].dir}const go=64*1024*1024;const wo=4*1024*
 1024;const At=150;const ko=4*1024*1024;const vo=256*1024;function zr(e,t,n={}){const s=n.maxGapBytes??go;const o=n.chunkBytes??wo;const r=n.nowMs??Date.now;const l=n.
 maxGapLineBytes??ko;const g=new Map;const v=new Map;const w=new Set(e.ownRoots.map(u=>ve(u)??u));const h=new Map;const k=u=>{const m=h.get(u);if(m!==void 0)return m;
-const p=$(u,g);const S=p!==null&&!w.has(p)||Le(u,v);h.set(u,S);return S};const c=new Map;const a=(u,m,p)=>yo(e,u,m,p);const O=new Map;const E=u=>{let m=O.get(u);
+const p=$(u,g);const S=p!==null&&!w.has(p)||Ke(u,v);h.set(u,S);return S};const c=new Map;const a=(u,m,p)=>yo(e,u,m,p);const O=new Map;const E=u=>{let m=O.get(u);
 if(m===void 0){m=ut(u,false);O.set(u,m)}return m};let A=null;const b=(u,m)=>{if(A===null||A.fileKey===u&&m<A.at)A={fileKey:u,at:m}};const C=()=>A===null&&e.multi!==
 true&&e.above!==true;const R=(u,m,p)=>{const S=c.get(u);const M=S?.tracker;if(S===void 0||M===void 0||m<S.start)return On(e,u,m,p);return{...p===void 0?{}:{shell:p},
 turnFolder:()=>M.turn,callFolders:_=>M.callInfo(_)?.paths,callFiles:_=>M.callInfo(_)?.files??[],ownCall:_=>M.callInfo(_),session:_=>Ge(M.sessions,_,m),cell:_=>Ge(
@@ -159,21 +159,21 @@ const f=e.calls?.[n.fileKey];return f??(l!==void 0&&(l.cursors[n.fileKey]??0)===
 calls.get(u);if(S!==void 0&&S.at<r)return S.conversation===true?"conversation":S.incomplete===true?"unknown":S.paths.length===0?"none":S.paths;if(r<p.start)return m;
 if(p.unreliable)return"unknown";return p.start===0?"none":m}}:{};const k=f=>typeof f==="string"?g()?.calls.get(me(f))??Je(v(),me(f)):void 0;const c=f=>{if(typeof f!==
 "string"||!("calls"in h))return null;const u=k(f);return u?.edit===true&&u.paths.length>0&&u.paths.every(m=>ln(m)&&_e(jn(m))&&$(m,s)!==null)?u.paths:null};const a=f=>(f.
-type==="assistant"||f.type==="user")&&Ne(f.message)&&Array.isArray(f.message.content)?f.message.content:[];const O=(f,u)=>{const m=a(f).filter(Ne);return m.some(
+type==="assistant"||f.type==="user")&&Le(f.message)&&Array.isArray(f.message.content)?f.message.content:[];const O=(f,u)=>{const m=a(f).filter(Le);return m.some(
 p=>{const S=p.type==="tool_result";const M=k(S?p.tool_use_id:p.type==="tool_use"?p.id:null);const _=M!==void 0&&(M.paths.length>0||M.copy!==true&&(g()?.calls.has(
 me(String(S?p.tool_use_id:p.id)))===true||M.at>=(v()?.commitsFrom??Number.POSITIVE_INFINITY)));if(_)return M.commit===true&&(M.incomplete===true||M.paths.some(u));
 return S&&"calls"in h&&v()?.commitsFrom!==0&&(g()?.start??1)!==0&&(A.multi===true||e.above===true)})};const E=f=>{const u=a(f);const m=ct(u)?u.map(S=>S.id):u.every(
-S=>Ne(S)&&S.type==="tool_result")?u.map(S=>S.tool_use_id):[];const p=m.map(c);return p.length===0||p.includes(null)?null:p.flatMap(S=>S??[])};const A={...n!==void 0&&
+S=>Le(S)&&S.type==="tool_result")?u.map(S=>S.tool_use_id):[];const p=m.map(c);return p.length===0||p.includes(null)?null:p.flatMap(S=>S??[])};const A={...n!==void 0&&
 (e.calls!==void 0||l!==void 0)?{at:f=>void(r=f)}:{},...h};if(l!==void 0&&n!==void 0)A.observe=f=>l.observe(n.fileKey,f,r);if(e.multi!==void 0){const f=e.multi;Object.
 defineProperty(A,"multi",{enumerable:true,get:()=>{if(f)return true;return n!==void 0&&l!==void 0&&l.multi(n.fileKey,r)}})}const b=new Set(e.ownRoots.map(f=>ve(
 f)??f));const C=new Map;const R=f=>{const u=C.get(f);if(u!==void 0)return u;const m=$(f,s);const p=m!==null&&!b.has(m);C.set(f,p);return p};const d=()=>l!==void 0&&
-n!==void 0?l.codexEnv(n.fileKey,r,n.shell):On(e,n?.fileKey??"",r,n?.shell);const I=w&&n!==void 0?{placed:f=>je(f)?.every(u=>!u.includes("\0")&&!Le(u,o))===true,
-namedFiles:f=>{const u=je(f);if(u!==void 0&&u!==null)return u.map(S=>ve(S)??S);const m=g();if(m!==void 0&&m.unreliable&&r>=m.start)return e.kind==="folder"?[We]:
-[];const p=pn(f,d());return[...p.files??[],...p.inputFiles??[]].flatMap(S=>{if(S===We)return[S];if(S===cn)return A.multi===true||e.above===true?[We]:[];if(S.startsWith(
-fn))return R(S.slice(fn.length))?[We]:[];return[ve(S)??S]})}}:{};if(e.kind==="folder"){return Object.defineProperties({hole:f=>$(f,s)!==null,foreignRecord:f=>O(
-f,R),...I},Object.getOwnPropertyDescriptors(A))}if(w&&n!==void 0){const f=n.fileKey;const u=()=>e.multi===true||l!==void 0&&l.multi(f,r);const m=p=>{const S=je(
-p);if(S!==void 0&&S!==null&&!S.some(B=>Le(B,o)))return S.some(R);const M=g();if(M!==void 0&&M.unreliable&&r>=M.start)return u();const _=pn(p,l!==void 0?l.codexEnv(
-f,r,n.shell):On(e,f,r,n.shell));if(!("dirs"in _))return u();const L=new Set;for(const B of _.dirs){if(Le(B,o))return u();const K=$(B,s);if(K!==null)L.add(K)}if(L.
+n!==void 0?l.codexEnv(n.fileKey,r,n.shell):On(e,n?.fileKey??"",r,n?.shell);const I=w&&n!==void 0?{placed:f=>We(f)?.every(u=>!u.includes("\0")&&!Ke(u,o))===true,
+namedFiles:f=>{const u=We(f);if(u!==void 0&&u!==null)return u.map(S=>ve(S)??S);const m=g();if(m!==void 0&&m.unreliable&&r>=m.start)return e.kind==="folder"?[Ce]:
+[];const p=pn(f,d());return[...p.files??[],...p.inputFiles??[]].flatMap(S=>{if(S===Ce)return[S];if(S===cn)return A.multi===true||e.above===true?[Ce]:[];if(S.startsWith(
+fn))return R(S.slice(fn.length))?[Ce]:[];return[ve(S)??S]})}}:{};if(e.kind==="folder"){return Object.defineProperties({hole:f=>$(f,s)!==null,foreignRecord:f=>O(
+f,R),...I},Object.getOwnPropertyDescriptors(A))}if(w&&n!==void 0){const f=n.fileKey;const u=()=>e.multi===true||l!==void 0&&l.multi(f,r);const m=p=>{const S=We(
+p);if(S!==void 0&&S!==null&&!S.some(B=>Ke(B,o)))return S.some(R);const M=g();if(M!==void 0&&M.unreliable&&r>=M.start)return u();const _=pn(p,l!==void 0?l.codexEnv(
+f,r,n.shell):On(e,f,r,n.shell));if(!("dirs"in _))return u();const L=new Set;for(const B of _.dirs){if(Ke(B,o))return u();const K=$(B,s);if(K!==null)L.add(K)}if(L.
 size===0)return false;if(L.size>1)return true;return!b.has([...L][0])};return Object.defineProperties({foreignRecord:m,...I},Object.getOwnPropertyDescriptors(A))}
 return Object.defineProperties({foreignRecord:f=>(E(f)??gn(f,t)).some(R)||O(f,R),...n?.shell===void 0||n.trackCalls?{}:{commitElsewhere:(f,u)=>{const m=Gn(f)?n.
 shell(f,u??e.ownRoots[0]??"/"):null;return m==="elsewhere"||m==="unread"&&A.multi===true||m!==null&&typeof m==="object"&&R(m.folder)}},ownEdit:f=>E(f)?.every(u=>b.
@@ -186,7 +186,7 @@ unmappedSpool:h,ledgerDigests:w}}function Ao(){return xs(Bs)!==null}function It(
 Ze(t.known.keys.worktree)===e)?t.known:null;if(s===null&&!n())return null;const o=s!==null?s.keys:(t.seams?.resolveKeys??tt)(e);if(!n())return null;if(o===null)
 return"unnamed";const r=s!==null?s.slugOf():(t.seams?.slugOf??Qn)(o.worktree);if(!n())return null;if(r===null)return"unnamed";const l=(t.seams?.rootsOf??Es)(o);
 if(!n())return null;return{state:"repo",toplevel:o.worktree,commonDir:o.consent,slug:r,roots:[...l]}}function ae(e){return e.slug.startsWith("local:")?`common:${e.
-commonDir}`:Ce(e.slug)}function Io(e,t,n){const s=Ms(e,{repoKey:t,sessionId:n});return s!==null&&_e(s)}function Mo(e,t,n){const s=n.filter(l=>Io(e,l,t));if(s.length===
+commonDir}`:Ne(e.slug)}function Io(e,t,n){const s=Ms(e,{repoKey:t,sessionId:n});return s!==null&&_e(s)}function Mo(e,t,n){const s=n.filter(l=>Io(e,l,t));if(s.length===
 0)return{ledgerKey:n[0],setAside:[],adopted:false};let o=s[0];let r=[-1,-1];for(const l of s){const g=Ue(e,{repoKey:l,sessionId:t});const v=Math.max(0,...Object.
 values(g.files).map(h=>h.lastSentAt));const w=[v,g.seq];if(w[0]>r[0]||w[0]===r[0]&&w[1]>r[1]){o=l;r=w}}return{ledgerKey:o,setAside:s.filter(l=>l!==o),adopted:true}}
 const Mt={entries:[],horizon:0,overflowed:false,commitsFrom:0};class In{ids;all;constructor(t,n){this.ids=new Set(t??[]);this.all=n===true}note(t){if(t.named!==
@@ -261,7 +261,7 @@ if(e.turnEndCwd!==null)E.push(e.turnEndCwd);for(const i of g){if(e.heartbeat!==v
 const G=i.fileKey==="main"?e.scanLimit:void 0;if(G!==void 0&&y!==void 0&&y.offset>=G)continue;let Z;try{Z=is(e.home,i.path,F)}catch{O=false;continue}const x=dt(
 i.path,F,F+s,o,{held:Z.held,...Z.until===void 0?{}:{until:Z.until},...G===void 0?{}:{maxEnd:G},includeUnterminatedTail:k,maxLineBytes:e.seams?.maxLineBytes,maxDistinctHits:e.
 seams?.maxDistinctHits,maxReadBytes:s,continueSkipping:y?.skipping===true,...o.codexFolders===true?{codex:{turn:Qs(h[i.fileKey]),sessions:h[i.fileKey]?.sessions??
-[],cells:h[i.fileKey]?.cells??[],openCalls:kt(w[i.fileKey],F),calls:D=>Ke(w[i.fileKey],D,F,false),seen:D=>bn(w[i.fileKey],D)}}:{}});if(x.kind==="unreadable"){O=
+[],cells:h[i.fileKey]?.cells??[],openCalls:kt(w[i.fileKey],F),calls:D=>Re(w[i.fileKey],D,F,false),seen:D=>bn(w[i.fileKey],D)}}:{}});if(x.kind==="unreadable"){O=
 false;continue}if(y!==void 0&&x.size<y.offset){O=false;delete v[i.fileKey];delete w[i.fileKey];delete h[i.fileKey];continue}const q=w[i.fileKey]??(y===void 0?Mt:
 {entries:[],horizon:y.offset,overflowed:true});A.push(...Yo(i,q,x.calls,x.folders.ended));w[i.fileKey]=Wo(q.commitsFrom===void 0?{...q,commitsFrom:y?.offset??0}:
 q,x.calls,x.oversizeLines>0);if(o.codexFolders===true){const D=[...h[i.fileKey]?.changes??[],...x.folders.changes];h[i.fileKey]={changes:eo(D),sessions:He(x.folders.
@@ -273,7 +273,7 @@ y.size&&y.skipping!==true)continue;if(fo(e.transcriptPath,i))C=true;else O=false
 const y=n.roots[i]??It(i,e);R.set(i,y==="unnamed"?null:y);if(y===null||y==="unnamed")return null;return y.state==="repo"&&Ye(e.home,{worktree:y.toplevel,consent:y.
 commonDir},y.slug)==="granted"};const{found:I,unanswered:f}=o.shell===void 0?{found:[],unanswered:false}:Ns({home:e.home,env:e.env,sessionId:e.sessionId,transcriptPath:e.
 transcriptPath,codex:o.codexFolders===true,shell:o.shell,turnFolderAt:(i,y)=>An(h[i]?.changes,y),isChosen:d},A);const u=Oo(e.home,e.sessionId);if(u.listFailed)O=
-false;const m=new Map;const p=new Map;const S=[];const M=new Set;const _=(i,y)=>{const F=$(i,m);if(F===null&&y&&Le(i,p))a=true;if(F===null)return;if(y)M.add(F);
+false;const m=new Map;const p=new Map;const S=[];const M=new Set;const _=(i,y)=>{const F=$(i,m);if(F===null&&y&&Ke(i,p))a=true;if(F===null)return;if(y)M.add(F);
 if(!S.includes(F))S.push(F)};for(const i of E)_(i,true);const L=new Set;if(r){for(const i of u.spoolKeys){_(i,true);const y=$(i,m);if(y!==null&&(n.failures[y]??
 0)===0)L.add(y)}for(const i of u.ledgerKeys)_(i,false);for(const{root:i}of I)_(i,true)}for(const i of n.unresolved)if(!n.ledgerOnly.includes(i))M.add(i);const B=new Set(
 n.ledgerOnly.filter(i=>!M.has(i)));for(const i of S)if(!M.has(i)&&n.roots[i]===void 0)B.add(i);const K={...n.roots};const z=[...n.unresolved];for(const i of S)if(!z.
@@ -289,14 +289,14 @@ G)??[];Z.push({root:i,info:y,standing:F,viaLedgerOnly:B.has(i)});ne.set(G,Z)}con
 const Rt=u.ledgerDigests.some(i=>!ue.has(i));const Dt=(i,{toplevel:y,slug:F})=>{let G;let Z;const x={sessionId:e.sessionId,repoKey:y,repoSlug:F};try{G=g.map(D=>({
 ...D,off:rs(e.home,e.env,x,D.path,D.fileKey)}));Z=Yn(e.home,e.env,x,e.transcriptPath)}catch{return false}if(G.every(({off:D})=>D.length===0))return true;const q=D=>D!==
 null&&i.includes(D);const oe=u.spoolKeys.filter(D=>q($(D,m))).flatMap(D=>[rt,ot].flatMap(Ie=>Ie(e.home,{repoKey:D,sessionId:e.sessionId})));return[...oe,...I.filter(
-({root:D})=>q(D)).map(en)].some(D=>!Z(D))||G.some(({path:D,fileKey:Ie,off:Me})=>{const P=v[Ie]?.offset??0;const ee=JSON.stringify([D,i,Me]);const Pe=dt(D,Math.min(
-P,Kt.get(ee)??0),P,o,{off:Me,maxEnd:P,maxReadBytes:Infinity});if(Pe.kind!=="ok")return false;const zn=Pe.capped||Pe.hits.some(({value:Ht})=>q($(Ht,m)));if(!zn)Kt.
-set(ee,Pe.scannedTo);return zn})};const en=({madeAt:i,fileKey:y,resultAt:F})=>({observedAt:i,...y==="main"?{observedPos:F}:{}});const Oe=[];const Re=[];const De=new Map(
-n.targets.filter(i=>i.kind==="repo").map(i=>[i.groupKey??Ce(i.slug),i]));const fe=[];const _n=new Set;for(const[i,y]of ne){if(y.every(P=>P.viaLedgerOnly))continue;
-const F=y.filter(P=>P.standing==="granted");if(F.length===0){if(y.every(ee=>ee.standing==="undecided")){const ee=y[0].info;Re.push({kind:"repo",name:ee.slug.startsWith(
-"local:")?ee.toplevel:ee.slug,at:e.nowMs})}const P=De.get(i);if(P!==void 0)fe.push(P);continue}if(!r&&!F.some(P=>P.root===se)){const P=De.get(i);if(P!==void 0)fe.
-push(P);continue}if(r&&!De.has(i)&&!Dt(F.map(({root:P})=>P),F[0].info))continue;const G=[...F].sort((P,ee)=>Number(ee.root===se)-Number(P.root===se));const Z=[...new Set(
-G.map(P=>P.info.toplevel))];const x=[...new Set(G.flatMap(P=>P.info.roots))];const q=De.get(i);let oe;if(q!==void 0){oe={ledgerKey:q.ledgerKey,setAside:[...q.setAsideLedgers]}}else{
+({root:D})=>q(D)).map(en)].some(D=>!Z(D))||G.some(({path:D,fileKey:Ie,off:Me})=>{const P=v[Ie]?.offset??0;const ee=JSON.stringify([D,i,Me]);const je=dt(D,Math.min(
+P,Kt.get(ee)??0),P,o,{off:Me,maxEnd:P,maxReadBytes:Infinity});if(je.kind!=="ok")return false;const zn=je.capped||je.hits.some(({value:Ht})=>q($(Ht,m)));if(!zn)Kt.
+set(ee,je.scannedTo);return zn})};const en=({madeAt:i,fileKey:y,resultAt:F})=>({observedAt:i,...y==="main"?{observedPos:F}:{}});const Oe=[];const De=[];const ze=new Map(
+n.targets.filter(i=>i.kind==="repo").map(i=>[i.groupKey??Ne(i.slug),i]));const fe=[];const _n=new Set;for(const[i,y]of ne){if(y.every(P=>P.viaLedgerOnly))continue;
+const F=y.filter(P=>P.standing==="granted");if(F.length===0){if(y.every(ee=>ee.standing==="undecided")){const ee=y[0].info;De.push({kind:"repo",name:ee.slug.startsWith(
+"local:")?ee.toplevel:ee.slug,at:e.nowMs})}const P=ze.get(i);if(P!==void 0)fe.push(P);continue}if(!r&&!F.some(P=>P.root===se)){const P=ze.get(i);if(P!==void 0)fe.
+push(P);continue}if(r&&!ze.has(i)&&!Dt(F.map(({root:P})=>P),F[0].info))continue;const G=[...F].sort((P,ee)=>Number(ee.root===se)-Number(P.root===se));const Z=[...new Set(
+G.map(P=>P.info.toplevel))];const x=[...new Set(G.flatMap(P=>P.info.roots))];const q=ze.get(i);let oe;if(q!==void 0){oe={ledgerKey:q.ledgerKey,setAside:[...q.setAsideLedgers]}}else{
 const P=Mo(e.home,e.sessionId,Z);if(Rt&&!he)continue;oe=P;_n.add(i)}const D=G.find(P=>P.info.toplevel===oe.ledgerKey)??G[0];const Ie=a||J.length>0||Object.entries(
 K).some(([P,ee])=>!B.has(P)&&(ee.state!=="repo"||ae(ee)!==i));const Me={...q?.multi===true||Ie?{multi:true}:{},kind:"repo",slug:q?.slug??D.info.slug,groupKey:i,
 ledgerKey:oe.ledgerKey,redactionRoots:x,worktrees:Z,commonDir:q?.commonDir??D.info.commonDir,setAsideLedgers:oe.setAside};fe.push(Me);Oe.push(Me)}const En=c===null?
@@ -310,25 +310,26 @@ for(const[i,y]of nn){if(e.heartbeat!==void 0&&!e.heartbeat())throw new ce;const 
 "unwritten")Cn=false}const zt=Object.keys(K).length>0||J.length>0||u.spoolKeys.length>0||u.unmappedSpool;const Nn=e.seams?.folderStanding??(i=>qn(e.home,i));let Ae=null;
 const le=n.targets.find(i=>i.kind==="folder")??null;const Bt=le===null?null:hn(le.ledgerKey);const xt=u.ledgerDigests.some(i=>i!==Bt&&!ue.has(i));const Ln=!zt&&
 !xt;if(!r){}else if(le!==null){if(Q&&Ln&&Nn(le.folder??"")==="granted")Ae=le}else if(e.mode==="end"&&Q&&Ln&&c!==null){const i=Ze(c);if(i!==null){const y=Nn(i);if(y===
-"granted"){Ae={kind:"folder",slug:oo(i),ledgerKey:to(i),redactionRoots:[i],worktrees:[],commonDir:null,folder:i,setAsideLedgers:[]}}else if(y==="undecided"){Re.
+"granted"){Ae={kind:"folder",slug:oo(i),ledgerKey:to(i),redactionRoots:[i],worktrees:[],commonDir:null,folder:i,setAsideLedgers:[]}}else if(y==="undecided"){De.
 push({kind:"folder",name:i,at:e.nowMs})}}}if(Ae!==null){fe.push(Ae);Oe.push(Ae)}else if(le!==null){fe.push(le)}const Kn=fe.filter(i=>n.stopped[Qe(i)]===void 0);
 if(Kn.length>0){const i=Kn.map(y=>Ue(e.home,{repoKey:y.ledgerKey,sessionId:e.sessionId}));for(const[y,F]of Object.entries(w)){w[y]=Ho(F,Math.min(...i.map(G=>yn(
-G,y).sentOffset)))}}const Rn=se===null?void 0:K[se];const Pt=Rn?.state==="repo"?Ce(Rn.slug):null;const Dn=e.drain===true?t?.owner:vs(e.home,e.env)??void 0;const ze={
-v:1,sessionId:e.sessionId,launchFolder:c,scan:v,calls:w,folders:h,oversize:a,failures:Y,roots:K,unresolved:J,ledgerOnly:[...B],targets:fe,undecided:Re,stopped:n.
+G,y).sentOffset)))}}const Rn=se===null?void 0:K[se];const Pt=Rn?.state==="repo"?Ne(Rn.slug):null;const Dn=e.drain===true?t?.owner:vs(e.home,e.env)??void 0;const Be={
+v:1,sessionId:e.sessionId,launchFolder:c,scan:v,calls:w,folders:h,oversize:a,failures:Y,roots:K,unresolved:J,ledgerOnly:[...B],targets:fe,undecided:De,stopped:n.
 stopped,settled:te,transcriptPath:e.transcriptPath,...Dn===void 0?{}:{owner:Dn},firedAt:e.drain===true?n.firedAt:e.nowMs,updatedAt:e.nowMs};if(e.heartbeat!==void 0&&
-!e.heartbeat())throw new ce;const Be=Cn&&!f?0:(n.unlisted??0)+1;const xe=Be>0&&Be<Js;const tn=ht(e.home,xe?{...ze,scan:n.scan,calls:n.calls,folders:n.folders,settled:false,
-unlisted:Be}:ze);const jt=(tn?Oe:Oe.filter(i=>i.kind==="repo"?!_n.has(i.groupKey??Ce(i.slug)):le!==null)).filter(i=>n.stopped[Qe(i)]===void 0);const Wt=tn&&!xe&&
-!te&&Object.entries(v).some(([i,{offset:y}])=>y>(n.scan[i]?.offset??0));return{targets:jt,undecided:Re,settled:te&&!xe,exhausted:te,gotFurther:Wt,persisted:tn,turnEndSlug:Pt,
-record:xe?{...ze,unlisted:Be}:ze}}function Yo({fileKey:e,path:t},n,{opens:s,closes:o},r){const l=new Map;for(const{id:v,at:w,commit:h,copy:k,incomplete:c,files:a}of[
-...n.entries.filter(({closedAt:O})=>O===null),...s]){if(k===true)continue;const O=c!==true&&(h===true||a?.some(E=>E.startsWith(fn))===true);l.set(v,O&&!l.has(v)?
-w:null)}const g=r.map(v=>({fileKey:e,path:t,callAt:v,resultAt:v}));for(const{id:v,at:w}of o){const h=l.get(v)??null;if(h!==null)g.push({fileKey:e,path:t,callAt:h,
-resultAt:w});l.set(v,null)}return g}function Uo(e,t,{shownBy:n,root:s,startedIn:o},r,l){const g=$(o,new Map);const[v,w]=[l.roots[s],g===null?void 0:l.roots[g]];
-if(r===void 0||v?.state!=="repo"||!_e(o)||g!==null&&(w?.state!=="repo"||ae(w)===ae(v)))return false;const[h,k,c]=[So(r,l),st(e.home,e.env,n[0].path),Os(e.home,e.
-env)];const a=({fileKey:O,path:E,callAt:A,resultAt:b})=>{const C=bo(h,t.cwdKeys,{fileKey:O,trackCalls:t.trackCalls===true,codex:t.codexFolders===true,...t.shell===
-void 0?{}:{shell:t.shell}});const R=on(mn(E),"r");try{const{size:d}=xn(R);return[...new Set([A,b])].some(I=>{const[f]=Rs(R,I,d);return f!==void 0&&Fs(f.bytes,r.
-redactionRoots,k,C,I,c).elsewhere.length>0})}finally{sn(R)}};try{return n.every(a)}catch{return false}}const Xo="unscanned";const Pr=(e,t)=>e[t]??e[Xo]??0;function Qe(e){
-return e.kind==="repo"?e.groupKey??Ce(e.slug):e.slug}function jr(e,t,n,s,o){const r=$e(e,t);if(r===null)return false;const l=Qe(n);return ht(e,{...r,stopped:{...r.
-stopped,[l]:{at:o,code:s}}})}function $o(e,t){if(e===t)return true;const n=Ze(e);const s=Ze(t);return n!==null&&s!==null&&n===s}function Ze(e){return ss(e,"fail")}export{ro as CommitListBusyError,Ps as EVIDENCE_MAX_LINE_BYTES,lt as EVIDENCE_SCAN_WINDOW_BYTES,we as FOLDER_LEDGER_PREFIX,ce as LockLostError,kn as MAX_CLOSED_CALLS,
+!e.heartbeat())throw new ce;const xe=Cn&&!f?0:(n.unlisted??0)+1;const Pe=xe>0&&xe<Js;const tn=ht(e.home,Pe?{...Be,scan:n.scan,calls:n.calls,folders:n.folders,settled:false,
+unlisted:xe}:Be);const jt=(tn?Oe:Oe.filter(i=>i.kind==="repo"?!_n.has(i.groupKey??Ne(i.slug)):le!==null)).filter(i=>n.stopped[Qe(i)]===void 0);const Wt=tn&&!Pe&&
+!te&&Object.entries(v).some(([i,{offset:y}])=>y>(n.scan[i]?.offset??0));return{targets:jt,undecided:De,settled:te&&!Pe,exhausted:te,gotFurther:Wt,persisted:tn,turnEndSlug:Pt,
+record:Pe?{...Be,unlisted:xe}:Be}}function Yo({fileKey:e,path:t},n,{opens:s,closes:o},r){const l=new Map;for(const{id:v,at:w,commit:h,copy:k,incomplete:c,files:a}of[
+...n.entries.filter(({closedAt:O})=>O===null),...s]){if(k===true)continue;const O=c!==true&&a?.includes(Ce)!==true&&(h===true||a?.some(E=>E.startsWith(fn))===true);
+l.set(v,O&&!l.has(v)?w:null)}const g=r.map(v=>({fileKey:e,path:t,callAt:v,resultAt:v}));for(const{id:v,at:w}of o){const h=l.get(v)??null;if(h!==null)g.push({fileKey:e,
+path:t,callAt:h,resultAt:w});l.set(v,null)}return g}function Uo(e,t,{shownBy:n,root:s,startedIn:o},r,l){const g=$(o,new Map);const[v,w]=[l.roots[s],g===null?void 0:
+l.roots[g]];if(r===void 0||v?.state!=="repo"||!_e(o)||g!==null&&(w?.state!=="repo"||ae(w)===ae(v)))return false;const[h,k,c]=[So(r,l),st(e.home,e.env,n[0].path),
+Os(e.home,e.env)];const a=({fileKey:O,path:E,callAt:A,resultAt:b})=>{const C=bo(h,t.cwdKeys,{fileKey:O,trackCalls:t.trackCalls===true,codex:t.codexFolders===true,
+...t.shell===void 0?{}:{shell:t.shell}});const R=on(mn(E),"r");try{const{size:d}=xn(R);return[...new Set([A,b])].some(I=>{const[f]=Rs(R,I,d);return f!==void 0&&
+Fs(f.bytes,r.redactionRoots,k,C,I,c).elsewhere.length>0})}finally{sn(R)}};try{return n.every(a)}catch{return false}}const Xo="unscanned";const Pr=(e,t)=>e[t]??e[Xo]??
+0;function Qe(e){return e.kind==="repo"?e.groupKey??Ne(e.slug):e.slug}function jr(e,t,n,s,o){const r=$e(e,t);if(r===null)return false;const l=Qe(n);return ht(e,
+{...r,stopped:{...r.stopped,[l]:{at:o,code:s}}})}function $o(e,t){if(e===t)return true;const n=Ze(e);const s=Ze(t);return n!==null&&s!==null&&n===s}function Ze(e){
+return ss(e,"fail")}export{ro as CommitListBusyError,Ps as EVIDENCE_MAX_LINE_BYTES,lt as EVIDENCE_SCAN_WINDOW_BYTES,we as FOLDER_LEDGER_PREFIX,ce as LockLostError,kn as MAX_CLOSED_CALLS,
 re as MAX_DROPPED_IDS,Zs as MAX_FOLDER_CHANGES,no as MAX_HELD,$s as MAX_NAMING_FAILURES,Vs as MAX_NEW_ROOTS_PER_FIRING,wn as MAX_OPEN_CALLS,qs as MAX_ROOTS_WITH_COMMITS_PER_FIRING,
 Eo as SESSION_BUDGET_BYTES,Er as TOP_LEVEL_CWD_ONLY,Xo as UNSCANNED,Wo as applyCallEvents,eo as boundedChanges,Tt as callEntryBytes,Pr as capOf,so as cloneOfTarget,
 uo as codexChildFoldVerdict,Kr as codexFoldSkipOf,gn as cwdsOfRecord,co as dialectIsolates,Xe as emptyTargetRecord,ao as evidenceSpecFor,Dr as findSubagentTranscripts,
