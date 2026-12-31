@@ -1,115 +1,20 @@
-/**
- * SESSIONS OF THE CLOUD'S MODE THAT WAIT WITHOUT A WORD. A hook that by the clock came in local mode speaks for nothing (`wasLocalAt`), so what it saw isn't uploaded.
- * It is an older client's, or one of the cloud's from before the clock was set back. ⛔ The mode file looks the same for both, so nobody can tell them apart, and
- * both wait for the next prompt in the session. `status` says so, until it has gone up.
- *
- * The last switch to the cloud can also lie in the future: the clock was ahead then, or is behind now. ⛔ That looks the same too, so the moment stays as it is, and
- * until then every hook counts as one from local mode. `status` names the time from which a prompt helps, also for a session that local mode recorded and somebody
- * went on with: it waits for the same moment (`mayGo` in `history_first.ts`), and after that for a prompt, like the others.
- */
-import { existsSync, statSync } from "node:fs";
-import { clockAfter } from "./copy/index.js";
-import { HISTORY } from "./copy/history.js";
-import { LOCAL } from "./copy/local.js";
-import { deletedPath, isErased, readErased } from "./erased_list.js";
-import { firingSessions, readCursor, readFirings } from "./firing.js";
-import { channelCommand } from "./install.js";
-import { deletedAs } from "./deleted_copies.js";
-import { isDeletedFromLocal, localEnd, wasLocals } from "./locals_first.js";
-import { deleteDue, switchesToCloud, wasLocalAt, wasLocalOnce } from "./mode.js";
-import { onDisk } from "./packed_sessions.js";
-import { countsTowardCap, recordsIn } from "./pending_bound.js";
-import { ingestUrl } from "./post.js";
-import { loadTargetRecord, standingNow } from "./session_targets.js";
-import { fileState, loadSessionState } from "./state.js";
-import { wrap } from "./term.js";
-import { promptsIn, recordedTo, timesOf, typedFrom } from "./typed_prompts.js";
-import { otherAccountOf } from "./upload_account.js";
-/** How many there are, of repositories that are chosen now. */
-export function heldSessions(home, env, nowMs) {
-    const url = ingestUrl(env);
-    if (url === null || !wasLocalOnce(home))
-        return 0;
-    const isToCome = (switchesToCloud(home).at(-1) ?? 0) > nowMs;
-    return firingSessions(home).filter((stem) => {
-        // One with a hook that nobody has looked at yet is counted as behind (`uploader_view.ts`).
-        if (readFirings(home, stem, readCursor(home, stem).offset).firings.length > 0)
-            return false;
-        const last = readFirings(home, stem).firings.at(-1)?.firing;
-        if (last === undefined || !(wasLocalAt(home, last.at) || (isToCome && wasLocals(home, last.sid))) || isErased(home, last.sid) || isDeletedFromLocal(home, last.sid) || otherAccountOf(home, { url, env }, last.id) !== null)
-            return false;
-        // Its own file is gone: nothing can upload it any more.
-        if (!existsSync(onDisk(last.transcript)))
-            return false;
-        return (loadTargetRecord(home, last.sid)?.targets ?? []).some(({ kind, ledgerKey: repoKey, slug }) => kind === "repo" && fileState(loadSessionState(home, { repoKey, sessionId: last.sid }), "main").sentOffset < last.eof && standingNow(home, last.sid, repoKey, slug) === "granted");
-    }).length;
-}
-/**
- * Sessions whose records from local mode were deleted, and copies of them, that somebody went on with since: nothing more of them is uploaded, and a new prompt changes
- * nothing (`mayGo`). ⛔ Nobody notes when one was deleted, and the computer can have been in local mode again since. So a prompt after the first switch to the cloud
- * counts, as long as something of the session isn't in the account: one too many does less harm than none.
- */
-export function deletedSessionsInUse(home, env) {
-    const count = { itself: 0, copy: 0 };
-    if (!wasLocalOnce(home))
-        return count;
-    for (const stem of firingSessions(home)) {
-        const last = readFirings(home, stem).firings.at(-1)?.firing;
-        if (last === undefined || isErased(home, last.sid) || !existsSync(onDisk(last.transcript)))
-            continue;
-        const as = deletedAs(home, env, last.sid, last.transcript);
-        if (as === null)
-            continue;
-        const { size } = statSync(onDisk(last.transcript));
-        if (!promptsIn(last.transcript, 0, size, switchesToCloud(home)[0] ?? Infinity, timesOf(home, env, last.transcript), recordedTo(home, last.sid, size)).typed)
-            continue;
-        const isMissing = (repoKey) => {
-            const { sentOffset } = fileState(loadSessionState(home, { repoKey, sessionId: last.sid }), "main");
-            return sentOffset < last.eof || sentOffset > size;
-        };
-        if ((loadTargetRecord(home, last.sid)?.targets ?? []).some(({ kind, ledgerKey, slug }) => kind === "repo" && isMissing(ledgerKey) && standingNow(home, last.sid, ledgerKey, slug) === "granted"))
-            count[as] += 1;
-    }
-    return count;
-}
-/**
- * Does this session go on here behind what the account has of it, and does that stay here? Its part there can be closed since before local mode, so the account says
- * that nothing is missing. For whoever reads it there to go on with it.
- */
-export function goesOnHere(home, env, sessionId, transcript) {
-    if (!wasLocalOnce(home))
-        return false;
-    try {
-        const { size } = statSync(onDisk(transcript));
-        const sent = Math.max(0, ...(loadTargetRecord(home, sessionId)?.targets ?? []).map(({ ledgerKey: repoKey }) => fileState(loadSessionState(home, { repoKey, sessionId }), "main").sentOffset));
-        // Only what was said. An agent also writes a line or two when a window is closed.
-        if (![...recordsIn(transcript, sent, size)].some(({ record }) => countsTowardCap(record) || record.type === "response_item"))
-            return false;
-        if (isDeletedFromLocal(home, sessionId))
-            return true;
-        const [from, timeOf] = [typedFrom(home, transcript, switchesToCloud(home).at(-1) ?? Infinity), timesOf(home, env, transcript)];
-        // With a new prompt it goes up with the next hook.
-        if (promptsIn(transcript, 0, size, from, timeOf, recordedTo(home, sessionId, size), Date.now()).typed)
-            return false;
-        return (localEnd(home, sessionId) ?? 0) > sent || promptsIn(transcript, sent, size, from, timeOf).before;
-    }
-    catch {
-        return false;
-    }
-}
-/** So far away, it isn't worth waiting for. */
-const LONG_MS = 86_400_000;
-export function heldSessionLines(ctx) {
-    const [until, now] = [switchesToCloud(ctx.home).at(-1) ?? 0, ctx.now().getTime()];
-    const count = heldSessions(ctx.home, ctx.env, now);
-    const inUse = deletedSessionsInUse(ctx.home, ctx.env);
-    const isWaiting = deleteDue(ctx.home) !== null;
-    const isUnreadable = wasLocalOnce(ctx.home) && readErased(ctx.home, deletedPath(ctx.home)) === "unreadable";
-    const deleted = isUnreadable ? [HISTORY.deletedListInTheWay] : [...(inUse.itself > 0 ? [HISTORY.deletedInUse(inUse.itself, isWaiting)] : []), ...(inUse.copy > 0 ? [HISTORY.deletedCopiesInUse(inUse.copy, isWaiting)] : [])];
-    if (count === 0)
-        return deleted.flatMap((note) => ["", ...wrap(note, 2)]);
-    const command = (one) => channelCommand(ctx.env, ctx.selfPath, one);
-    const notes = [HISTORY.held(count, until > now ? clockAfter(until, now) : null), ...(until - now > LONG_MS ? [HISTORY.heldLong(command(LOCAL.connectCommand), command(LOCAL.toCloudCommand))] : []), ...deleted];
-    return notes.flatMap((note) => ["", ...wrap(note, 2)]);
-}
-//# sourceMappingURL=held_sessions.js.map
+import{existsSync as C,statSync as L}from"node:fs";import{clockAfter as E}from"./copy/index.js";import{HISTORY as c}from"./copy/history.js";import{LOCAL as T}from"./copy/local.js";
+import{deletedPath as F,isErased as I,readErased as k}from"./erased_list.js";import{firingSessions as U,readCursor as z,readFirings as g}from"./firing.js";import{
+channelCommand as H}from"./install.js";import{deletedAs as N}from"./deleted_copies.js";import{isDeletedFromLocal as A,localEnd as P,wasLocals as R}from"./locals_first.js";
+import{deleteDue as W,switchesToCloud as u,wasLocalAt as v,wasLocalOnce as p}from"./mode.js";import{onDisk as m}from"./packed_sessions.js";import{countsTowardCap as G,
+recordsIn as Y}from"./pending_bound.js";import{ingestUrl as j}from"./post.js";import{loadTargetRecord as y,standingNow as M}from"./session_targets.js";import{fileState as O,
+loadSessionState as S}from"./state.js";import{wrap as D}from"./term.js";import{promptsIn as w,recordedTo as _,timesOf as b,typedFrom as q}from"./typed_prompts.js";
+import{otherAccountOf as B}from"./upload_account.js";function J(t,f,r){const s=j(f);if(s===null||!p(t))return 0;const n=(u(t).at(-1)??0)>r;return U(t).filter(o=>{
+if(g(t,o,z(t,o).offset).firings.length>0)return false;const e=g(t,o).firings.at(-1)?.firing;if(e===void 0||!(v(t,e.at)||n&&R(t,e.sid))||I(t,e.sid)||A(t,e.sid)||
+B(t,{url:s,env:f},e.id)!==null)return false;if(!C(m(e.transcript)))return false;return(y(t,e.sid)?.targets??[]).some(({kind:a,ledgerKey:i,slug:d})=>a==="repo"&&
+O(S(t,{repoKey:i,sessionId:e.sid}),"main").sentOffset<e.eof&&M(t,e.sid,i,d)==="granted")}).length}function K(t,f){const r={itself:0,copy:0};if(!p(t))return r;for(const s of U(
+t)){const n=g(t,s).firings.at(-1)?.firing;if(n===void 0||I(t,n.sid)||!C(m(n.transcript)))continue;const o=N(t,f,n.sid,n.transcript);if(o===null)continue;const{size:e}=L(
+m(n.transcript));if(!w(n.transcript,0,e,u(t)[0]??Infinity,b(t,f,n.transcript),_(t,n.sid,e)).typed)continue;const a=i=>{const{sentOffset:d}=O(S(t,{repoKey:i,sessionId:n.
+sid}),"main");return d<n.eof||d>e};if((y(t,n.sid)?.targets??[]).some(({kind:i,ledgerKey:d,slug:l})=>i==="repo"&&a(d)&&M(t,n.sid,d,l)==="granted"))r[o]+=1}return r}
+function ut(t,f,r,s){if(!p(t))return false;try{const{size:n}=L(m(s));const o=Math.max(0,...(y(t,r)?.targets??[]).map(({ledgerKey:i})=>O(S(t,{repoKey:i,sessionId:r}),
+"main").sentOffset));if(![...Y(s,o,n)].some(({record:i})=>G(i)||i.type==="response_item"))return false;if(A(t,r))return true;const[e,a]=[q(t,s,u(t).at(-1)??Infinity),
+b(t,f,s)];if(w(s,0,n,e,a,_(t,r,n),Date.now()).typed)return false;return(P(t,r)??0)>o||w(s,o,n,e,a).before}catch{return false}}const Q=864e5;function pt(t){const[
+f,r]=[u(t.home).at(-1)??0,t.now().getTime()];const s=J(t.home,t.env,r);const n=K(t.home,t.env);const o=W(t.home)!==null;const e=p(t.home)&&k(t.home,F(t.home))===
+"unreadable";const a=e?[c.deletedListInTheWay]:[...n.itself>0?[c.deletedInUse(n.itself,o)]:[],...n.copy>0?[c.deletedCopiesInUse(n.copy,o)]:[]];if(s===0)return a.
+flatMap(l=>["",...D(l,2)]);const i=l=>H(t.env,t.selfPath,l);const d=[c.held(s,f>r?E(f,r):null),...f-r>Q?[c.heldLong(i(T.connectCommand),i(T.toCloudCommand))]:[],
+...a];return d.flatMap(l=>["",...D(l,2)])}export{K as deletedSessionsInUse,ut as goesOnHere,pt as heldSessionLines,J as heldSessions};

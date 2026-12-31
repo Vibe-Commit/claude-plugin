@@ -1,941 +1,130 @@
-/**
- * `vibecommit read <conversation>`: write a recorded conversation to a file an agent can search and read in ranges (the file lane, RU2).
- *
- * - TRANSPORT: `readWithSession` (one `tools/call` POST, refresh once, retry once), the session path `why` uses, calling `read_conversation`. It never
- *   prompts and never opens a browser: no session, or an ended one, exits 3 (plan section 2.6).
- * - PAGES: the outline (`read_conversation {conversation}`), then the turns in chunks of `MAX_TURNS_PER_CALL`, each followed through `next.call` unchanged
- *   (the page contract: `test/fixtures/read_conversation/README.md`). Every page names the version it read, and a later page may name a newer one (a live
- *   conversation gains turns). A `cursor_stale` answer, or a turn whose time differs from the outline's for the same number (a renumbering), restarts the
- *   read ONCE (D17: the address names no version). The header names the first and the last version read.
- * - RATE LIMIT (D8, wait and resume): a `rate_limited` answer prints one line, waits `retry_after_seconds` (at least `MIN_WAIT_SECONDS`), and repeats the same
- *   call. All waits of one run share `MAX_TOTAL_WAIT_SECONDS`, at most `MAX_CONSECUTIVE_WAITS` come in a row, and the whole run stops by
- *   `MAX_RUN_SECONDS`, so one run fits inside an agent's shell-command timeout (Claude Code's default is 120 s). A wait that would pass a bound, or an
- *   answer with no usable wait, is not waited: the turn pages read so far and the next call are saved beside the file (`.partial-<key>.json`, mode 0600,
- *   sealed with a key in capture's own state folder), it exits 1 (`READ_RATE_LIMITED`, or `READ_TIME_LIMIT` for the run's time) naming when to run it
- *   again, and the same command continues from the saved call. SIGINT and SIGTERM save the same way. A saved read is used once: it is removed as it is
- *   read, and refused when its seal fails, it is from the future, or it is older than `PARTIAL_MAX_AGE_MS`. A resumed read reads the outline again and
- *   starts over when a turn already read is gone or changed (the conversation forked below the saved place).
- * - THE FOLDER: `<workspace>/.vibecommit/conversations/`, the workspace being the git work tree (else the folder it was run in). It is refused when
- *   `.vibecommit` or `conversations` is a link or not a folder, when it is capture's own `~/.vibecommit` (run from the home folder outside a repository), or,
- *   in a git work tree, when git would not ignore EVERY file it writes (the file, or each file of the folder form, and the saved read). `.vibecommit/.gitignore`
- *   is written as `*` when absent, and gains a `*` line when it has none.
- * - THE FILE: header (notice, label, repo, agent, captured by, version, view, turns, lines, written time, open or closed), an index of at most
- *   `MAX_INDEX_LINES` lines giving each turn's line range, then one section per turn whose heading carries the read marker of the page that served it.
- *   Past `MAX_FILE_BYTES` it is a folder: `index.md` plus one file per range of whole turns.
- * - WRITE (AM9): a temporary file in the same folder, then `rename`; a folder is built under a temporary name and renamed into place, the previous one moved
- *   aside first and moved BACK if the rename fails. A failed run leaves the previous file or folder as it was.
- * - OUTPUT: line 1 is the read marker, never wrapped or cut (a split marker fails its MAC and the text is stored unstubbed); then the absolute path, the
- *   line count and a token estimate, the first index lines, and the exact command that reads the index.
- *
- * Every string the server sends is untrusted text. Prompt and answer text is quoted line by line (`> `); every server string on a structural line (the
- * label, a time, a file, a tool call, a fold, an elision, a reason) is written as a JSON string unless it has a time's, a sha's or a marker's exact shape,
- * so a line in a conversation cannot pose as a heading, an index entry or a fact of the file.
- */
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { writeFileAtomic } from "../atomic_write.js";
-import { READ, SIGNIN, WHY } from "../copy/index.js";
-import { gitEnv } from "../git_env.js";
-import { EXIT } from "../exit.js";
-import { channelCommand, readSignInCommandFor } from "../install.js";
-import { mcpUrl } from "../oauth/discovery.js";
-import { readWithSession } from "../oauth/signin.js";
-import { terminalSafe } from "../printable.js";
-import { wrap } from "../term.js";
-import { sealKey } from "../seal_key.js";
-import { spawnTimeoutMs } from "../spawn_budget.js";
-import { renderVerbHelp } from "../verb_help.js";
-import { writeFailure, writeLines } from "./context.js";
-/** The MCP tool this verb reads through. */
-export const READ_TOOL = "read_conversation";
-/** The most turns one `turns` argument names (the page contract's cap). */
-export const MAX_TURNS_PER_CALL = 50;
-/** A file past this many bytes is written as a folder of parts (plan section 2.6). */
-export const MAX_FILE_BYTES = 256 * 1024;
-/** The index's most lines (plan section 2.6): past it, one line covers several turns. */
-export const MAX_INDEX_LINES = 200;
-/** All rate-limit waits of one run (D8): short enough that a run fits inside a 120 s shell-command timeout. */
-export const MAX_TOTAL_WAIT_SECONDS = 90;
-/** The shortest wait: a `retry_after_seconds` of 0 is waited as this, so a limited read never loops without pause. */
-export const MIN_WAIT_SECONDS = 1;
-/** The most rate-limit answers in a row before the run saves its progress and stops. */
-export const MAX_CONSECUTIVE_WAITS = 10;
-/** The whole run, calls included (D8): it stops by then and saves its place, inside an agent's 120 s shell-command timeout. */
-export const MAX_RUN_SECONDS = 100;
-/** The most pages one run reads (rate-limit answers are not pages): a server that never says `done` cannot keep it running. */
-export const MAX_PAGES = 2000;
-/** A saved read older than this is started over. */
-export const PARTIAL_MAX_AGE_MS = 60 * 60 * 1000;
-/** A saved read stamped later than this past now is refused (a clock step, or a planted file). */
-const PARTIAL_SKEW_MS = 60 * 1000;
-/** The name `git check-ignore` is asked about before anything is read. */
-const PROBE_NAME = ".probe";
-/** How many index lines the summary repeats. */
-const SUMMARY_INDEX_LINES = 8;
-const READ_TIMEOUT_MS = 15_000;
-const GIT_TIMEOUT_MS = 5_000;
-export const TOKEN_RE = /^[A-Za-z0-9_.:-]{1,256}$/;
-const TURNS_RE = /^([1-9][0-9]{0,6})(?:-([1-9][0-9]{0,6}))?$/;
-const VIEWS = ["compact", "prompts"];
-const STATUSES = new Set(["served", "erased", "unavailable", "pending"]);
-function parseArgs(argv) {
-    let conversation = null;
-    let positionals = 0;
-    let turns = null;
-    let turnsArg = "";
-    let view = "compact";
-    for (let i = 0; i < argv.length; i += 1) {
-        const a = argv[i];
-        const eq = a.indexOf("=");
-        const name = a.startsWith("--") && eq !== -1 ? a.slice(0, eq) : a;
-        const value = () => (a.startsWith("--") && eq !== -1 ? a.slice(eq + 1) : (argv[++i] ?? ""));
-        if (name === "--turns") {
-            turnsArg = value();
-            const m = TURNS_RE.exec(turnsArg);
-            const from = m === null ? NaN : Number(m[1]);
-            const to = m === null ? NaN : m[2] === undefined ? from : Number(m[2]);
-            turns = m === null || to < from ? "bad" : { from, to };
-        }
-        else if (name === "--view") {
-            const v = value();
-            view = VIEWS.includes(v) ? v : "bad";
-        }
-        else if (!a.startsWith("-")) {
-            positionals += 1;
-            if (conversation === null)
-                conversation = a;
-        }
-    }
-    return { conversation, positionals, turns, turnsArg, view };
-}
-/** The command as typed, for a rerun line (the token is checked by TOKEN_RE, the range by TURNS_RE, the view by VIEWS: all shell-safe). */
-function rerunOf(args, conversation) {
-    return READ.rerunCommand(conversation) + (args.turns === null ? "" : ` --turns ${args.turnsArg}`) + (args.view === "compact" ? "" : ` --view ${args.view}`);
-}
-// ---------------------------------------------------------------------------
-// Failures
-// ---------------------------------------------------------------------------
-export function errorCopy(code, what, why, fixLabel, fixes) {
-    return { code, what, why: [why], fixLabel, fixes };
-}
-/** A failure block on stderr; every fix line follows the install channel. */
-export function fail(ctx, copy, exit) {
-    writeFailure(ctx, { kind: "bad", ...copy, fixes: copy.fixes.map((f) => channelCommand(ctx.env, ctx.selfPath, f)) });
-    return exit;
-}
-function notAuthorized(ctx, authorized, rerun) {
-    switch (authorized.kind) {
-        case "no-session":
-            return fail(ctx, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, [readSignInCommandFor(ctx.env, ctx.selfPath)]), EXIT.notConnected);
-        case "expired":
-            return fail(ctx, errorCopy("SIGNIN_ENDED", SIGNIN.expiredWhat, SIGNIN.expiredWhy, SIGNIN.expiredFix, [readSignInCommandFor(ctx.env, ctx.selfPath)]), EXIT.notConnected);
-        case "busy":
-            return fail(ctx, errorCopy("SIGNIN_BUSY", SIGNIN.busyWhat, SIGNIN.busyWhy, SIGNIN.busyFix, [rerun]), EXIT.failure);
-        case "unreachable":
-            return fail(ctx, errorCopy("RECORD_SERVICE_UNREACHABLE", WHY.unreachableWhat, WHY.unreachableWhy, WHY.readFix, [rerun]), EXIT.failure);
-        case "malformed":
-        case "ok":
-            return fail(ctx, errorCopy("RECORD_ANSWER_UNREADABLE", WHY.malformedWhat, WHY.malformedWhy, WHY.readFix, [rerun]), EXIT.failure);
-    }
-}
-export const obj = (v) => (v !== null && typeof v === "object" && !Array.isArray(v) ? v : {});
-export const arr = (v) => (Array.isArray(v) ? v : []);
-export const str = (v) => (typeof v === "string" ? v : null);
-export const int = (v) => (typeof v === "number" && Number.isInteger(v) ? v : null);
-/** One line of server text, safe to write: no control or format characters, no newline. */
-export const line1 = (v) => (typeof v === "string" ? terminalSafe(v) : "");
-/** Server text of several lines, safe to write. */
-const lines = (v) => (typeof v === "string" ? terminalSafe(v, true).split("\n") : []);
-/** A server string on a structural line: a JSON string, so it reads as data and cannot pose as structure. */
-const q = (v) => JSON.stringify(line1(v));
-/** Only ASCII letters, digits and `allowed`, and not empty: a value that can be written bare (a time, a sha, a marker). */
-function only(text, allowed, max) {
-    if (text === "" || text.length > max)
-        return false;
-    for (const c of text) {
-        const code = c.charCodeAt(0);
-        const alnum = (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
-        if (!alnum && !allowed.includes(c))
-            return false;
-    }
-    return true;
-}
-/** A time as served (`2026-11-30T16:01:00.000Z`) is written bare; anything else is quoted. */
-const timeText = (v) => (typeof v === "string" && only(v, "-:.TZ+", 40) ? v : q(v));
-/** A read marker is written bare when it has a marker's shape, so the stub can find it; anything else is quoted. */
-const markerText = (v) => (typeof v === "string" && v.startsWith("vrr_") && only(v, "._-", 256) ? v : q(v));
-/** A capture id is written bare when it has an id's shape (letters, digits, `-`); anything else is quoted. */
-const idText = (v) => (typeof v === "string" && only(v, "-", 64) ? v : q(v));
-/** A commit sha, first 12 characters, or nothing. */
-const shaText = (v) => (typeof v === "string" && only(v, "", 64) ? v.slice(0, 12) : "");
-function versionOf(doc) {
-    const v = obj(doc.version);
-    const captureId = str(v.capture_id);
-    const capturedAt = str(v.captured_at);
-    if (captureId === null || capturedAt === null)
-        return null;
-    return { captureId, capturedAt, turnsTotal: int(v.turns_total) };
-}
-/** All there is of the session is a turn that is still open, so the answer names no version. Any other answer without one is unreadable. */
-function hasNoTurnYet(doc) {
-    const [conv, v] = [obj(doc.conversation), obj(doc.version)];
-    return str(conv.conversation_id) !== null && conv.closed === false && v.capture_id === null && v.turns_total === 0;
-}
-function freshProgress(key, conversation) {
-    return { v: 2, key, outlineDocs: [], outlineNext: { conversation }, turnDocs: [], requestedTo: 0, turnNext: null };
-}
-export async function callPage(s, args, mayBeGone = false) {
-    let inRow = 0;
-    const elapsedMs = () => s.clock() - s.used.startedAt;
-    for (;;) {
-        if (s.used.pages >= MAX_PAGES)
-            return { kind: "exit", code: fail(s.ctx, errorCopy("RECORD_ANSWER_UNREADABLE", WHY.malformedWhat, WHY.malformedWhy, WHY.readFix, [s.rerun]), EXIT.failure) };
-        if (elapsedMs() >= MAX_RUN_SECONDS * 1000)
-            return { kind: "stopped", reason: "time", seconds: 0 };
-        const outcome = await s.read(s.endpoint, s.tool, args, {
-            home: s.ctx.home,
-            fetch,
-            nowMs: () => s.ctx.now().getTime(),
-            read: { fetch, timeoutMs: READ_TIMEOUT_MS },
-        });
-        switch (outcome.kind) {
-            case "not-authorized":
-                return { kind: "exit", code: notAuthorized(s.ctx, outcome.authorized, s.rerun) };
-            case "unauthorized":
-                return { kind: "exit", code: fail(s.ctx, errorCopy("NOT_SIGNED_IN", WHY.signedOutWhat, WHY.signedOutWhy, WHY.signedOutFix, [readSignInCommandFor(s.ctx.env, s.ctx.selfPath)]), EXIT.notConnected) };
-            case "unreachable":
-                return { kind: "exit", code: fail(s.ctx, errorCopy("RECORD_SERVICE_UNREACHABLE", WHY.unreachableWhat, WHY.unreachableWhy, WHY.readFix, [s.rerun]), EXIT.failure) };
-            case "rpc-error":
-                return { kind: "exit", code: fail(s.ctx, errorCopy("RECORD_SERVICE_ERROR", WHY.serverErrorWhat, WHY.serverErrorWhy, WHY.readFix, [s.rerun]), EXIT.failure) };
-            case "malformed":
-                return { kind: "exit", code: fail(s.ctx, errorCopy("RECORD_ANSWER_UNREADABLE", WHY.malformedWhat, WHY.malformedWhy, WHY.readFix, [s.rerun]), EXIT.failure) };
-            case "ok":
-                break;
-        }
-        const doc = obj(outcome.document);
-        if (outcome.isError) {
-            const error = str(doc.error);
-            if (error === "rate_limited") {
-                const asked = int(doc.retry_after_seconds);
-                const wait = Math.max(MIN_WAIT_SECONDS, asked ?? MIN_WAIT_SECONDS);
-                inRow += 1;
-                if (asked === null)
-                    return { kind: "stopped", reason: "noNumber", seconds: 0 };
-                if (inRow > MAX_CONSECUTIVE_WAITS)
-                    return { kind: "stopped", reason: "inRow", seconds: wait };
-                if (s.used.waited + wait > MAX_TOTAL_WAIT_SECONDS)
-                    return { kind: "stopped", reason: "wait", seconds: wait };
-                if (elapsedMs() + wait * 1000 > MAX_RUN_SECONDS * 1000)
-                    return { kind: "stopped", reason: "time", seconds: wait };
-                writeLines(s.ctx.stderr, [READ.waiting(wait)]);
-                await s.sleep(wait * 1000);
-                s.used.waited += wait;
-                continue;
-            }
-            if (error === "cursor_stale")
-                return { kind: "restart", saved: false };
-            if (error === "not_found" && mayBeGone)
-                return { kind: "gone" };
-            if (error === "not_found")
-                return { kind: "exit", code: fail(s.ctx, errorCopy("READ_NOT_FOUND", READ.notFoundWhat, READ.notFoundWhy, READ.notFoundFix, [READ.findCommand]), EXIT.failure) };
-            if (error === "invalid_arguments") {
-                return { kind: "exit", code: fail(s.ctx, errorCopy("READ_INVALID_ARGUMENT", READ.invalidWhat, line1(doc.detail) || READ.invalidWhy, READ.usageFix, [s.usage]), EXIT.usage) };
-            }
-            return { kind: "exit", code: fail(s.ctx, errorCopy("RECORD_SERVICE_ERROR", WHY.serverErrorWhat, WHY.serverErrorWhy, WHY.readFix, [s.rerun]), EXIT.failure) };
-        }
-        if (!s.isPage(doc) || str(doc.read_id) === null) {
-            return { kind: "exit", code: fail(s.ctx, errorCopy("RECORD_ANSWER_UNREADABLE", WHY.malformedWhat, WHY.malformedWhy, WHY.readFix, [s.rerun]), EXIT.failure) };
-        }
-        s.used.pages += 1;
-        return { kind: "page", doc };
-    }
-}
-/** The next call a page names, or null when it is done. */
-export function nextOf(doc) {
-    const next = obj(doc.next);
-    if (next.action !== "continue")
-        return null;
-    const call = obj(next.call);
-    return Object.keys(call).length === 0 ? null : call;
-}
-function outlineRows(docs) {
-    const out = [];
-    for (const doc of docs) {
-        for (const raw of arr(obj(doc.outline).turns)) {
-            const row = obj(raw);
-            const turn = int(row.turn);
-            if (turn === null)
-                continue;
-            out.push({ turn, at: str(row.at) ?? "", prompt: line1(row.prompt) });
-        }
-    }
-    return out;
-}
-/** The next chunk a read asks for: the outline's turns after `after` (within `range`), at most `MAX_TURNS_PER_CALL`, as a `turns` argument; null when none is left. */
-function nextChunk(outline, range, after) {
-    const wanted = [];
-    for (const row of outline)
-        if (row.turn > after && (range === null || (row.turn >= range.from && row.turn <= range.to)))
-            wanted.push(row.turn);
-    if (wanted.length === 0)
-        return null;
-    wanted.sort((a, b) => a - b);
-    const chunk = wanted.slice(0, MAX_TURNS_PER_CALL);
-    const from = chunk[0];
-    const to = chunk[chunk.length - 1];
-    return { text: from === to ? String(from) : `${from}-${to}`, to };
-}
-/**
- * A resumed read, checked against the outline read again: every turn already read is still there, at the same time. A turn gone or changed means the
- * conversation forked below the saved place, so the saved pages are another version's.
- */
-function savedStillHolds(p, outline) {
-    const at = new Map(outline.map((row) => [row.turn, row.at]));
-    for (const doc of p.turnDocs) {
-        for (const raw of arr(doc.turns)) {
-            const row = obj(raw);
-            const n = int(row.turn);
-            if (n !== null && at.get(n) !== (str(row.at) ?? ""))
-                return false;
-        }
-    }
-    return true;
-}
-/** Read until done, a stop, or a rate limit; `p` advances in place, so a stopped read can be saved and continued. */
-async function advance(s, p, conversation, view, range) {
-    while (p.outlineNext !== null) {
-        const page = await callPage(s, p.outlineNext);
-        if (page.kind !== "page")
-            return page;
-        p.outlineDocs.push(page.doc);
-        p.outlineNext = nextOf(page.doc);
-    }
-    const outline = outlineRows(p.outlineDocs);
-    if (p.resumed === true) {
-        if (!savedStillHolds(p, outline))
-            return { kind: "restart", saved: true };
-        delete p.resumed;
-    }
-    for (;;) {
-        if (p.turnNext === null) {
-            const chunk = nextChunk(outline, range, p.requestedTo);
-            if (chunk === null)
-                return "done";
-            p.requestedTo = chunk.to;
-            p.turnNext = { conversation, turns: chunk.text, view };
-        }
-        const page = await callPage(s, p.turnNext);
-        if (page.kind !== "page")
-            return page;
-        p.turnDocs.push(page.doc);
-        p.turnNext = nextOf(page.doc);
-    }
-}
-/**
- * The pages a finished read holds, as the file's data; or "restart" when a turn read is not the outline's (gone from it, or at another time: renumbered
- * between the outline and its turns). The header's versions are the earliest and the latest any page read.
- */
-function assemble(p) {
-    const outline = outlineRows(p.outlineDocs);
-    const byTurn = new Map();
-    for (const doc of p.turnDocs)
-        mergeTurns(byTurn, doc);
-    const outlineAt = new Map(outline.map((row) => [row.turn, row.at]));
-    for (const t of byTurn.values())
-        if (outlineAt.get(t.turn) !== t.at)
-            return "restart";
-    const versions = [...p.outlineDocs, ...p.turnDocs].map(versionOf).filter((v) => v !== null);
-    versions.sort((a, b) => (a.capturedAt < b.capturedAt ? -1 : a.capturedAt > b.capturedAt ? 1 : 0));
-    return {
-        first: p.outlineDocs[0],
-        outline,
-        turns: [...byTurn.values()].sort((a, b) => a.turn - b.turn),
-        firstVersion: versions[0],
-        lastVersion: versions[versions.length - 1],
-    };
-}
-/** Fold one turns page into `byTurn`: a turn served in parts is one turn, its parts' text in order. */
-function mergeTurns(byTurn, doc) {
-    for (const raw of arr(doc.turns)) {
-        const row = obj(raw);
-        const n = int(row.turn);
-        if (n === null)
-            continue;
-        const prompt = typeof row.prompt === "string" ? row.prompt : "";
-        const prose = arr(row.prose).filter((p) => typeof p === "string");
-        const calls = arr(row.tool_calls).map(obj);
-        const tools = calls.map((call) => ({ name: str(call.name) ?? "", target: str(call.target) ?? "", outcome: str(call.outcome) ?? "", error: str(call.error) }));
-        const folds = arr(row.folds).filter((f) => typeof f === "string");
-        const elided = arr(row.elided).map((e) => ({ text: str(obj(e).text) ?? "", fix: str(obj(e).fix) ?? "" }));
-        const prior = byTurn.get(n);
-        if (prior === undefined) {
-            const status = str(row.status) ?? "";
-            byTurn.set(n, {
-                turn: n,
-                at: str(row.at) ?? "",
-                status: STATUSES.has(status) ? status : "unavailable",
-                reason: str(row.reason),
-                marker: doc.read_id,
-                filesWritten: arr(row.files_written).filter((f) => typeof f === "string"),
-                filesTotal: int(row.files_written_total) ?? 0,
-                commit: row.commit,
-                prompt,
-                prose: [...prose],
-                tools,
-                folds,
-                elided,
-            });
-            continue;
-        }
-        prior.prompt += prompt;
-        if (row.prose_continued === true && prose.length > 0 && prior.prose.length > 0)
-            prior.prose[prior.prose.length - 1] += prose.shift();
-        prior.prose.push(...prose);
-        // A call too large for one part (`continued`) arrives as the next slices of its name, target, outcome and error: joined to the call before it.
-        let rest = tools;
-        if (calls.length > 0 && calls[0].continued === true && prior.tools.length > 0) {
-            const last = prior.tools[prior.tools.length - 1];
-            last.name += tools[0].name;
-            last.target += tools[0].target;
-            last.outcome += tools[0].outcome;
-            if (tools[0].error !== null)
-                last.error = (last.error ?? "") + tools[0].error;
-            rest = tools.slice(1);
-        }
-        prior.tools.push(...rest);
-        prior.folds.push(...folds);
-        prior.elided.push(...elided);
-    }
-}
-// ---------------------------------------------------------------------------
-// The file
-// ---------------------------------------------------------------------------
-/** The file name: the label's words, lower-case and hyphenated, then a short id so two conversations never share a name. */
-export function fileStem(label, conversationId) {
-    // The label is recorded text, so no regular expression reads it: one bounded character walk.
-    const alnum = (c) => (c >= "a" && c <= "z") || (c >= "0" && c <= "9");
-    let words = "";
-    for (const c of label.slice(0, 200).toLowerCase().normalize("NFKD")) {
-        if (words.length >= 48)
-            break;
-        if (alnum(c))
-            words += c;
-        else if (words !== "" && !words.endsWith("-"))
-            words += "-";
-    }
-    while (words.endsWith("-"))
-        words = words.slice(0, -1);
-    let id = "";
-    for (const c of conversationId.slice(0, 64).toLowerCase())
-        if (alnum(c) && id.length < 8)
-            id += c;
-    return `${words === "" ? "conversation" : words}-${id === "" ? "x" : id}`;
-}
-const quote = (text) => text.map((l) => (l === "" ? ">" : `> ${l}`));
-function section(t) {
-    const shown = t.filesWritten.slice(0, 20).map(q);
-    const files = t.filesTotal === 0 && shown.length === 0 ? READ.nothingWritten : shown.join(", ") + (t.filesTotal > shown.length ? READ.andMore(t.filesTotal - shown.length) : "");
-    const out = [READ.turnHeading(t.turn, timeText(t.at), markerText(t.marker)), READ.turnFacts(files, shaText(t.commit)), ""];
-    if (t.status !== "served")
-        return [...out, READ.notServed(t.status, t.reason === null ? null : q(t.reason)), ""];
-    if (t.prompt !== "")
-        out.push(READ.promptLabel, ...quote(lines(t.prompt)), "");
-    if (t.tools.length > 0) {
-        out.push(READ.toolsLabel);
-        for (const c of t.tools)
-            out.push(READ.toolLine(q(c.name), c.target === "" ? "" : q(c.target), c.outcome === "" ? "" : q(c.outcome), c.error === null ? null : q(c.error)));
-        out.push("");
-    }
-    if (t.prose.length > 0)
-        out.push(READ.answerLabel, ...quote(t.prose.flatMap((p) => [...lines(p), ""]).slice(0, -1)), "");
-    for (const f of t.folds)
-        out.push(READ.foldLine(q(f)));
-    for (const e of t.elided)
-        out.push(READ.elidedLine(q(e.text), e.fix === "" ? "" : q(e.fix)));
-    if (t.folds.length + t.elided.length > 0)
-        out.push("");
-    return out;
-}
-/**
- * Render the conversation. Pure. Line numbers in the index are 1-based and count the lines of the file they point into, so an agent can read a turn with
- * one ranged read. The line count in the header is placed by POSITION, never by searching the text, so no served string can move or fake it.
- */
-export function renderConversation(f, view, renderedAt) {
-    const conv = obj(f.first.conversation);
-    const marker = markerText(f.first.read_id);
-    const sections = f.turns.map(section);
-    const head = [
-        READ.markerLine(marker),
-        READ.title,
-        READ.labelLine(q(conv.label)),
-        "",
-        ...quote(lines(f.first.notice)),
-        "",
-        READ.factsLine(q(conv.repo), q(conv.agent), q(conv.captured_by)),
-        READ.versionLine(idText(f.firstVersion.captureId), timeText(f.firstVersion.capturedAt)),
-        ...(f.lastVersion.captureId === f.firstVersion.captureId ? [] : [READ.laterVersionLine(idText(f.lastVersion.captureId), timeText(f.lastVersion.capturedAt))]),
-        READ.viewLine(view, f.turns.length, f.lastVersion.turnsTotal ?? f.outline.length, conv.closed === true),
-    ];
-    const countAt = head.length;
-    head.push("", "", READ.indexLabel); // the written-time line (placed once the count is known), a blank, the index heading
-    const finish = (body) => {
-        body[countAt] = READ.renderedLine(renderedAt, String(body.length));
-        return `${body.join("\n")}\n`;
-    };
-    const perLine = Math.max(1, Math.ceil(f.turns.length / MAX_INDEX_LINES));
-    const prompts = new Map(f.outline.map((row) => [row.turn, row]));
-    const entry = (group, where) => {
-        const first = group[0];
-        const last = group[group.length - 1];
-        const row = prompts.get(first.turn);
-        return READ.indexLine(first.turn, last.turn, where, timeText(first.at), row === undefined || row.prompt === "" ? "" : q(row.prompt), first.status);
-    };
-    const total = sections.reduce((n, s) => n + Buffer.byteLength(`${s.join("\n")}\n`), 0);
-    if (total <= MAX_FILE_BYTES) {
-        const indexCount = Math.ceil(f.turns.length / perLine);
-        let at = head.length + indexCount + 2; // the index lines, a blank, then the first section's first line
-        const starts = [];
-        for (const s of sections) {
-            starts.push(at);
-            at += s.length;
-        }
-        const indexLines = [];
-        for (let i = 0; i < f.turns.length; i += perLine) {
-            const end = Math.min(i + perLine, f.turns.length) - 1;
-            indexLines.push(entry(f.turns.slice(i, end + 1), READ.linesRange(starts[i], starts[end] + sections[end].length - 1)));
-        }
-        return { index: finish([...head, ...indexLines, "", ...sections.flat()]), parts: [], indexLines, indexEnd: head.length + indexLines.length, marker };
-    }
-    // A folder: parts of whole turns, each under the limit when its turns allow (one turn larger than the limit is a part of its own).
-    const parts = [];
-    let bytes = 0;
-    for (const [i, s] of sections.entries()) {
-        const size = Buffer.byteLength(`${s.join("\n")}\n`);
-        const current = parts[parts.length - 1];
-        if (current === undefined || bytes + size > MAX_FILE_BYTES) {
-            parts.push({ turns: [f.turns[i]], sections: [s] });
-            bytes = size;
-        }
-        else {
-            current.turns.push(f.turns[i]);
-            current.sections.push(s);
-            bytes += size;
-        }
-    }
-    const outParts = [];
-    const located = [];
-    for (const part of parts) {
-        const name = READ.partName(part.turns[0].turn, part.turns[part.turns.length - 1].turn);
-        let at = 3; // the marker line, the part heading, a blank
-        const body = [READ.markerLine(marker), READ.partHeading(part.turns[0].turn, part.turns[part.turns.length - 1].turn), ""];
-        for (const [i, s] of part.sections.entries()) {
-            located.push({ turn: part.turns[i], where: READ.inPart(name, at + 1, at + s.length) });
-            body.push(...s);
-            at += s.length;
-        }
-        outParts.push({ name, text: `${body.join("\n")}\n` });
-    }
-    const indexLines = [];
-    for (let i = 0; i < located.length; i += perLine) {
-        const group = located.slice(i, i + perLine);
-        indexLines.push(entry(group.map((g) => g.turn), group.map((g) => g.where).join("; ")));
-    }
-    const body = [...head, ...indexLines];
-    return { index: finish(body), parts: outParts, indexLines, indexEnd: body.length, marker };
-}
-// ---------------------------------------------------------------------------
-// The folder: where, and whether it is safe to write
-// ---------------------------------------------------------------------------
-/** The workspace: the git work tree holding `cwd`, else `cwd` itself. */
-function gitWorkspace(cwd) {
-    try {
-        const top = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: spawnTimeoutMs(GIT_TIMEOUT_MS) ?? GIT_TIMEOUT_MS, env: gitEnv() }).trim();
-        return top === "" ? cwd : top;
-    }
-    catch {
-        return cwd;
-    }
-}
-/** Is `workspace` inside a git work tree? */
-function isWorkTree(workspace) {
-    try {
-        const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: workspace, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: spawnTimeoutMs(GIT_TIMEOUT_MS) ?? GIT_TIMEOUT_MS, env: gitEnv() });
-        return out.trim() === "true";
-    }
-    catch {
-        return false;
-    }
-}
-/**
- * Does git ignore EVERY one of `paths` (`git check-ignore --stdin`, one call)? True outside a git work tree (nothing there can be committed). In a work tree
- * a path git does not ignore, or a check that fails, is false: it fails closed. A tracked file is not ignored.
- */
-function gitIgnoresAll(workspace, paths) {
-    if (paths.length === 0 || !isWorkTree(workspace))
-        return true;
-    let out;
-    try {
-        out = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
-            cwd: workspace,
-            input: `${paths.join("\0")}\0`,
-            encoding: "utf8",
-            stdio: ["pipe", "pipe", "ignore"],
-            timeout: spawnTimeoutMs(GIT_TIMEOUT_MS) ?? GIT_TIMEOUT_MS,
-            maxBuffer: 64 * 1024 * 1024,
-            env: gitEnv(),
-        });
-    }
-    catch {
-        // Status 1: none of them is ignored. Anything else: the check failed, so it is not known to be ignored.
-        return false;
-    }
-    const ignored = new Set(out.split("\0"));
-    return paths.every((path) => ignored.has(path));
-}
-/**
- * The conversation folder, made safe to write into: neither `.vibecommit` nor `conversations` may be a link or anything but a folder (each component is
- * `lstat`ed, never followed), the workspace may not be the home folder (capture's own `~/.vibecommit` lives there), and the folder's `.gitignore` ignores
- * everything in it, which git confirms in a work tree for each of `names` (in the folder) before anything is read. Creates what is missing.
- */
-function prepareFolder(ctx, workspace, write, rerun, names) {
-    const top = join(workspace, READ.folder);
-    const dir = join(top, READ.subfolder);
-    const refuse = (code, what, why, fix) => ({ kind: "refused", copy: errorCopy(code, what, why, fix, [rerun]) });
-    const physical = (path) => {
-        try {
-            return realpathSync(path);
-        }
-        catch {
-            return path;
-        }
-    };
-    if (physical(workspace) === physical(ctx.home))
-        return refuse("READ_NO_WORKSPACE", READ.noWorkspaceWhat, READ.noWorkspaceWhy, READ.noWorkspaceFix);
-    for (const path of [top, dir]) {
-        let stat = null;
-        try {
-            stat = lstatSync(path);
-        }
-        catch {
-            stat = null;
-        }
-        if (stat !== null && (stat.isSymbolicLink() || !stat.isDirectory()))
-            return refuse("READ_FOLDER_IS_LINK", READ.folderLinkWhat, READ.folderLinkWhy(path), READ.folderLinkFix);
-        if (stat === null)
-            mkdirSync(path, { mode: 0o700 });
-    }
-    // The folder ignores itself: `*`, written when the file is absent, appended when no line of it is exactly `*` (a `!*` or other rule is never trusted).
-    const ignore = join(top, ".gitignore");
-    let current = null;
-    try {
-        const stat = lstatSync(ignore);
-        if (stat.isSymbolicLink() || !stat.isFile())
-            return refuse("READ_FOLDER_IS_LINK", READ.folderLinkWhat, READ.folderLinkWhy(ignore), READ.folderLinkFix);
-        current = readFileSync(ignore, "utf8");
-    }
-    catch {
-        current = null;
-    }
-    if (current === null)
-        write(ignore, READ.gitignore);
-    else if (!current.split("\n").some((l) => l.trim() === "*"))
-        write(ignore, `${current}${current === "" || current.endsWith("\n") ? "" : "\n"}${READ.gitignore}`);
-    if (!gitIgnoresAll(workspace, names.map((name) => join(dir, name))))
-        return refuse("READ_FOLDER_NOT_IGNORED", READ.notIgnoredWhat, READ.notIgnoredWhy(dir), READ.notIgnoredFix);
-    return { kind: "ok", dir };
-}
-// ---------------------------------------------------------------------------
-// Writing
-// ---------------------------------------------------------------------------
-const defaultWrite = (path, data) => writeFileAtomic(path, data, 0o600);
-/** Is process `pid` alive? A leftover of a live run is never swept. */
-function alive(pid) {
-    try {
-        process.kill(pid, 0);
-        return true;
-    }
-    catch (error) {
-        return error.code === "EPERM";
-    }
-}
-/** Remove `<stem>.<pid>.tmp` and `<stem>.<pid>.old` a run that is gone left behind. */
-function sweepLeftovers(dir, stem) {
-    for (const name of readdirSync(dir)) {
-        if (!name.startsWith(`${stem}.`))
-            continue;
-        const rest = name.slice(stem.length + 1);
-        const dot = rest.indexOf(".");
-        const pid = Number(rest.slice(0, dot));
-        const kind = rest.slice(dot + 1);
-        if (dot <= 0 || !Number.isInteger(pid) || (kind !== "tmp" && kind !== "old") || alive(pid))
-            continue;
-        rmSync(join(dir, name), { recursive: true, force: true });
-    }
-}
-/**
- * Write the rendered conversation (AM9). One file: a temporary file beside it, then `rename`. A folder: built under a temporary name, the previous folder
- * moved aside, the new one renamed into place, and the previous one moved BACK if that rename fails. The other form, if a previous run left it, is removed
- * only after the new one is in place. Returns the path to read first.
- */
-function writeConversation(dir, stem, r, write, rename) {
-    sweepLeftovers(dir, stem);
-    const file = join(dir, `${stem}.md`);
-    const folder = join(dir, stem);
-    if (r.parts.length === 0) {
-        write(file, r.index);
-        if (existsSync(folder))
-            rmSync(folder, { recursive: true, force: true });
-        return file;
-    }
-    const building = `${folder}.${process.pid}.tmp`;
-    rmSync(building, { recursive: true, force: true });
-    mkdirSync(building, { mode: 0o700 });
-    try {
-        write(join(building, READ.indexName), r.index);
-        for (const part of r.parts)
-            write(join(building, part.name), part.text);
-    }
-    catch (error) {
-        rmSync(building, { recursive: true, force: true });
-        throw error;
-    }
-    const aside = `${folder}.${process.pid}.old`;
-    const had = existsSync(folder);
-    if (had)
-        rename(folder, aside);
-    try {
-        rename(building, folder);
-    }
-    catch (error) {
-        if (had)
-            renameSync(aside, folder);
-        rmSync(building, { recursive: true, force: true });
-        throw error;
-    }
-    rmSync(aside, { recursive: true, force: true });
-    if (existsSync(file))
-        rmSync(file, { force: true });
-    return join(folder, READ.indexName);
-}
-/** A path as one shell word: single-quoted, with any `'` written as `'\''`. */
-function shellWord(path) {
-    return `'${path.split("'").join("'\\''")}'`;
-}
-// ---------------------------------------------------------------------------
-// The saved read (D8)
-// ---------------------------------------------------------------------------
-/** The saved read's file name: one per conversation, view and range. */
-export function partialName(key) {
-    return `.partial-${key}.json`;
-}
-/** A read's place, sealed: the turn pages, the last turn asked for, the next call, and when it was saved, MAC'd with this machine's key. */
-export function sealPartial(p, savedAt, key) {
-    const body = JSON.stringify({ v: p.v, key: p.key, savedAt, turnDocs: p.turnDocs, requestedTo: p.requestedTo, turnNext: p.turnNext });
-    return JSON.stringify({ mac: createHmac("sha256", key).update(body).digest("hex"), body });
-}
-/**
- * The saved place of THIS read (its key: conversation, view and range), if its seal holds with this machine's key and it is neither from the future nor older
- * than `PARTIAL_MAX_AGE_MS`. The file is removed as it is read: a saved place is used once, so a read that then fails starts over next time. The outline is
- * read again (`savedStillHolds` checks the pages against it).
- */
-export function takePartial(path, key, conversation, home, nowMs) {
-    let raw;
-    try {
-        if (!lstatSync(path).isFile())
-            return null;
-        raw = readFileSync(path, "utf8");
-    }
-    catch {
-        return null;
-    }
-    rmSync(path, { force: true });
-    const seal = sealKey(home, false);
-    if (seal === null)
-        return null;
-    try {
-        const outer = JSON.parse(raw);
-        if (typeof outer.body !== "string" || typeof outer.mac !== "string")
-            return null;
-        const expected = createHmac("sha256", seal).update(outer.body).digest();
-        const given = Buffer.from(outer.mac, "hex");
-        if (given.length !== expected.length || !timingSafeEqual(given, expected))
-            return null;
-        const p = JSON.parse(outer.body);
-        if (p.v !== 2 || p.key !== key || typeof p.savedAt !== "number" || p.savedAt > nowMs + PARTIAL_SKEW_MS || nowMs - p.savedAt > PARTIAL_MAX_AGE_MS)
-            return null;
-        if (!Array.isArray(p.turnDocs) || typeof p.requestedTo !== "number")
-            return null;
-        const turnNext = p.turnNext === null ? null : obj(p.turnNext);
-        return { v: 2, key, outlineDocs: [], outlineNext: { conversation }, turnDocs: p.turnDocs.map(obj), requestedTo: p.requestedTo, turnNext, resumed: true };
-    }
-    catch {
-        return null;
-    }
-}
-/** SIGINT and SIGTERM save the read, then end the process as the signal would (130, 143). */
-export function stopOnSignal(save) {
-    const handler = (signal) => {
-        save();
-        process.exit(signal === "SIGINT" ? 130 : 143);
-    };
-    process.once("SIGINT", handler);
-    process.once("SIGTERM", handler);
-    return () => {
-        process.off("SIGINT", handler);
-        process.off("SIGTERM", handler);
-    };
-}
-/** The failure a stopped run prints: why it stopped, and when the same command continues it. */
-export function stoppedCopy(step, rerun) {
-    switch (step.reason) {
-        case "wait":
-            return errorCopy("READ_RATE_LIMITED", READ.rateLimitedWhat, READ.rateLimitedWhy(step.seconds), READ.resumeFix(step.seconds), [rerun]);
-        case "inRow":
-            return errorCopy("READ_RATE_LIMITED", READ.rateLimitedWhat, READ.inRowWhy(MAX_CONSECUTIVE_WAITS), READ.resumeFix(step.seconds), [rerun]);
-        case "noNumber":
-            return errorCopy("READ_RATE_LIMITED", READ.rateLimitedWhat, READ.noNumberWhy, READ.resumeLaterFix, [rerun]);
-        case "time":
-            return errorCopy("READ_TIME_LIMIT", READ.timeLimitWhat, READ.timeLimitWhy, READ.resumeNowFix, [rerun]);
-    }
-}
-// ---------------------------------------------------------------------------
-// The verb
-// ---------------------------------------------------------------------------
-export async function readVerb(ctx, argv, deps = {}) {
-    if (argv.includes("--help") || argv.includes("-h")) {
-        const helpVerb = "read";
-        writeLines(ctx.stdout, renderVerbHelp(helpVerb));
-        return EXIT.ok;
-    }
-    const args = parseArgs(argv);
-    if (args.conversation === null || !TOKEN_RE.test(args.conversation)) {
-        return fail(ctx, errorCopy("READ_NEEDS_CONVERSATION", READ.usageWhat, READ.usageWhy, READ.usageFix, [READ.usageCommand]), EXIT.usage);
-    }
-    if (args.positionals > 1) {
-        return fail(ctx, errorCopy("READ_INVALID_ARGUMENT", READ.invalidWhat, READ.oneValueWhy, READ.usageFix, [READ.usageCommand]), EXIT.usage);
-    }
-    if (args.turns === "bad" || args.view === "bad") {
-        return fail(ctx, errorCopy("READ_INVALID_ARGUMENT", READ.invalidWhat, args.turns === "bad" ? READ.badTurnsWhy : READ.badViewWhy, READ.usageFix, [READ.usageCommand]), EXIT.usage);
-    }
-    const conversation = args.conversation;
-    const view = args.view;
-    const range = args.turns;
-    const rerun = rerunOf(args, conversation);
-    const endpoint = mcpUrl(ctx.env);
-    if (endpoint === null) {
-        return fail(ctx, errorCopy("SIGNIN_SERVICE_NOT_FOUND", SIGNIN.noServerWhat, SIGNIN.noServerRefusedWhy, SIGNIN.noServerRefusedFix, [SIGNIN.noServerRefusedCommand]), EXIT.failure);
-    }
-    const write = deps.writeFile ?? defaultWrite;
-    const workspace = (deps.workspace ?? gitWorkspace)(ctx.cwd);
-    const key = createHash("sha256").update(`${conversation}\0${view}\0${args.turnsArg}`).digest("hex").slice(0, 16);
-    let folder;
-    try {
-        folder = prepareFolder(ctx, workspace, write, rerun, [PROBE_NAME, partialName(key)]);
-    }
-    catch {
-        return fail(ctx, errorCopy("READ_WRITE_FAILED", READ.writeFailedWhat, READ.writeFailedWhy(join(workspace, READ.folder)), READ.rerunFix, [rerun]), EXIT.failure);
-    }
-    if (folder.kind === "refused")
-        return fail(ctx, folder.copy, EXIT.failure);
-    const dir = folder.dir;
-    const saved = join(dir, partialName(key));
-    const clock = deps.clock ?? (() => performance.now());
-    const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-    const s = { ctx, endpoint, tool: READ_TOOL, isPage: (doc) => versionOf(doc) !== null || hasNoTurnYet(doc), usage: READ.usageCommand, read: deps.read ?? readWithSession, sleep, clock, rerun, used: { startedAt: clock(), pages: 0, waited: 0 } };
-    const loaded = takePartial(saved, key, conversation, ctx.home, ctx.now().getTime());
-    if (loaded !== null)
-        writeLines(ctx.stderr, [READ.resuming(loaded.turnDocs.length)]);
-    let progress = loaded ?? freshProgress(key, conversation);
-    // D8: the turn pages read so far and the next call are kept beside the file (sealed); the same command continues from them. Not saved: the next run
-    // starts over, which is still correct.
-    const save = () => {
-        if (progress.turnDocs.length === 0 && progress.turnNext === null)
-            return false;
-        const seal = sealKey(ctx.home, true);
-        if (seal === null)
-            return false;
-        try {
-            write(saved, sealPartial(progress, ctx.now().getTime(), seal));
-            return true;
-        }
-        catch {
-            return false;
-        }
-    };
-    const unhook = (deps.onStop ?? stopOnSignal)(() => {
-        if (save())
-            writeLines(ctx.stderr, [READ.savedOnStop]);
-    });
-    let fetched = null;
-    try {
-        // A restart reads once more from the outline: a newer version (cursor_stale, or a turn renumbered) at most once; a saved place that no longer holds does not count.
-        let restarts = 0;
-        while (fetched === null) {
-            const step = await advance(s, progress, conversation, view, range);
-            let counted = true;
-            if (step === "done") {
-                if (hasNoTurnYet(progress.outlineDocs[0])) {
-                    writeLines(ctx.stdout, wrap(READ.noTurnYet, 2));
-                    return EXIT.ok;
-                }
-                const assembled = assemble(progress);
-                if (assembled !== "restart") {
-                    fetched = assembled;
-                    continue;
-                }
-            }
-            else if (step.kind === "exit") {
-                return step.code;
-            }
-            else if (step.kind === "stopped") {
-                save();
-                return fail(ctx, stoppedCopy(step, rerun), EXIT.failure);
-            }
-            else if (step.saved) {
-                counted = false;
-                writeLines(ctx.stderr, [READ.savedStale]);
-            }
-            if (counted)
-                restarts += 1;
-            if (restarts > 1)
-                return fail(ctx, errorCopy("READ_CONVERSATION_CHANGED", READ.changedWhat, READ.changedWhy, READ.rerunFix, [rerun]), EXIT.failure);
-            progress = freshProgress(key, conversation);
-        }
-    }
-    finally {
-        unhook();
-    }
-    const conv = obj(fetched.first.conversation);
-    const stem = fileStem(line1(conv.label), line1(conv.conversation_id) || conversation);
-    const rendered = renderConversation(fetched, view, ctx.now().toISOString());
-    // Every file this writes must be one git ignores: the single file, or each file of the folder form (a `.gitignore` may un-ignore `*.md` or folders).
-    const targets = rendered.parts.length === 0 ? [join(dir, `${stem}.md`)] : [join(dir, stem, READ.indexName), ...rendered.parts.map((part) => join(dir, stem, part.name))];
-    if (!gitIgnoresAll(workspace, targets)) {
-        return fail(ctx, errorCopy("READ_FOLDER_NOT_IGNORED", READ.notIgnoredWhat, READ.notIgnoredWhy(targets[0]), READ.notIgnoredFix, [rerun]), EXIT.failure);
-    }
-    let path;
-    try {
-        path = writeConversation(dir, stem, rendered, write, deps.rename ?? renameSync);
-    }
-    catch {
-        return fail(ctx, errorCopy("READ_WRITE_FAILED", READ.writeFailedWhat, READ.writeFailedWhy(dir), READ.rerunFix, [rerun]), EXIT.failure);
-    }
-    rmSync(saved, { force: true });
-    const count = (text) => text.split("\n").length - 1;
-    const lineCount = count(rendered.index) + rendered.parts.reduce((n, p) => n + count(p.text), 0);
-    const bytes = Buffer.byteLength(rendered.index) + rendered.parts.reduce((n, p) => n + Buffer.byteLength(p.text), 0);
-    writeLines(ctx.stdout, [
-        READ.markerLine(rendered.marker),
-        READ.wroteLine(path),
-        READ.sizeLine(lineCount, Math.ceil(bytes / 4), rendered.parts.length),
-        "",
-        ...rendered.indexLines.slice(0, SUMMARY_INDEX_LINES),
-        ...(rendered.indexLines.length > SUMMARY_INDEX_LINES ? [READ.moreIndex(rendered.indexLines.length - SUMMARY_INDEX_LINES)] : []),
-        "",
-        READ.nextLine(READ.headCommand(String(rendered.indexEnd), shellWord(path))),
-    ]);
-    return EXIT.ok;
-}
-//# sourceMappingURL=read.js.map
+import{createHash as Le,createHmac as ie,timingSafeEqual as we}from"node:crypto";import{execFileSync as z}from"node:child_process";import{existsSync as H,lstatSync as K,
+mkdirSync as ue,readdirSync as Te,readFileSync as ae,realpathSync as ke,renameSync as ce,rmSync as O}from"node:fs";import{join as L}from"node:path";import{writeFileAtomic as ve}from"../atomic_write.js";
+import{READ as r,SIGNIN as b,WHY as m}from"../copy/index.js";import{gitEnv as Y}from"../git_env.js";import{EXIT as g}from"../exit.js";import{channelCommand as be,
+readSignInCommandFor as J}from"../install.js";import{mcpUrl as Oe}from"../oauth/discovery.js";import{readWithSession as Fe}from"../oauth/signin.js";import{terminalSafe as le}from"../printable.js";
+import{wrap as Ce}from"../term.js";import{sealKey as de}from"../seal_key.js";import{spawnTimeoutMs as Z}from"../spawn_budget.js";import{renderVerbHelp as Me}from"../verb_help.js";
+import{writeFailure as $e,writeLines as C}from"./context.js";const Ve="read_conversation";const Ue=50;const fe=256*1024;const Ge=200;const Pe=90;const pe=1;const he=10;
+const me=100;const Be=2e3;const je=60*60*1e3;const qe=60*1e3;const Xe=".probe";const Q=8;const ze=15e3;const $=5e3;const He=/^[A-Za-z0-9_.:-]{1,256}$/;const Ke=/^([1-9][0-9]{0,6})(?:-([1-9][0-9]{0,6}))?$/;
+const Ye=["compact","prompts"];const Je=new Set(["served","erased","unavailable","pending"]);function Ze(e){let t=null;let i=0;let n=null;let o="";let s="compac\
+t";for(let u=0;u<e.length;u+=1){const a=e[u];const h=a.indexOf("=");const p=a.startsWith("--")&&h!==-1?a.slice(0,h):a;const d=()=>a.startsWith("--")&&h!==-1?a.slice(
+h+1):e[++u]??"";if(p==="--turns"){o=d();const c=Ke.exec(o);const _=c===null?NaN:Number(c[1]);const f=c===null?NaN:c[2]===void 0?_:Number(c[2]);n=c===null||f<_?"\
+bad":{from:_,to:f}}else if(p==="--view"){const c=d();s=Ye.includes(c)?c:"bad"}else if(!a.startsWith("-")){i+=1;if(t===null)t=a}}return{conversation:t,positionals:i,
+turns:n,turnsArg:o,view:s}}function Qe(e,t){return r.rerunCommand(t)+(e.turns===null?"":` --turns ${e.turnsArg}`)+(e.view==="compact"?"":` --view ${e.view}`)}function x(e,t,i,n,o){
+return{code:e,what:t,why:[i],fixLabel:n,fixes:o}}function E(e,t,i){$e(e,{kind:"bad",...t,fixes:t.fixes.map(n=>be(e.env,e.selfPath,n))});return i}function et(e,t,i){
+switch(t.kind){case"no-session":return E(e,x("NOT_SIGNED_IN",m.signedOutWhat,m.signedOutWhy,m.signedOutFix,[J(e.env,e.selfPath)]),g.notConnected);case"expired":
+return E(e,x("SIGNIN_ENDED",b.expiredWhat,b.expiredWhy,b.expiredFix,[J(e.env,e.selfPath)]),g.notConnected);case"busy":return E(e,x("SIGNIN_BUSY",b.busyWhat,b.busyWhy,
+b.busyFix,[i]),g.failure);case"unreachable":return E(e,x("RECORD_SERVICE_UNREACHABLE",m.unreachableWhat,m.unreachableWhy,m.readFix,[i]),g.failure);case"malforme\
+d":case"ok":return E(e,x("RECORD_ANSWER_UNREADABLE",m.malformedWhat,m.malformedWhy,m.readFix,[i]),g.failure)}}const W=e=>e!==null&&typeof e==="object"&&!Array.isArray(
+e)?e:{};const F=e=>Array.isArray(e)?e:[];const D=e=>typeof e==="string"?e:null;const V=e=>typeof e==="number"&&Number.isInteger(e)?e:null;const B=e=>typeof e===
+"string"?le(e):"";const ee=e=>typeof e==="string"?le(e,true).split("\n"):[];const S=e=>JSON.stringify(B(e));function j(e,t,i){if(e===""||e.length>i)return false;
+for(const n of e){const o=n.charCodeAt(0);const s=o>=48&&o<=57||o>=65&&o<=90||o>=97&&o<=122;if(!s&&!t.includes(n))return false}return true}const q=e=>typeof e===
+"string"&&j(e,"-:.TZ+",40)?e:S(e);const ge=e=>typeof e==="string"&&e.startsWith("vrr_")&&j(e,"._-",256)?e:S(e);const xe=e=>typeof e==="string"&&j(e,"-",64)?e:S(
+e);const tt=e=>typeof e==="string"&&j(e,"",64)?e.slice(0,12):"";function Ee(e){const t=W(e.version);const i=D(t.capture_id);const n=D(t.captured_at);if(i===null||
+n===null)return null;return{captureId:i,capturedAt:n,turnsTotal:V(t.turns_total)}}function _e(e){const[t,i]=[W(e.conversation),W(e.version)];return D(t.conversation_id)!==
+null&&t.closed===false&&i.capture_id===null&&i.turns_total===0}function ye(e,t){return{v:2,key:e,outlineDocs:[],outlineNext:{conversation:t},turnDocs:[],requestedTo:0,
+turnNext:null}}async function Ne(e,t,i=false){let n=0;const o=()=>e.clock()-e.used.startedAt;for(;;){if(e.used.pages>=Be)return{kind:"exit",code:E(e.ctx,x("RECO\
+RD_ANSWER_UNREADABLE",m.malformedWhat,m.malformedWhy,m.readFix,[e.rerun]),g.failure)};if(o()>=me*1e3)return{kind:"stopped",reason:"time",seconds:0};const s=await e.
+read(e.endpoint,e.tool,t,{home:e.ctx.home,fetch,nowMs:()=>e.ctx.now().getTime(),read:{fetch,timeoutMs:ze}});switch(s.kind){case"not-authorized":return{kind:"exi\
+t",code:et(e.ctx,s.authorized,e.rerun)};case"unauthorized":return{kind:"exit",code:E(e.ctx,x("NOT_SIGNED_IN",m.signedOutWhat,m.signedOutWhy,m.signedOutFix,[J(e.
+ctx.env,e.ctx.selfPath)]),g.notConnected)};case"unreachable":return{kind:"exit",code:E(e.ctx,x("RECORD_SERVICE_UNREACHABLE",m.unreachableWhat,m.unreachableWhy,m.
+readFix,[e.rerun]),g.failure)};case"rpc-error":return{kind:"exit",code:E(e.ctx,x("RECORD_SERVICE_ERROR",m.serverErrorWhat,m.serverErrorWhy,m.readFix,[e.rerun]),
+g.failure)};case"malformed":return{kind:"exit",code:E(e.ctx,x("RECORD_ANSWER_UNREADABLE",m.malformedWhat,m.malformedWhy,m.readFix,[e.rerun]),g.failure)};case"ok":
+break}const u=W(s.document);if(s.isError){const a=D(u.error);if(a==="rate_limited"){const h=V(u.retry_after_seconds);const p=Math.max(pe,h??pe);n+=1;if(h===null)
+return{kind:"stopped",reason:"noNumber",seconds:0};if(n>he)return{kind:"stopped",reason:"inRow",seconds:p};if(e.used.waited+p>Pe)return{kind:"stopped",reason:"w\
+ait",seconds:p};if(o()+p*1e3>me*1e3)return{kind:"stopped",reason:"time",seconds:p};C(e.ctx.stderr,[r.waiting(p)]);await e.sleep(p*1e3);e.used.waited+=p;continue}
+if(a==="cursor_stale")return{kind:"restart",saved:false};if(a==="not_found"&&i)return{kind:"gone"};if(a==="not_found")return{kind:"exit",code:E(e.ctx,x("READ_NO\
+T_FOUND",r.notFoundWhat,r.notFoundWhy,r.notFoundFix,[r.findCommand]),g.failure)};if(a==="invalid_arguments"){return{kind:"exit",code:E(e.ctx,x("READ_INVALID_ARG\
+UMENT",r.invalidWhat,B(u.detail)||r.invalidWhy,r.usageFix,[e.usage]),g.usage)}}return{kind:"exit",code:E(e.ctx,x("RECORD_SERVICE_ERROR",m.serverErrorWhat,m.serverErrorWhy,
+m.readFix,[e.rerun]),g.failure)}}if(!e.isPage(u)||D(u.read_id)===null){return{kind:"exit",code:E(e.ctx,x("RECORD_ANSWER_UNREADABLE",m.malformedWhat,m.malformedWhy,
+m.readFix,[e.rerun]),g.failure)}}e.used.pages+=1;return{kind:"page",doc:u}}}function Ae(e){const t=W(e.next);if(t.action!=="continue")return null;const i=W(t.call);
+return Object.keys(i).length===0?null:i}function Re(e){const t=[];for(const i of e){for(const n of F(W(i.outline).turns)){const o=W(n);const s=V(o.turn);if(s===
+null)continue;t.push({turn:s,at:D(o.at)??"",prompt:B(o.prompt)})}}return t}function nt(e,t,i){const n=[];for(const a of e)if(a.turn>i&&(t===null||a.turn>=t.from&&
+a.turn<=t.to))n.push(a.turn);if(n.length===0)return null;n.sort((a,h)=>a-h);const o=n.slice(0,Ue);const s=o[0];const u=o[o.length-1];return{text:s===u?String(s):
+`${s}-${u}`,to:u}}function rt(e,t){const i=new Map(t.map(n=>[n.turn,n.at]));for(const n of e.turnDocs){for(const o of F(n.turns)){const s=W(o);const u=V(s.turn);
+if(u!==null&&i.get(u)!==(D(s.at)??""))return false}}return true}async function ot(e,t,i,n,o){while(t.outlineNext!==null){const u=await Ne(e,t.outlineNext);if(u.
+kind!=="page")return u;t.outlineDocs.push(u.doc);t.outlineNext=Ae(u.doc)}const s=Re(t.outlineDocs);if(t.resumed===true){if(!rt(t,s))return{kind:"restart",saved:true};
+delete t.resumed}for(;;){if(t.turnNext===null){const a=nt(s,o,t.requestedTo);if(a===null)return"done";t.requestedTo=a.to;t.turnNext={conversation:i,turns:a.text,
+view:n}}const u=await Ne(e,t.turnNext);if(u.kind!=="page")return u;t.turnDocs.push(u.doc);t.turnNext=Ae(u.doc)}}function st(e){const t=Re(e.outlineDocs);const i=new Map;
+for(const s of e.turnDocs)it(i,s);const n=new Map(t.map(s=>[s.turn,s.at]));for(const s of i.values())if(n.get(s.turn)!==s.at)return"restart";const o=[...e.outlineDocs,
+...e.turnDocs].map(Ee).filter(s=>s!==null);o.sort((s,u)=>s.capturedAt<u.capturedAt?-1:s.capturedAt>u.capturedAt?1:0);return{first:e.outlineDocs[0],outline:t,turns:[
+...i.values()].sort((s,u)=>s.turn-u.turn),firstVersion:o[0],lastVersion:o[o.length-1]}}function it(e,t){for(const i of F(t.turns)){const n=W(i);const o=V(n.turn);
+if(o===null)continue;const s=typeof n.prompt==="string"?n.prompt:"";const u=F(n.prose).filter(f=>typeof f==="string");const a=F(n.tool_calls).map(W);const h=a.map(
+f=>({name:D(f.name)??"",target:D(f.target)??"",outcome:D(f.outcome)??"",error:D(f.error)}));const p=F(n.folds).filter(f=>typeof f==="string");const d=F(n.elided).
+map(f=>({text:D(W(f).text)??"",fix:D(W(f).fix)??""}));const c=e.get(o);if(c===void 0){const f=D(n.status)??"";e.set(o,{turn:o,at:D(n.at)??"",status:Je.has(f)?f:
+"unavailable",reason:D(n.reason),marker:t.read_id,filesWritten:F(n.files_written).filter(v=>typeof v==="string"),filesTotal:V(n.files_written_total)??0,commit:n.
+commit,prompt:s,prose:[...u],tools:h,folds:p,elided:d});continue}c.prompt+=s;if(n.prose_continued===true&&u.length>0&&c.prose.length>0)c.prose[c.prose.length-1]+=
+u.shift();c.prose.push(...u);let _=h;if(a.length>0&&a[0].continued===true&&c.tools.length>0){const f=c.tools[c.tools.length-1];f.name+=h[0].name;f.target+=h[0].
+target;f.outcome+=h[0].outcome;if(h[0].error!==null)f.error=(f.error??"")+h[0].error;_=h.slice(1)}c.tools.push(..._);c.folds.push(...p);c.elided.push(...d)}}function ut(e,t){
+const i=s=>s>="a"&&s<="z"||s>="0"&&s<="9";let n="";for(const s of e.slice(0,200).toLowerCase().normalize("NFKD")){if(n.length>=48)break;if(i(s))n+=s;else if(n!==
+""&&!n.endsWith("-"))n+="-"}while(n.endsWith("-"))n=n.slice(0,-1);let o="";for(const s of t.slice(0,64).toLowerCase())if(i(s)&&o.length<8)o+=s;return`${n===""?"\
+conversation":n}-${o===""?"x":o}`}const te=e=>e.map(t=>t===""?">":`> ${t}`);function at(e){const t=e.filesWritten.slice(0,20).map(S);const i=e.filesTotal===0&&t.
+length===0?r.nothingWritten:t.join(", ")+(e.filesTotal>t.length?r.andMore(e.filesTotal-t.length):"");const n=[r.turnHeading(e.turn,q(e.at),ge(e.marker)),r.turnFacts(
+i,tt(e.commit)),""];if(e.status!=="served")return[...n,r.notServed(e.status,e.reason===null?null:S(e.reason)),""];if(e.prompt!=="")n.push(r.promptLabel,...te(ee(
+e.prompt)),"");if(e.tools.length>0){n.push(r.toolsLabel);for(const o of e.tools)n.push(r.toolLine(S(o.name),o.target===""?"":S(o.target),o.outcome===""?"":S(o.outcome),
+o.error===null?null:S(o.error)));n.push("")}if(e.prose.length>0)n.push(r.answerLabel,...te(e.prose.flatMap(o=>[...ee(o),""]).slice(0,-1)),"");for(const o of e.folds)
+n.push(r.foldLine(S(o)));for(const o of e.elided)n.push(r.elidedLine(S(o.text),o.fix===""?"":S(o.fix)));if(e.folds.length+e.elided.length>0)n.push("");return n}
+function ct(e,t,i){const n=W(e.first.conversation);const o=ge(e.first.read_id);const s=e.turns.map(at);const u=[r.markerLine(o),r.title,r.labelLine(S(n.label)),
+"",...te(ee(e.first.notice)),"",r.factsLine(S(n.repo),S(n.agent),S(n.captured_by)),r.versionLine(xe(e.firstVersion.captureId),q(e.firstVersion.capturedAt)),...e.
+lastVersion.captureId===e.firstVersion.captureId?[]:[r.laterVersionLine(xe(e.lastVersion.captureId),q(e.lastVersion.capturedAt))],r.viewLine(t,e.turns.length,e.
+lastVersion.turnsTotal??e.outline.length,n.closed===true)];const a=u.length;u.push("","",r.indexLabel);const h=l=>{l[a]=r.renderedLine(i,String(l.length));return`${l.
+join("\n")}
+`};const p=Math.max(1,Math.ceil(e.turns.length/Ge));const d=new Map(e.outline.map(l=>[l.turn,l]));const c=(l,A)=>{const y=l[0];const R=l[l.length-1];const I=d.get(
+y.turn);return r.indexLine(y.turn,R.turn,A,q(y.at),I===void 0||I.prompt===""?"":S(I.prompt),y.status)};const _=s.reduce((l,A)=>l+Buffer.byteLength(`${A.join("\n")}\
+
+`),0);if(_<=fe){const l=Math.ceil(e.turns.length/p);let A=u.length+l+2;const y=[];for(const I of s){y.push(A);A+=I.length}const R=[];for(let I=0;I<e.turns.length;I+=
+p){const T=Math.min(I+p,e.turns.length)-1;R.push(c(e.turns.slice(I,T+1),r.linesRange(y[I],y[T]+s[T].length-1)))}return{index:h([...u,...R,"",...s.flat()]),parts:[],
+indexLines:R,indexEnd:u.length+R.length,marker:o}}const f=[];let v=0;for(const[l,A]of s.entries()){const y=Buffer.byteLength(`${A.join("\n")}
+`);const R=f[f.length-1];if(R===void 0||v+y>fe){f.push({turns:[e.turns[l]],sections:[A]});v=y}else{R.turns.push(e.turns[l]);R.sections.push(A);v+=y}}const U=[];
+const G=[];for(const l of f){const A=r.partName(l.turns[0].turn,l.turns[l.turns.length-1].turn);let y=3;const R=[r.markerLine(o),r.partHeading(l.turns[0].turn,l.
+turns[l.turns.length-1].turn),""];for(const[I,T]of l.sections.entries()){G.push({turn:l.turns[I],where:r.inPart(A,y+1,y+T.length)});R.push(...T);y+=T.length}U.push(
+{name:A,text:`${R.join("\n")}
+`})}const P=[];for(let l=0;l<G.length;l+=p){const A=G.slice(l,l+p);P.push(c(A.map(y=>y.turn),A.map(y=>y.where).join("; ")))}const M=[...u,...P];return{index:h(M),
+parts:U,indexLines:P,indexEnd:M.length,marker:o}}function lt(e){try{const t=z("git",["rev-parse","--show-toplevel"],{cwd:e,encoding:"utf8",stdio:["ignore","pipe",
+"ignore"],timeout:Z($)??$,env:Y()}).trim();return t===""?e:t}catch{return e}}function dt(e){try{const t=z("git",["rev-parse","--is-inside-work-tree"],{cwd:e,encoding:"\
+utf8",stdio:["ignore","pipe","ignore"],timeout:Z($)??$,env:Y()});return t.trim()==="true"}catch{return false}}function We(e,t){if(t.length===0||!dt(e))return true;
+let i;try{i=z("git",["check-ignore","-z","--stdin"],{cwd:e,input:`${t.join("\0")}\0`,encoding:"utf8",stdio:["pipe","pipe","ignore"],timeout:Z($)??$,maxBuffer:64*
+1024*1024,env:Y()})}catch{return false}const n=new Set(i.split("\0"));return t.every(o=>n.has(o))}function ft(e,t,i,n,o){const s=L(t,r.folder);const u=L(s,r.subfolder);
+const a=(c,_,f,v)=>({kind:"refused",copy:x(c,_,f,v,[n])});const h=c=>{try{return ke(c)}catch{return c}};if(h(t)===h(e.home))return a("READ_NO_WORKSPACE",r.noWorkspaceWhat,
+r.noWorkspaceWhy,r.noWorkspaceFix);for(const c of[s,u]){let _=null;try{_=K(c)}catch{_=null}if(_!==null&&(_.isSymbolicLink()||!_.isDirectory()))return a("READ_FO\
+LDER_IS_LINK",r.folderLinkWhat,r.folderLinkWhy(c),r.folderLinkFix);if(_===null)ue(c,{mode:448})}const p=L(s,".gitignore");let d=null;try{const c=K(p);if(c.isSymbolicLink()||
+!c.isFile())return a("READ_FOLDER_IS_LINK",r.folderLinkWhat,r.folderLinkWhy(p),r.folderLinkFix);d=ae(p,"utf8")}catch{d=null}if(d===null)i(p,r.gitignore);else if(!d.
+split("\n").some(c=>c.trim()==="*"))i(p,`${d}${d===""||d.endsWith("\n")?"":"\n"}${r.gitignore}`);if(!We(t,o.map(c=>L(u,c))))return a("READ_FOLDER_NOT_IGNORED",r.
+notIgnoredWhat,r.notIgnoredWhy(u),r.notIgnoredFix);return{kind:"ok",dir:u}}const pt=(e,t)=>ve(e,t,384);function ht(e){try{process.kill(e,0);return true}catch(t){
+return t.code==="EPERM"}}function mt(e,t){for(const i of Te(e)){if(!i.startsWith(`${t}.`))continue;const n=i.slice(t.length+1);const o=n.indexOf(".");const s=Number(
+n.slice(0,o));const u=n.slice(o+1);if(o<=0||!Number.isInteger(s)||u!=="tmp"&&u!=="old"||ht(s))continue;O(L(e,i),{recursive:true,force:true})}}function gt(e,t,i,n,o){
+mt(e,t);const s=L(e,`${t}.md`);const u=L(e,t);if(i.parts.length===0){n(s,i.index);if(H(u))O(u,{recursive:true,force:true});return s}const a=`${u}.${process.pid}\
+.tmp`;O(a,{recursive:true,force:true});ue(a,{mode:448});try{n(L(a,r.indexName),i.index);for(const d of i.parts)n(L(a,d.name),d.text)}catch(d){O(a,{recursive:true,
+force:true});throw d}const h=`${u}.${process.pid}.old`;const p=H(u);if(p)o(u,h);try{o(a,u)}catch(d){if(p)ce(h,u);O(a,{recursive:true,force:true});throw d}O(h,{recursive:true,
+force:true});if(H(s))O(s,{force:true});return L(u,r.indexName)}function xt(e){return`'${e.split("'").join("'\\''")}'`}function Se(e){return`.partial-${e}.json`}
+function Et(e,t,i){const n=JSON.stringify({v:e.v,key:e.key,savedAt:t,turnDocs:e.turnDocs,requestedTo:e.requestedTo,turnNext:e.turnNext});return JSON.stringify({
+mac:ie("sha256",i).update(n).digest("hex"),body:n})}function _t(e,t,i,n,o){let s;try{if(!K(e).isFile())return null;s=ae(e,"utf8")}catch{return null}O(e,{force:true});
+const u=de(n,false);if(u===null)return null;try{const a=JSON.parse(s);if(typeof a.body!=="string"||typeof a.mac!=="string")return null;const h=ie("sha256",u).update(
+a.body).digest();const p=Buffer.from(a.mac,"hex");if(p.length!==h.length||!we(p,h))return null;const d=JSON.parse(a.body);if(d.v!==2||d.key!==t||typeof d.savedAt!==
+"number"||d.savedAt>o+qe||o-d.savedAt>je)return null;if(!Array.isArray(d.turnDocs)||typeof d.requestedTo!=="number")return null;const c=d.turnNext===null?null:W(
+d.turnNext);return{v:2,key:t,outlineDocs:[],outlineNext:{conversation:i},turnDocs:d.turnDocs.map(W),requestedTo:d.requestedTo,turnNext:c,resumed:true}}catch{return null}}
+function yt(e){const t=i=>{e();process.exit(i==="SIGINT"?130:143)};process.once("SIGINT",t);process.once("SIGTERM",t);return()=>{process.off("SIGINT",t);process.
+off("SIGTERM",t)}}function Nt(e,t){switch(e.reason){case"wait":return x("READ_RATE_LIMITED",r.rateLimitedWhat,r.rateLimitedWhy(e.seconds),r.resumeFix(e.seconds),
+[t]);case"inRow":return x("READ_RATE_LIMITED",r.rateLimitedWhat,r.inRowWhy(he),r.resumeFix(e.seconds),[t]);case"noNumber":return x("READ_RATE_LIMITED",r.rateLimitedWhat,
+r.noNumberWhy,r.resumeLaterFix,[t]);case"time":return x("READ_TIME_LIMIT",r.timeLimitWhat,r.timeLimitWhy,r.resumeNowFix,[t])}}async function Vt(e,t,i={}){if(t.includes(
+"--help")||t.includes("-h")){const N="read";C(e.stdout,Me(N));return g.ok}const n=Ze(t);if(n.conversation===null||!He.test(n.conversation)){return E(e,x("READ_N\
+EEDS_CONVERSATION",r.usageWhat,r.usageWhy,r.usageFix,[r.usageCommand]),g.usage)}if(n.positionals>1){return E(e,x("READ_INVALID_ARGUMENT",r.invalidWhat,r.oneValueWhy,
+r.usageFix,[r.usageCommand]),g.usage)}if(n.turns==="bad"||n.view==="bad"){return E(e,x("READ_INVALID_ARGUMENT",r.invalidWhat,n.turns==="bad"?r.badTurnsWhy:r.badViewWhy,
+r.usageFix,[r.usageCommand]),g.usage)}const o=n.conversation;const s=n.view;const u=n.turns;const a=Qe(n,o);const h=Oe(e.env);if(h===null){return E(e,x("SIGNIN_\
+SERVICE_NOT_FOUND",b.noServerWhat,b.noServerRefusedWhy,b.noServerRefusedFix,[b.noServerRefusedCommand]),g.failure)}const p=i.writeFile??pt;const d=(i.workspace??
+lt)(e.cwd);const c=Le("sha256").update(`${o}\0${s}\0${n.turnsArg}`).digest("hex").slice(0,16);let _;try{_=ft(e,d,p,a,[Xe,Se(c)])}catch{return E(e,x("READ_WRITE_\
+FAILED",r.writeFailedWhat,r.writeFailedWhy(L(d,r.folder)),r.rerunFix,[a]),g.failure)}if(_.kind==="refused")return E(e,_.copy,g.failure);const f=_.dir;const v=L(
+f,Se(c));const U=i.clock??(()=>performance.now());const G=i.sleep??(N=>new Promise(k=>setTimeout(k,N)));const P={ctx:e,endpoint:h,tool:Ve,isPage:N=>Ee(N)!==null||
+_e(N),usage:r.usageCommand,read:i.read??Fe,sleep:G,clock:U,rerun:a,used:{startedAt:U(),pages:0,waited:0}};const M=_t(v,c,o,e.home,e.now().getTime());if(M!==null)
+C(e.stderr,[r.resuming(M.turnDocs.length)]);let l=M??ye(c,o);const A=()=>{if(l.turnDocs.length===0&&l.turnNext===null)return false;const N=de(e.home,true);if(N===
+null)return false;try{p(v,Et(l,e.now().getTime(),N));return true}catch{return false}};const y=(i.onStop??yt)(()=>{if(A())C(e.stderr,[r.savedOnStop])});let R=null;
+try{let N=0;while(R===null){const k=await ot(P,l,o,s,u);let oe=true;if(k==="done"){if(_e(l.outlineDocs[0])){C(e.stdout,Ce(r.noTurnYet,2));return g.ok}const se=st(
+l);if(se!=="restart"){R=se;continue}}else if(k.kind==="exit"){return k.code}else if(k.kind==="stopped"){A();return E(e,Nt(k,a),g.failure)}else if(k.saved){oe=false;
+C(e.stderr,[r.savedStale])}if(oe)N+=1;if(N>1)return E(e,x("READ_CONVERSATION_CHANGED",r.changedWhat,r.changedWhy,r.rerunFix,[a]),g.failure);l=ye(c,o)}}finally{y()}
+const I=W(R.first.conversation);const T=ut(B(I.label),B(I.conversation_id)||o);const w=ct(R,s,e.now().toISOString());const ne=w.parts.length===0?[L(f,`${T}.md`)]:
+[L(f,T,r.indexName),...w.parts.map(N=>L(f,T,N.name))];if(!We(d,ne)){return E(e,x("READ_FOLDER_NOT_IGNORED",r.notIgnoredWhat,r.notIgnoredWhy(ne[0]),r.notIgnoredFix,
+[a]),g.failure)}let X;try{X=gt(f,T,w,p,i.rename??ce)}catch{return E(e,x("READ_WRITE_FAILED",r.writeFailedWhat,r.writeFailedWhy(f),r.rerunFix,[a]),g.failure)}O(v,
+{force:true});const re=N=>N.split("\n").length-1;const Ie=re(w.index)+w.parts.reduce((N,k)=>N+re(k.text),0);const De=Buffer.byteLength(w.index)+w.parts.reduce((N,k)=>N+
+Buffer.byteLength(k.text),0);C(e.stdout,[r.markerLine(w.marker),r.wroteLine(X),r.sizeLine(Ie,Math.ceil(De/4),w.parts.length),"",...w.indexLines.slice(0,Q),...w.
+indexLines.length>Q?[r.moreIndex(w.indexLines.length-Q)]:[],"",r.nextLine(r.headCommand(String(w.indexEnd),xt(X)))]);return g.ok}export{he as MAX_CONSECUTIVE_WAITS,fe as MAX_FILE_BYTES,Ge as MAX_INDEX_LINES,Be as MAX_PAGES,me as MAX_RUN_SECONDS,Pe as MAX_TOTAL_WAIT_SECONDS,Ue as MAX_TURNS_PER_CALL,
+pe as MIN_WAIT_SECONDS,je as PARTIAL_MAX_AGE_MS,Ve as READ_TOOL,He as TOKEN_RE,F as arr,Ne as callPage,x as errorCopy,E as fail,ut as fileStem,V as int,B as line1,
+Ae as nextOf,W as obj,Se as partialName,Vt as readVerb,ct as renderConversation,Et as sealPartial,yt as stopOnSignal,Nt as stoppedCopy,D as str,_t as takePartial};

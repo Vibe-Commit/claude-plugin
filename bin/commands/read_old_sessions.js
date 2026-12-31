@@ -1,483 +1,69 @@
-/**
- * READING OLD SESSIONS IN LOCAL MODE: the process of its own that `backfill` and `connect --local` start once somebody said yes (`__read-old-sessions`).
- *
- *   1. The package looks through every old session of the chosen repositories for commit commands. Git says which of the IDs it found are commits here, and what
- *      it knows about them. After that, a question can say that a session is still to be read, and which.
- *   2. Each session goes in the way `backfill` sends one: newest first, those a question asked for before the rest, and each closed with its end.
- *   3. Sessions run from outside a repository come through step 1 last, because only reading them shows whether they touched a chosen one.
- *   4. One that touched none can have worked in a work tree that is gone. When the package links a commit in a chosen repository to it, that is where it belongs.
- *
- * ⛔ Nothing is remembered as looked through for good. After a power cut some of it can be missing, so each run goes through all the files again; the same file
- * twice changes nothing.
- *
- * One runs at a time, at the lowest priority. It prints nothing: `status` shows how far it is (`old_sessions.ts`).
- */
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { constants, setPriority } from "node:os";
-import { Writable } from "node:stream";
-import { classifyCodexRollout } from "../agents/codex_children.js";
-import { lookForOldCopies } from "../client_copies.js";
-import { grantsUnreadable, isCaptureAllowed, normalizeSlug } from "../consent.js";
-import { BACKFILL, COMMANDS } from "../copy/index.js";
-import { LOCAL } from "../copy/local.js";
-import { loadCredential } from "../credential.js";
-import { EXIT } from "../exit.js";
-import { resolveRepoSlug, unlessSilent } from "../git.js";
-import { hookClones } from "../hook_clones.js";
-import { channelCommand } from "../install.js";
-import { endPackage, greetPackage, runInBackground } from "../local_package.js";
-import { isStoppedForDelete, modeAt, modeChanged, personsEnv } from "../mode.js";
-import { claimReading, clearDeadLock, holdFor, leftBefore, neverRead, readingNow, readList, saveList, saveProgress, takeAskedFor } from "../old_sessions.js";
-import { onDisk, withUnpacked } from "../packed_sessions.js";
-import { ingestUrl } from "../post.js";
-import { terminalSafe } from "../printable.js";
-import { resolveProjectKeys } from "../project.js";
-import { findCommits, tellFacts } from "../repository_facts.js";
-import { findSubagentTranscriptsChecked, loadTargetRecord } from "../session_targets.js";
-import { fileState, loadSessionState } from "../state.js";
-import { tildePath, wrap } from "../term.js";
-import { scaledMs, setTimerScaleFromEnv } from "../timer_scale.js";
-import { withoutGitLocalEnv } from "../uploader_wake.js";
-import { admitSession, finishCodexChildren, planBackfill, startRun, uploadOne, uploadParent } from "./backfill.js";
-import { grantsUnreadableBlock } from "./connect.js";
-import { writeLines } from "./context.js";
-import { oldCopyBlock } from "./status_local.js";
-const SCAN_PATH = "/local/v1/scan-old-sessions";
-/** One look, by the contract's count and by what is read in a few seconds. */
-const SCAN_FILES = 64;
-const SCAN_BYTES = 256 * 1024 * 1024;
-const SCAN_MS = 10 * 60_000;
-const REQUEST_MS = 120_000;
-/** The waits while the package can't save: another process has it, or the disk is full. After the last one the reading stops, and `status` says how to go on. */
-const WAITS_MS = [2_000, 5_000, 15_000, 30_000];
-const BEAT_MS = 60_000;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, scaledMs(ms)));
-/** Start it, unless it runs already. It outlives this command. */
-export function startReading(ctx) {
-    if (readingNow(ctx.home)?.running === true)
-        return;
-    clearDeadLock(ctx.home);
-    const child = spawn(process.execPath, [ctx.selfPath, "__read-old-sessions"], { detached: true, stdio: "ignore", windowsHide: true, cwd: ctx.home, env: withoutGitLocalEnv(personsEnv(ctx.env)) });
-    child.on("error", () => undefined);
-    if (child.pid !== undefined)
-        holdFor(ctx.home, child.pid);
-    child.unref();
-}
-/** How many earlier sessions are left to read, how many of them were run outside a repository, and what to say about the ones that can't be. `again`: some were read before, and their commits can be looked for once more. */
-export function leftToRead(ctx, scan) {
-    const plan = planBackfill(ctx, scan);
-    const before = leftBefore(ctx.home);
-    return {
-        plan,
-        count: plan.total,
-        outside: (plan.parent ?? []).length,
-        // The last reading's numbers stay until the next one, also when nothing of what it left is there any more. And only a reading notes the ones git said nothing about.
-        again: (plan.sent ?? []).length + (plan.outside ?? []).length + before.left.length + before.outside + before.silent + (plan.gitSilent ?? 0) > 0,
-        notes: [
-            ...(plan.cursorSessions > 0 ? [LOCAL.cursorOld] : []),
-            ...plan.noReflog.map(({ path, sessions }) => LOCAL.noReflog(sessions, terminalSafe(tildePath(path, ctx.home)))),
-            ...((plan.folderGone ?? 0) > 0 ? [LOCAL.folderGone(plan.folderGone)] : []),
-            ...((plan.gitSilent ?? 0) > 0 ? [LOCAL.gitSilent(plan.gitSilent)] : []),
-        ],
-    };
-}
-/** Say that it runs, and start it when it doesn't. ⛔ What it is about is noted before it starts: one that dies at once would leave no sign that somebody said yes, and a question would be told that nothing is left. */
-export function startAndSay(ctx, count, plan) {
-    const status = channelCommand(ctx.env, ctx.selfPath, LOCAL.statusCommand);
-    const now = readingNow(ctx.home);
-    if (now?.running === true)
-        return writeLines(ctx.stdout, ["", ...wrap(LOCAL.readingAlready(now.done, now.of, status), 2)]);
-    try {
-        begin(ctx.home, plan);
-    }
-    catch {
-        // It does this itself.
-    }
-    startReading(ctx);
-    writeLines(ctx.stdout, ["", ...wrap(count > 0 ? LOCAL.readingStarted(count, status) : LOCAL.lookingAgain, 2)]);
-}
-/** `backfill` in local mode. Nothing leaves the computer, so running it is the yes. */
-export async function backfillHere(ctx) {
-    if (grantsUnreadable(ctx.home)) {
-        writeLines(ctx.stderr, grantsUnreadableBlock(ctx, channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill)));
-        return EXIT.failure;
-    }
-    const said = await greetPackage(ctx.home);
-    const old = lookForOldCopies(ctx);
-    if (typeof said === "string" || old.length > 0) {
-        writeLines(ctx.stdout, typeof said === "string" ? [...wrap(LOCAL.fault(said), 2), `  ${LOCAL.fixLabel}:`, ...LOCAL.fixes(said).map((fix) => `    ${channelCommand(ctx.env, ctx.selfPath, fix)}`)] : oldCopyBlock(ctx, old, LOCAL.notLocalYetWhat, LOCAL.notLocalYetWhy, COMMANDS.backfill));
-        return EXIT.failure;
-    }
-    const { count, again, notes, plan } = leftToRead(ctx);
-    if (count === 0 && !again)
-        writeLines(ctx.stdout, ["", ...wrap(LOCAL.nothingOld, 2)]);
-    else
-        startAndSay(ctx, count, plan);
-    if (notes.length > 0)
-        writeLines(ctx.stdout, ["", ...notes.flatMap((note) => wrap(note, 2))]);
-    return count === 0 && !again ? EXIT.empty : EXIT.ok;
-}
-/** What the code of `backfill` needs around it, in a process that shows nothing and asks nobody. */
-function silentContext(home, env) {
-    const nowhere = () => new Writable({ write: (_chunk, _encoding, done) => done() });
-    return {
-        env,
-        home,
-        cwd: home,
-        nodeVersion: process.versions.node,
-        colour: false,
-        stdinIsTty: false,
-        stdout: nowhere(),
-        stderr: nowhere(),
-        ask: () => Promise.reject(new Error("nobody to ask")),
-        now: () => new Date(),
-        selfPath: process.argv[1] ?? "",
-    };
-}
-function runFor(home, env) {
-    const load = loadCredential({ env, home });
-    const url = ingestUrl(env);
-    return modeAt(home) !== "local" || load.kind !== "ok" || url === null ? null : startRun(silentContext(home, env), { url, credential: load.credential, requestTimeoutMs: REQUEST_MS });
-}
-const send = (run, one) => ("clone" in one ? uploadOne(run, one) : uploadParent(run, one));
-/** Some of the listed sessions, now, for a question that waits for them. True: at least one of them came in. */
-export async function readThese(home, env, listed) {
-    const run = runFor(home, env);
-    if (run === null)
-        return false;
-    let any = false;
-    for (const one of listed)
-        any = (await send(run, one)).kind === "uploaded" || any;
-    return any;
-}
-/** A session's own file and its sub-agents', where their bytes are. */
-function filesOf({ home, env }, { agent, path, sessionId, size }) {
-    if (sessionId === null)
-        return [];
-    const files = [{ path, file: "main", size }, ...findSubagentTranscriptsChecked(home, env, path).found.map((one) => ({ path: one.path, file: one.fileKey, size: one.size }))];
-    return files.map((one) => ({ ...one, path: onDisk(one.path), agent, session_id: sessionId }));
-}
-/** At most `SCAN_FILES` and `SCAN_BYTES` together; a larger file goes alone. */
-export function batchesOf(files) {
-    const batches = [];
-    let bytes = Infinity;
-    for (const file of files) {
-        if (bytes + file.size > SCAN_BYTES || batches.at(-1).length === SCAN_FILES) {
-            batches.push([]);
-            bytes = 0;
-        }
-        batches.at(-1).push(file);
-        bytes += file.size;
-    }
-    return batches;
-}
-/** Let the package look through these files. Returns the commit IDs it found, or null when it gave no answer. */
-async function lookThrough(url, files) {
-    try {
-        const response = await fetch(new URL(SCAN_PATH, url), {
-            method: "POST",
-            headers: { "content-type": "application/json", accept: "application/json" },
-            body: JSON.stringify({ schema: 1, files: files.map(({ size: _size, ...file }) => file) }),
-            signal: AbortSignal.timeout(SCAN_MS),
-        });
-        if (response.status !== 200)
-            return null;
-        const { files: said } = (await response.json());
-        return (said ?? []).flatMap(({ commands }) => (commands ?? []).flatMap(({ ids }) => (Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && /^[0-9a-f]{7,40}$/.test(id)) : [])));
-    }
-    catch {
-        return null;
-    }
-}
-/** Ask until there is an answer, or it has been waited for long enough. */
-async function patiently(ask, isNone) {
-    let answer = await ask();
-    for (const wait of WAITS_MS) {
-        if (!isNone(answer))
-            break;
-        await sleep(wait);
-        answer = await ask();
-    }
-    return answer;
-}
-/** What became of a session that isn't read. `never`: its file is gone, or the package doesn't take it. `not ours`: it's erased, turned off, or no session at all. */
-function unreadAs(result) {
-    switch (result.kind) {
-        case "failed":
-            return result.refused === true ? "never" : NOT_OURS.includes(result.reason) ? "not ours" : "left";
-        case "skipped":
-            return result.reason === BACKFILL.fileGone ? "never" : result.reason === BACKFILL.parentBusy || result.reason === BACKFILL.couldntBeRead ? "left" : "not ours";
-        case "held":
-        case "stopped":
-        case "rejected":
-            return "left";
-        default:
-            return "not ours";
-    }
-}
-const NOT_OURS = [BACKFILL.unrecognisedFileName, BACKFILL.noRepoIdentity, BACKFILL.repositoryForbidden];
-const placeOf = (one) => ("clone" in one ? { slug: one.slug, commonDir: one.commonDir, clone: one.clone } : null);
-const neverOf = (one) => ({ id: one.sessionId, lastMs: one.mtimeMs, path: one.path, ...placeOf(one) });
-/** The numbers for the questions, from the sessions themselves. */
-function unreadOf(left, never) {
-    const places = new Map();
-    let outside = 0;
-    for (const one of left) {
-        const place = placeOf(one);
-        if (place === null)
-            outside += 1;
-        else {
-            const key = JSON.stringify(place);
-            places.set(key, { ...place, count: (places.get(key)?.count ?? 0) + 1 });
-        }
-    }
-    return { left: [...places.values()], outside, never: [...never.values()] };
-}
-/**
- * Sessions that the last reading left, and whose files are gone since: no plan has them any more. That one kept only how many it left, so of the files that are gone
- * and of which nothing was sent there are never more than that.
- */
-function goneSince(home, planned) {
-    const [list, before] = [readList(home), leftBefore(home)];
-    const isGone = ({ path, sessionId }) => sessionId !== null && !existsSync(onDisk(path));
-    const samePlace = (one, place) => "clone" in one && one.slug === place.slug && one.commonDir === place.commonDir && one.clone === place.clone;
-    const inRepos = before.left.flatMap(({ count, ...place }) => list.repos
-        .filter((one) => samePlace(one, place) && isGone(one) && fileState(loadSessionState(home, { repoKey: one.clone, sessionId: one.sessionId }), "main").sentOffset === 0)
-        .slice(0, Math.max(0, count - planned.filter((one) => samePlace(one, place)).length)));
-    const outside = list.parents.filter((one) => isGone(one) && loadTargetRecord(home, one.sessionId) === null).slice(0, before.outside);
-    return [...inRepos, ...outside].map(neverOf);
-}
-const newestFirst = (list) => [...list].sort((a, b) => b.mtimeMs - a.mtimeMs);
-/** The list of a reading and its first number, on disk. Done by the command that starts it and once more by the reading, which can find other sessions by then. */
-function begin(home, plan) {
-    const repos = newestFirst(plan.repos.flatMap(({ candidates }) => candidates));
-    const parents = newestFirst(plan.parent ?? []);
-    const waiting = (plan.outside ?? []).filter(({ sessionId }) => (loadTargetRecord(home, sessionId)?.targets ?? []).length === 0);
-    // ⛔ Before the new list and number take the place of the old ones.
-    const never = new Map([...neverRead(home), ...goneSince(home, [...repos, ...parents])].map((one) => [one.id, one]));
-    const [all, silent] = [plan.total + waiting.length, plan.gitSilent ?? 0];
-    saveList(home, { repos, parents });
-    saveProgress(home, { done: 0, of: all + silent, failed: 0, nowhere: 0, ...unreadOf([...repos, ...parents, ...waiting], never), silent });
-    return { repos, parents, waiting, all, never };
-}
-/** Thrown where going on makes no sense now: the package gives no answer, the mode was switched, another process does this. */
-class Stopped extends Error {
-}
-class OldSessionReader {
-    run;
-    beat;
-    silent;
-    places = new Map();
-    ids = new Set();
-    /** To be tried again by the next reading, by their files. ⛔ `status` counts these, and names the way on: the package sends people there while something is left. */
-    missed = new Map();
-    /** From the readings before too, by their IDs. */
-    never;
-    constructor(run, beat, 
-    /** The ones git said nothing about. The plan has only their number. */
-    silent, never) {
-        this.run = run;
-        this.beat = beat;
-        this.silent = silent;
-        this.never = new Map(never);
-    }
-    /** Every result comes here, so that a session that is read after all counts nowhere any more. */
-    note(one, result) {
-        const as = result.kind === "uploaded" || result.kind === "deferred" ? null : unreadAs(result);
-        this.missed.delete(one.path);
-        if (one.sessionId !== null)
-            this.never.delete(one.sessionId);
-        if (as === "left")
-            this.missed.set(one.path, one);
-        else if (as === "never" && one.sessionId !== null)
-            this.never.set(one.sessionId, neverOf(one));
-    }
-    /** ⛔ Every number the reading leaves comes through here, so that none forgets the ones git said nothing about. `of` holds them, and they are never done. */
-    save(progress, left) {
-        const { done, of, nowhere, ended } = progress;
-        const silent = this.silent;
-        saveProgress(this.run.ctx.home, { done: ended === true ? done + silent : done, of: of + silent, failed: this.missed.size + (ended === true ? silent : 0), nowhere, ...unreadOf(left, this.never), silent });
-    }
-    goOn() {
-        if (modeChanged(this.run.ctx.home) || isStoppedForDelete(this.run.ctx.home) || !this.beat())
-            throw new Stopped();
-    }
-    addPlace(repo, commonDir, clone) {
-        this.places.set(commonDir, { repo, commonDir, clone });
-    }
-    /** The chosen repositories, also those that no session leads to: one that ran elsewhere can have a commit there. */
-    addChosen() {
-        const { home } = this.run.ctx;
-        for (const path of hookClones(home)) {
-            const keys = unlessSilent(() => resolveProjectKeys(path, true));
-            if (keys === null || keys === "silent" || this.places.has(keys.consent))
-                continue;
-            const repo = unlessSilent(() => normalizeSlug(resolveRepoSlug(keys.worktree, true)));
-            if (repo !== "silent" && isCaptureAllowed(home, keys, () => repo))
-                this.addPlace(repo, keys.consent, keys.worktree);
-        }
-    }
-    /** Each of these that `admits` allows. Codex's go one session at a time, because a packed one can be read only while it is worked on. */
-    async lookAt(sessions, admits) {
-        const { ctx } = this.run;
-        await this.look(sessions.filter((one) => one.agent !== "codex-cli" && admits(one)).flatMap((one) => filesOf(ctx, one)));
-        for (const one of sessions) {
-            if (one.agent === "codex-cli")
-                await withUnpacked(ctx.home, async () => (admits(one) ? this.look(filesOf(ctx, one)) : undefined));
-        }
-    }
-    async look(files) {
-        for (const batch of batchesOf(files)) {
-            this.goOn();
-            const ids = await patiently(() => lookThrough(this.run.url, batch), (answer) => answer === null);
-            if (ids === null)
-                throw new Stopped();
-            for (const id of ids)
-                this.ids.add(id);
-        }
-    }
-    /** ⛔ Every commit that fits, each time: the package decides only about the ones a request names. Returns where the sessions it linked have a commit. */
-    async tell() {
-        const { home, env, now } = this.run.ctx;
-        const linked = new Map();
-        for (const place of this.places.values()) {
-            const { repo, commonDir } = place;
-            this.goOn();
-            const { fits, ambiguous } = findCommits(commonDir, [...this.ids]);
-            if (fits.size + ambiguous.length === 0)
-                continue;
-            const told = await patiently(() => tellFacts({ home, env, repo, commonDir, shas: [...fits], fits, ambiguous, nowMs: now().getTime() }), (answer) => answer === null);
-            if (told === null)
-                throw new Stopped();
-            for (const { session_id: id } of told.links)
-                linked.set(id, (linked.get(id) ?? new Set()).add(place));
-        }
-        return linked;
-    }
-    /**
-     * `of`: these and the `waiting` ones, which only have to be placed. ⛔ A session from outside the repositories is done once it is placed (`placeByCommits`), not
-     * when it is read: until then nobody knows where its commits are, and a reading that stops there has something left.
-     */
-    async readAll(all, of, waiting) {
-        const { home } = this.run.ctx;
-        const outside = [];
-        const left = new Map(all.map((one) => [one.path, one]));
-        const again = new Set();
-        let stuck = 0;
-        const progress = () => this.save({ done: of - waiting.length - outside.length - left.size, of, nowhere: 0 }, [...left.values(), ...this.missed.values(), ...outside, ...waiting]);
-        progress();
-        while (left.size > 0) {
-            this.goOn();
-            const asked = new Set(takeAskedFor(home));
-            const wanted = asked.size === 0 ? [] : [...left.values()].filter(({ sessionId }) => sessionId !== null && asked.has(sessionId));
-            for (const one of wanted.length > 0 ? wanted : [left.values().next().value]) {
-                const result = await patiently(() => send(this.run, one), ({ kind }) => kind === "stopped");
-                // One session can be the reason. A second one in a row is not.
-                stuck = result.kind === "stopped" || result.kind === "rejected" ? stuck + 1 : 0;
-                if (stuck === 2)
-                    throw new Stopped();
-                left.delete(one.path);
-                this.note(one, result);
-                const busy = result.kind === "skipped" && result.reason === BACKFILL.parentBusy;
-                if (busy && !again.has(one.path)) {
-                    // A question or a hook has it. Once more, at the end.
-                    again.add(one.path);
-                    this.missed.delete(one.path);
-                    left.set(one.path, one);
-                }
-                else if (!("clone" in one) && (result.kind === "uploaded" || (result.kind === "skipped" && (result.reason === BACKFILL.parentTouchedNothing || result.reason === BACKFILL.parentOtherRepository))))
-                    outside.push(one);
-                progress();
-            }
-        }
-        const byPath = new Map(all.map((one) => [one.path, one]));
-        const children = this.run.children.map(({ path }) => byPath.get(path));
-        for (const [i, result] of (await finishCodexChildren(this.run)).entries()) {
-            const one = children[i];
-            if (one !== undefined)
-                this.note(one, result);
-        }
-        progress();
-        return outside;
-    }
-    /** Look for the commits of these sessions, and save each also for the chosen repositories that have one and that it isn't saved for. */
-    async placeByCommits(sessions) {
-        await this.lookAt(sessions, () => true);
-        const linked = await this.tell();
-        let nowhere = 0;
-        for (const one of sessions) {
-            const targets = loadTargetRecord(this.run.ctx.home, one.sessionId)?.targets ?? [];
-            const places = [...(linked.get(one.sessionId) ?? [])];
-            let missed = false;
-            for (const { repo, commonDir, clone } of places) {
-                if (targets.some((target) => normalizeSlug(target.slug) === repo || target.commonDir === commonDir))
-                    continue;
-                this.goOn();
-                const { kind } = await patiently(() => uploadOne(this.run, { ...one, slug: repo, commonDir, clone, dir: clone, byCommit: true }), (result) => result.kind === "stopped");
-                missed ||= kind !== "uploaded";
-            }
-            if (missed)
-                this.missed.set(one.path, one);
-            else if (targets.length + places.length === 0)
-                nowhere += 1;
-        }
-        return nowhere;
-    }
-}
-/** Every old session that this computer's choices allow, from the first look to the last file. */
-export async function readOldSessions(home, env) {
-    const claim = claimReading(home);
-    if (claim === null)
-        return;
-    const beat = setInterval(() => claim.refresh(), BEAT_MS);
-    try {
-        const run = runFor(home, env);
-        if (run === null)
-            return;
-        const { ctx } = run;
-        const plan = planBackfill(ctx);
-        const { repos, parents, waiting, all, never } = begin(home, plan);
-        const before = plan.outside ?? [];
-        const reader = new OldSessionReader(run, claim.refresh, plan.gitSilent ?? 0, never);
-        reader.addChosen();
-        await reader.lookAt(newestFirst([...repos, ...(plan.sent ?? [])]), (one) => {
-            const admitted = admitSession(run, one).kind === "admitted" && (one.agent !== "codex-cli" || classifyCodexRollout(one.path, run.codexIndex()).kind === "root");
-            if (admitted)
-                reader.addPlace(one.slug, one.commonDir, one.clone);
-            return admitted;
-        });
-        await reader.tell();
-        const outside = await reader.readAll(newestFirst([...repos, ...parents]), all, waiting);
-        for (const { sessionId } of outside) {
-            for (const { slug, ledgerKey, commonDir } of loadTargetRecord(home, sessionId)?.targets ?? []) {
-                if (commonDir !== null && isCaptureAllowed(home, { worktree: ledgerKey, consent: commonDir }, () => slug))
-                    reader.addPlace(slug, commonDir, ledgerKey);
-            }
-        }
-        const nowhere = outside.length + before.length === 0 ? 0 : await reader.placeByCommits([...outside, ...before]);
-        reader.save({ done: all, of: all, nowhere, ended: true }, reader.missed.values());
-    }
-    catch (error) {
-        if (!(error instanceof Stopped))
-            throw error;
-    }
-    finally {
-        clearInterval(beat);
-        endPackage(home);
-        claim.release();
-    }
-}
-/** The process entry. Never prints: a detached process has nobody to tell, and `status` shows what is left. */
-export async function runReadOldSessions(home, env) {
-    try {
-        setTimerScaleFromEnv(env);
-        setPriority(constants.priority.PRIORITY_LOW);
-    }
-    catch {
-        // Then it runs like any other.
-    }
-    runInBackground();
-    await readOldSessions(home, env).catch(() => undefined);
-}
-//# sourceMappingURL=read_old_sessions.js.map
+import{spawn as $}from"node:child_process";import{existsSync as J}from"node:fs";import{constants as q,setPriority as Q}from"node:os";import{Writable as V}from"node:stream";
+import{classifyCodexRollout as X}from"../agents/codex_children.js";import{lookForOldCopies as Z}from"../client_copies.js";import{grantsUnreadable as ee,isCaptureAllowed as R,
+normalizeSlug as T}from"../consent.js";import{BACKFILL as k,COMMANDS as L}from"../copy/index.js";import{LOCAL as h}from"../copy/local.js";import{loadCredential as te}from"../credential.js";
+import{EXIT as M}from"../exit.js";import{resolveRepoSlug as ne,unlessSilent as B}from"../git.js";import{hookClones as oe}from"../hook_clones.js";import{channelCommand as _}from"../install.js";
+import{endPackage as se,greetPackage as ie,runInBackground as re}from"../local_package.js";import{isStoppedForDelete as ae,modeAt as le,modeChanged as ce,personsEnv as de}from"../mode.js";
+import{claimReading as fe,clearDeadLock as ue,holdFor as pe,leftBefore as D,neverRead as he,readingNow as z,readList as me,saveList as ge,saveProgress as F,takeAskedFor as we}from"../old_sessions.js";
+import{onDisk as E,withUnpacked as ke}from"../packed_sessions.js";import{ingestUrl as ye}from"../post.js";import{terminalSafe as Se}from"../printable.js";import{
+resolveProjectKeys as ve}from"../project.js";import{findCommits as be,tellFacts as Me}from"../repository_facts.js";import{findSubagentTranscriptsChecked as Oe,loadTargetRecord as O}from"../session_targets.js";
+import{fileState as Ce,loadSessionState as Ae}from"../state.js";import{tildePath as Pe,wrap as v}from"../term.js";import{scaledMs as _e,setTimerScaleFromEnv as Ie}from"../timer_scale.js";
+import{withoutGitLocalEnv as Re}from"../uploader_wake.js";import{admitSession as Te,finishCodexChildren as Le,planBackfill as N,startRun as Be,uploadOne as j,uploadParent as De}from"./backfill.js";
+import{grantsUnreadableBlock as ze}from"./connect.js";import{writeLines as S}from"./context.js";import{oldCopyBlock as Fe}from"./status_local.js";const Ee="/loc\
+al/v1/scan-old-sessions";const Ne=64;const je=256*1024*1024;const Ue=10*6e4;const Ge=12e4;const xe=[2e3,5e3,15e3,3e4];const Ke=6e4;const We=e=>new Promise(t=>setTimeout(
+t,_e(e)));function Ye(e){if(z(e.home)?.running===true)return;ue(e.home);const t=$(process.execPath,[e.selfPath,"__read-old-sessions"],{detached:true,stdio:"igno\
+re",windowsHide:true,cwd:e.home,env:Re(de(e.env))});t.on("error",()=>void 0);if(t.pid!==void 0)pe(e.home,t.pid);t.unref()}function He(e,t){const n=N(e,t);const o=D(
+e.home);return{plan:n,count:n.total,outside:(n.parent??[]).length,again:(n.sent??[]).length+(n.outside??[]).length+o.left.length+o.outside+o.silent+(n.gitSilent??
+0)>0,notes:[...n.cursorSessions>0?[h.cursorOld]:[],...n.noReflog.map(({path:s,sessions:i})=>h.noReflog(i,Se(Pe(s,e.home)))),...(n.folderGone??0)>0?[h.folderGone(
+n.folderGone)]:[],...(n.gitSilent??0)>0?[h.gitSilent(n.gitSilent)]:[]]}}function $e(e,t,n){const o=_(e.env,e.selfPath,h.statusCommand);const s=z(e.home);if(s?.running===
+true)return S(e.stdout,["",...v(h.readingAlready(s.done,s.of,o),2)]);try{H(e.home,n)}catch{}Ye(e);S(e.stdout,["",...v(t>0?h.readingStarted(t,o):h.lookingAgain,2)])}
+async function Bt(e){if(ee(e.home)){S(e.stderr,ze(e,_(e.env,e.selfPath,L.backfill)));return M.failure}const t=await ie(e.home);const n=Z(e);if(typeof t==="strin\
+g"||n.length>0){S(e.stdout,typeof t==="string"?[...v(h.fault(t),2),`  ${h.fixLabel}:`,...h.fixes(t).map(a=>`    ${_(e.env,e.selfPath,a)}`)]:Fe(e,n,h.notLocalYetWhat,
+h.notLocalYetWhy,L.backfill));return M.failure}const{count:o,again:s,notes:i,plan:r}=He(e);if(o===0&&!s)S(e.stdout,["",...v(h.nothingOld,2)]);else $e(e,o,r);if(i.
+length>0)S(e.stdout,["",...i.flatMap(a=>v(a,2))]);return o===0&&!s?M.empty:M.ok}function Je(e,t){const n=()=>new V({write:(o,s,i)=>i()});return{env:t,home:e,cwd:e,
+nodeVersion:process.versions.node,colour:false,stdinIsTty:false,stdout:n(),stderr:n(),ask:()=>Promise.reject(new Error("nobody to ask")),now:()=>new Date,selfPath:process.
+argv[1]??""}}function U(e,t){const n=te({env:t,home:e});const o=ye(t);return le(e)!=="local"||n.kind!=="ok"||o===null?null:Be(Je(e,t),{url:o,credential:n.credential,
+requestTimeoutMs:Ge})}const G=(e,t)=>"clone"in t?j(e,t):De(e,t);async function Dt(e,t,n){const o=U(e,t);if(o===null)return false;let s=false;for(const i of n)s=
+(await G(o,i)).kind==="uploaded"||s;return s}function x({home:e,env:t},{agent:n,path:o,sessionId:s,size:i}){if(s===null)return[];const r=[{path:o,file:"main",size:i},
+...Oe(e,t,o).found.map(a=>({path:a.path,file:a.fileKey,size:a.size}))];return r.map(a=>({...a,path:E(a.path),agent:n,session_id:s}))}function qe(e){const t=[];let n=Infinity;
+for(const o of e){if(n+o.size>je||t.at(-1).length===Ne){t.push([]);n=0}t.at(-1).push(o);n+=o.size}return t}async function Qe(e,t){try{const n=await fetch(new URL(
+Ee,e),{method:"POST",headers:{"content-type":"application/json",accept:"application/json"},body:JSON.stringify({schema:1,files:t.map(({size:s,...i})=>i)}),signal:AbortSignal.
+timeout(Ue)});if(n.status!==200)return null;const{files:o}=await n.json();return(o??[]).flatMap(({commands:s})=>(s??[]).flatMap(({ids:i})=>Array.isArray(i)?i.filter(
+r=>typeof r==="string"&&/^[0-9a-f]{7,40}$/.test(r)):[]))}catch{return null}}async function C(e,t){let n=await e();for(const o of xe){if(!t(n))break;await We(o);
+n=await e()}return n}function Ve(e){switch(e.kind){case"failed":return e.refused===true?"never":Xe.includes(e.reason)?"not ours":"left";case"skipped":return e.reason===
+k.fileGone?"never":e.reason===k.parentBusy||e.reason===k.couldntBeRead?"left":"not ours";case"held":case"stopped":case"rejected":return"left";default:return"not\
+ ours"}}const Xe=[k.unrecognisedFileName,k.noRepoIdentity,k.repositoryForbidden];const K=e=>"clone"in e?{slug:e.slug,commonDir:e.commonDir,clone:e.clone}:null;const W=e=>({
+id:e.sessionId,lastMs:e.mtimeMs,path:e.path,...K(e)});function Y(e,t){const n=new Map;let o=0;for(const s of e){const i=K(s);if(i===null)o+=1;else{const r=JSON.
+stringify(i);n.set(r,{...i,count:(n.get(r)?.count??0)+1})}}return{left:[...n.values()],outside:o,never:[...t.values()]}}function Ze(e,t){const[n,o]=[me(e),D(e)];
+const s=({path:l,sessionId:c})=>c!==null&&!J(E(l));const i=(l,c)=>"clone"in l&&l.slug===c.slug&&l.commonDir===c.commonDir&&l.clone===c.clone;const r=o.left.flatMap(
+({count:l,...c})=>n.repos.filter(u=>i(u,c)&&s(u)&&Ce(Ae(e,{repoKey:u.clone,sessionId:u.sessionId}),"main").sentOffset===0).slice(0,Math.max(0,l-t.filter(u=>i(u,
+c)).length)));const a=n.parents.filter(l=>s(l)&&O(e,l.sessionId)===null).slice(0,o.outside);return[...r,...a].map(W)}const A=e=>[...e].sort((t,n)=>n.mtimeMs-t.mtimeMs);
+function H(e,t){const n=A(t.repos.flatMap(({candidates:l})=>l));const o=A(t.parent??[]);const s=(t.outside??[]).filter(({sessionId:l})=>(O(e,l)?.targets??[]).length===
+0);const i=new Map([...he(e),...Ze(e,[...n,...o])].map(l=>[l.id,l]));const[r,a]=[t.total+s.length,t.gitSilent??0];ge(e,{repos:n,parents:o});F(e,{done:0,of:r+a,failed:0,
+nowhere:0,...Y([...n,...o,...s],i),silent:a});return{repos:n,parents:o,waiting:s,all:r,never:i}}class b extends Error{}class et{run;beat;silent;places=new Map;ids=new Set;missed=new Map;never;constructor(t,n,o,s){
+this.run=t;this.beat=n;this.silent=o;this.never=new Map(s)}note(t,n){const o=n.kind==="uploaded"||n.kind==="deferred"?null:Ve(n);this.missed.delete(t.path);if(t.
+sessionId!==null)this.never.delete(t.sessionId);if(o==="left")this.missed.set(t.path,t);else if(o==="never"&&t.sessionId!==null)this.never.set(t.sessionId,W(t))}save(t,n){
+const{done:o,of:s,nowhere:i,ended:r}=t;const a=this.silent;F(this.run.ctx.home,{done:r===true?o+a:o,of:s+a,failed:this.missed.size+(r===true?a:0),nowhere:i,...Y(
+n,this.never),silent:a})}goOn(){if(ce(this.run.ctx.home)||ae(this.run.ctx.home)||!this.beat())throw new b}addPlace(t,n,o){this.places.set(n,{repo:t,commonDir:n,
+clone:o})}addChosen(){const{home:t}=this.run.ctx;for(const n of oe(t)){const o=B(()=>ve(n,true));if(o===null||o==="silent"||this.places.has(o.consent))continue;
+const s=B(()=>T(ne(o.worktree,true)));if(s!=="silent"&&R(t,o,()=>s))this.addPlace(s,o.consent,o.worktree)}}async lookAt(t,n){const{ctx:o}=this.run;await this.look(
+t.filter(s=>s.agent!=="codex-cli"&&n(s)).flatMap(s=>x(o,s)));for(const s of t){if(s.agent==="codex-cli")await ke(o.home,async()=>n(s)?this.look(x(o,s)):void 0)}}async look(t){
+for(const n of qe(t)){this.goOn();const o=await C(()=>Qe(this.run.url,n),s=>s===null);if(o===null)throw new b;for(const s of o)this.ids.add(s)}}async tell(){const{
+home:t,env:n,now:o}=this.run.ctx;const s=new Map;for(const i of this.places.values()){const{repo:r,commonDir:a}=i;this.goOn();const{fits:l,ambiguous:c}=be(a,[...this.
+ids]);if(l.size+c.length===0)continue;const u=await C(()=>Me({home:t,env:n,repo:r,commonDir:a,shas:[...l],fits:l,ambiguous:c,nowMs:o().getTime()}),g=>g===null);
+if(u===null)throw new b;for(const{session_id:g}of u.links)s.set(g,(s.get(g)??new Set).add(i))}return s}async readAll(t,n,o){const{home:s}=this.run.ctx;const i=[];
+const r=new Map(t.map(d=>[d.path,d]));const a=new Set;let l=0;const c=()=>this.save({done:n-o.length-i.length-r.size,of:n,nowhere:0},[...r.values(),...this.missed.
+values(),...i,...o]);c();while(r.size>0){this.goOn();const d=new Set(we(s));const p=d.size===0?[]:[...r.values()].filter(({sessionId:f})=>f!==null&&d.has(f));for(const f of p.
+length>0?p:[r.values().next().value]){const m=await C(()=>G(this.run,f),({kind:y})=>y==="stopped");l=m.kind==="stopped"||m.kind==="rejected"?l+1:0;if(l===2)throw new b;
+r.delete(f.path);this.note(f,m);const w=m.kind==="skipped"&&m.reason===k.parentBusy;if(w&&!a.has(f.path)){a.add(f.path);this.missed.delete(f.path);r.set(f.path,
+f)}else if(!("clone"in f)&&(m.kind==="uploaded"||m.kind==="skipped"&&(m.reason===k.parentTouchedNothing||m.reason===k.parentOtherRepository)))i.push(f);c()}}const u=new Map(
+t.map(d=>[d.path,d]));const g=this.run.children.map(({path:d})=>u.get(d));for(const[d,p]of(await Le(this.run)).entries()){const f=g[d];if(f!==void 0)this.note(f,
+p)}c();return i}async placeByCommits(t){await this.lookAt(t,()=>true);const n=await this.tell();let o=0;for(const s of t){const i=O(this.run.ctx.home,s.sessionId)?.
+targets??[];const r=[...n.get(s.sessionId)??[]];let a=false;for(const{repo:l,commonDir:c,clone:u}of r){if(i.some(d=>T(d.slug)===l||d.commonDir===c))continue;this.
+goOn();const{kind:g}=await C(()=>j(this.run,{...s,slug:l,commonDir:c,clone:u,dir:u,byCommit:true}),d=>d.kind==="stopped");a||=g!=="uploaded"}if(a)this.missed.set(
+s.path,s);else if(i.length+r.length===0)o+=1}return o}}async function tt(e,t){const n=fe(e);if(n===null)return;const o=setInterval(()=>n.refresh(),Ke);try{const s=U(
+e,t);if(s===null)return;const{ctx:i}=s;const r=N(i);const{repos:a,parents:l,waiting:c,all:u,never:g}=H(e,r);const d=r.outside??[];const p=new et(s,n.refresh,r.gitSilent??
+0,g);p.addChosen();await p.lookAt(A([...a,...r.sent??[]]),w=>{const y=Te(s,w).kind==="admitted"&&(w.agent!=="codex-cli"||X(w.path,s.codexIndex()).kind==="root");
+if(y)p.addPlace(w.slug,w.commonDir,w.clone);return y});await p.tell();const f=await p.readAll(A([...a,...l]),u,c);for(const{sessionId:w}of f){for(const{slug:y,ledgerKey:I,
+commonDir:P}of O(e,w)?.targets??[]){if(P!==null&&R(e,{worktree:I,consent:P},()=>y))p.addPlace(y,P,I)}}const m=f.length+d.length===0?0:await p.placeByCommits([...f,
+...d]);p.save({done:u,of:u,nowhere:m,ended:true},p.missed.values())}catch(s){if(!(s instanceof b))throw s}finally{clearInterval(o);se(e);n.release()}}async function zt(e,t){
+try{Ie(t);Q(q.priority.PRIORITY_LOW)}catch{}re();await tt(e,t).catch(()=>void 0)}export{Bt as backfillHere,qe as batchesOf,He as leftToRead,tt as readOldSessions,Dt as readThese,zt as runReadOldSessions,$e as startAndSay,Ye as startReading};

@@ -1,100 +1,11 @@
-/** Reading a session file line by line, with where each line stands in it. What holds bytes back (`resume/carried_over.ts`, `agents/pi_held.ts`) is built on it. */
-import { readSync } from "node:fs";
-const CHUNK_BYTES = 256 * 1024;
-const NEWLINE = 0x0a;
-/** The file's lines from `at`, each with where it starts and where the next one does. The last may lack its newline. */
-export function* linesFrom(fd, at, size) {
-    let parts = [];
-    let start = at;
-    for (let position = at; position < size;) {
-        const block = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, size - position));
-        const n = readSync(fd, block, 0, block.length, position);
-        if (n <= 0)
-            throw new Error("the session file could not be read to its end");
-        let from = 0;
-        for (let i = block.subarray(0, n).indexOf(NEWLINE); i !== -1; i = block.subarray(0, n).indexOf(NEWLINE, from)) {
-            parts.push(block.subarray(from, i));
-            const end = position + i + 1;
-            yield { bytes: parts.length === 1 ? parts[0] : Buffer.concat(parts), start, end };
-            parts = [];
-            start = end;
-            from = i + 1;
-        }
-        if (from < n)
-            parts.push(block.subarray(from, n));
-        position += n;
-    }
-    if (parts.length > 0)
-        yield { bytes: Buffer.concat(parts), start, end: size };
-}
-/**
- * The lines in `[from, to)` that have the bytes of `needle`; `from` is at the start of a line. The bytes are searched, and only a line that has them is put
- * together: a file can have hundreds of megabytes to look through.
- */
-export function* linesWith(fd, needle, from, to, size) {
-    const keep = needle.length - 1;
-    const block = Buffer.allocUnsafe(CHUNK_BYTES);
-    /** Where the line that is being read starts. */
-    let lineStart = from;
-    for (let position = from; position < to;) {
-        const n = readSync(fd, block, 0, Math.min(block.length, to - position), position);
-        if (n <= 0)
-            throw new Error("the session file could not be read to its end");
-        const bytes = block.subarray(0, n);
-        const at = bytes.indexOf(needle);
-        if (at !== -1) {
-            const before = bytes.lastIndexOf(NEWLINE, at);
-            const line = linesFrom(fd, before === -1 ? lineStart : position + before + 1, size).next().value;
-            yield line;
-            lineStart = position = line.end;
-            continue;
-        }
-        const newline = bytes.lastIndexOf(NEWLINE);
-        if (newline !== -1)
-            lineStart = position + newline + 1;
-        // the words can lie across two blocks
-        position += position + n >= to ? n : Math.max(1, n - keep);
-    }
-}
-export function parsedLine(bytes) {
-    try {
-        return JSON.parse(bytes.toString("utf8"));
-    }
-    catch {
-        return null;
-    }
-}
-/** The lines before `before` that have the bytes of `needle`, the last one first. `before` is at the start of a line. */
-export function* linesWithBefore(fd, needle, before) {
-    const keep = needle.length - 1;
-    const block = Buffer.allocUnsafe(CHUNK_BYTES);
-    for (let end = before; end > 0;) {
-        const from = Math.max(0, end - block.length);
-        const n = readSync(fd, block, 0, end - from, from);
-        if (n !== end - from)
-            throw new Error("the session file could not be read");
-        const at = block.subarray(0, n).lastIndexOf(needle);
-        if (at !== -1) {
-            const line = linesFrom(fd, lineStartOf(fd, from + at), before).next().value;
-            yield line;
-            end = line.start;
-        }
-        else
-            end = from === 0 ? 0 : Math.min(end - 1, from + keep);
-    }
-}
-/** Where the line that holds the byte at `at` starts. */
-function lineStartOf(fd, at) {
-    const block = Buffer.allocUnsafe(CHUNK_BYTES);
-    for (let end = at; end > 0;) {
-        const from = Math.max(0, end - block.length);
-        if (readSync(fd, block, 0, end - from, from) !== end - from)
-            throw new Error("the session file could not be read");
-        const newline = block.subarray(0, end - from).lastIndexOf(NEWLINE);
-        if (newline !== -1)
-            return from + newline + 1;
-        end = from;
-    }
-    return 0;
-}
-//# sourceMappingURL=session_lines.js.map
+import{readSync as h}from"node:fs";const d=256*1024;const u=10;function*m(i,f,l){let t=[];let r=f;for(let n=f;n<l;){const e=Buffer.allocUnsafe(Math.min(d,l-n));
+const a=h(i,e,0,e.length,n);if(a<=0)throw new Error("the session file could not be read to its end");let o=0;for(let s=e.subarray(0,a).indexOf(u);s!==-1;s=e.subarray(
+0,a).indexOf(u,o)){t.push(e.subarray(o,s));const c=n+s+1;yield{bytes:t.length===1?t[0]:Buffer.concat(t),start:r,end:c};t=[];r=c;o=s+1}if(o<a)t.push(e.subarray(o,
+a));n+=a}if(t.length>0)yield{bytes:Buffer.concat(t),start:r,end:l}}function*O(i,f,l,t,r){const n=f.length-1;const e=Buffer.allocUnsafe(d);let a=l;for(let o=l;o<
+t;){const s=h(i,e,0,Math.min(e.length,t-o),o);if(s<=0)throw new Error("the session file could not be read to its end");const c=e.subarray(0,s);const b=c.indexOf(
+f);if(b!==-1){const y=c.lastIndexOf(u,b);const p=m(i,y===-1?a:o+y+1,r).next().value;yield p;a=o=p.end;continue}const x=c.lastIndexOf(u);if(x!==-1)a=o+x+1;o+=o+s>=
+t?s:Math.max(1,s-n)}}function B(i){try{return JSON.parse(i.toString("utf8"))}catch{return null}}function*E(i,f,l){const t=f.length-1;const r=Buffer.allocUnsafe(
+d);for(let n=l;n>0;){const e=Math.max(0,n-r.length);const a=h(i,r,0,n-e,e);if(a!==n-e)throw new Error("the session file could not be read");const o=r.subarray(0,
+a).lastIndexOf(f);if(o!==-1){const s=m(i,w(i,e+o),l).next().value;yield s;n=s.start}else n=e===0?0:Math.min(n-1,e+t)}}function w(i,f){const l=Buffer.allocUnsafe(
+d);for(let t=f;t>0;){const r=Math.max(0,t-l.length);if(h(i,l,0,t-r,r)!==t-r)throw new Error("the session file could not be read");const n=l.subarray(0,t-r).lastIndexOf(
+u);if(n!==-1)return r+n+1;t=r}return 0}export{m as linesFrom,O as linesWith,E as linesWithBefore,B as parsedLine};

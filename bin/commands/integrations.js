@@ -1,754 +1,153 @@
-/**
- * `vibecommit integrations`: connect GitHub Copilot or CodeRabbit so it can read the VibeCommit record while it reviews a pull request.
- *
- *   integrations                                                 the connections and when each last read
- *   integrations connect copilot --repo owner/name
- *   integrations connect coderabbit --repo owner/name [--repo owner/other] [--renew]
- *   integrations check copilot --repo owner/name
- *   integrations disconnect copilot --repo owner/name
- *   integrations disconnect coderabbit [--repo owner/name]
- *
- * ⛔ AN AGENT CAN RUN IT END TO END. No terminal is needed and nothing stops to ask. At a terminal it shows what the bot can read and who
- *   receives it and asks, with no as the default (D232). Without one it prints the same notice and goes on.
- * ⛔ THE TOKEN IS NEVER PRINTED. The server returns it once; it goes to `gh` on standard input (Copilot) or into one request to CodeRabbit, and
- *   nowhere else. The CodeRabbit API key is read from `CODERABBIT_API_KEY`, used for those requests, and never stored or printed.
- * ⛔ SIGN-IN: the saved read sign-in, exactly as `machines` and `erase` use it (`oauth/account.ts`). With none, the command prints the sign-in
- *   command and exits 3, as `read` does. It never prompts and never starts a sign-in of its own.
- * ⛔ A LATER STEP THAT FAILS UNDOES THE NEW CONNECTION. A new token is ended and a written secret is deleted; a renewed token that couldn't be
- *   put in place says so and prints the rerun with `--renew`, because a plain `connect` would find the old secret and hand out nothing.
- *
- * The setup text (the skill, the Copilot block, CodeRabbit's guidance, the steps left for a person) comes from the server and is printed as it
- * arrives. Nothing here promises that a bot reads the record: CodeRabbit has in real reviews, and Copilot has not been tried.
- */
-import { relativeAge, shortDate } from "../copy/index.js";
-import { INTEGRATIONS as T } from "../copy/integrations.js";
-import { URLS } from "../copy/strings.js";
-import { EXIT } from "../exit.js";
-import { channelCommand, readSignInCommandFor } from "../install.js";
-import { terminalSafe } from "../printable.js";
-import { paint, wrap } from "../term.js";
-import { canAsk } from "../terminal.js";
-import { renderVerbHelp } from "../verb_help.js";
-import { shownToken } from "../args.js";
-import { accountOf, codeRabbit, codeRabbitBase, pickConnection } from "../integrations/coderabbit.js";
-import { adminAccount, changeSkill, copilotMcpConfiguration, deleteSecret, ghRunner, ghSupport, openSkillPullRequest, secretPresent, SKILL_BRANCH, setSecret, skillInstalled } from "../integrations/gh.js";
-import { parseConnection, parseConnections, parseSetup } from "../integrations/setup.js";
-import { failAccount, noAnswer as noAnswerWith, requestAccount, saysYes } from "./account_request.js";
-import { writeLines } from "./context.js";
-/** The statuses the review routes use for their own refusals (400 bad request, 409 a repository that can't be connected, 429 too often, 503 GitHub). */
-const ALSO = [400, 409, 429, 503];
-const TOKEN_SHAPE = /^vcrb_[A-Za-z0-9_-]{43}$/;
-const SLUG = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
-/** CodeRabbit's server takes at most this many repositories on one connection. */
-const MAX_CODERABBIT_REPOS = 10;
-/** What a usage error may repeat of a stray argument: a word the command knows, or the shape of a flag. Anything else could be a key someone pasted. */
-const KNOWN_WORDS = new Set(["connect", "check", "disconnect", "copilot", "coderabbit", "list"]);
-const FLAG_SHAPE = /^--?[a-z][a-z-]{0,20}$/;
-/** CodeRabbit refused the key or what it may do. */
-const isDenied = (status) => status === 401 || status === 403;
-/** The text of an argument a usage error names, or null when it can't be shown: it is not a known word or a flag. */
-function shownArgument(argument) {
-    return KNOWN_WORDS.has(argument) || FLAG_SHAPE.test(argument) ? terminalSafe(shownToken(argument)) : null;
-}
-/** A `--repo` value is shown only when it has the one `/` of owner/name; a key typed there has none. */
-function shownRepo(value) {
-    return value.split("/").length === 2 ? terminalSafe(shownToken(value)) : null;
-}
-function parse(argv) {
-    const repos = [];
-    const bare = [];
-    let renew = false;
-    for (let i = 0; i < argv.length; i += 1) {
-        const a = argv[i];
-        if (a === "--renew")
-            renew = true;
-        else if (a === "--repo")
-            repos.push(argv[(i += 1)] ?? "");
-        else if (a.startsWith("--repo="))
-            repos.push(a.slice("--repo=".length));
-        else if (!a.startsWith("-"))
-            bare.push(a);
-    }
-    const bad = repos.find((r) => !SLUG.test(r));
-    if (bad !== undefined)
-        return { what: T.badRepoWhat(shownRepo(bad)), why: null };
-    const [verb, bot, ...extra] = bare;
-    if (extra.length > 0)
-        return { what: T.usageWhat(shownArgument(extra[0])), why: T.usageWhy };
-    if (verb === undefined)
-        return repos.length > 0 || renew ? { what: T.usageWhat(repos[0] !== undefined ? shownRepo(repos[0]) : "--renew"), why: T.usageWhy } : { verb: "list" };
-    if (verb !== "connect" && verb !== "check" && verb !== "disconnect")
-        return { what: T.usageWhat(shownArgument(verb)), why: T.usageWhy };
-    if (bot !== "copilot" && bot !== "coderabbit")
-        return { what: T.needsBotWhat, why: null };
-    // A flag that does nothing for this command is a mistake, found before any request: `--renew` is for `connect`.
-    if (renew && verb !== "connect")
-        return { what: T.flagNotHereWhat("--renew"), why: T.flagNotHereWhy("--renew", "connect") };
-    if (verb === "check")
-        return bot !== "copilot" ? { what: T.checkCopilotOnlyWhat, why: null } : repos.length !== 1 ? { what: T.needsRepoWhat, why: null } : { verb, repo: repos[0] };
-    if (verb === "connect") {
-        if (repos.length === 0)
-            return { what: T.needsRepoWhat, why: null };
-        if (bot === "copilot" && repos.length !== 1)
-            return { what: T.copilotOneRepoWhat, why: null };
-        if (new Set(repos).size > MAX_CODERABBIT_REPOS)
-            return { what: T.tooManyReposWhat(MAX_CODERABBIT_REPOS), why: null };
-        return { verb, bot, repos: [...new Set(repos)], renew };
-    }
-    if (bot === "copilot" && repos.length !== 1)
-        return { what: T.needsRepoWhat, why: null };
-    if (repos.length > 1)
-        return { what: T.usageWhat(shownRepo(repos[1])), why: T.usageWhy };
-    return { verb, bot, repo: repos[0] ?? null };
-}
-export async function integrations(ctx, argv, deps) {
-    if (argv.includes("--help") || argv.includes("-h")) {
-        const helpVerb = "integrations"; // an identifier, not a literal, at the writer: `copy-inline-literals` follows argument positions
-        writeLines(ctx.stdout, renderVerbHelp(helpVerb));
-        return EXIT.ok;
-    }
-    const parsed = parse(argv.filter((token) => token !== "--no-color"));
-    if ("what" in parsed)
-        return fail(ctx, EXIT.usage, "UNRECOGNIZED_ARGUMENT", parsed.what, parsed.why, T.usageFix, [T.helpCommand]);
-    const run = new Run(ctx, deps);
-    switch (parsed.verb) {
-        case "list":
-            return await run.list();
-        case "connect":
-            return parsed.bot === "copilot" ? await run.connectCopilot(parsed.repos[0], parsed.renew) : await run.connectCodeRabbit(parsed.repos, parsed.renew);
-        case "check":
-            return await run.check(parsed.repo);
-        case "disconnect":
-            return await run.disconnect(parsed.bot, parsed.repo);
-    }
-}
-/** No usable answer. The sign-in command printed is `read`'s (`connect --sign-in`), not plain `connect`: this command reads with the read sign-in too. */
-function noAnswer(ctx, answer, rerun, changes) {
-    return noAnswerWith(ctx, answer, rerun, changes, readSignInCommandFor(ctx.env, ctx.selfPath));
-}
-function fail(ctx, exit, code, what, why, fixLabel, fixes = []) {
-    return failAccount(ctx, exit, code, what, why, fixLabel, fixes);
-}
-const say = (ctx, lines) => writeLines(ctx.stdout, lines);
-const line = (text) => wrap(terminalSafe(text), 2);
-class Run {
-    ctx;
-    deps;
-    constructor(ctx, deps) {
-        this.ctx = ctx;
-        this.deps = deps;
-    }
-    /** True once a connection is known to exist (a renewal, or one on the list): a refusal then leaves it as it was, so it says "changed", not "connected". */
-    existing = false;
-    /** A failure block; "Nothing was connected." becomes "Nothing was changed." when there is a connection already. */
-    failing(code, what, why, fixLabel, fixes = []) {
-        return fail(this.ctx, EXIT.failure, code, what, why === null || !this.existing ? why : why.replaceAll("Nothing was connected.", "Nothing was changed."), fixLabel, fixes);
-    }
-    gh = () => this.deps.gh ?? ghRunner(this.ctx.env);
-    cmd = (text) => channelCommand(this.ctx.env, this.ctx.selfPath, text);
-    request(route, body) {
-        return requestAccount(this.ctx, this.deps, route, body, ALSO);
-    }
-    /** Why the server refused, as a failure block; the exit is 1 for every one of them. */
-    refused(answer, rerun, unknownRerun = rerun) {
-        const { error, doc } = answer;
-        const repo = typeof doc.repository === "string" ? terminalSafe(doc.repository) : "";
-        const reason = typeof doc.reason === "string" ? doc.reason : "";
-        switch (error) {
-            case "not_github_admin":
-                return this.failing("INTEGRATION_NOT_ADMIN", T.notAdminWhat(repo), T.notAdminWhy);
-            case "repository_not_ready":
-                return this.failing("INTEGRATION_REPO_NOT_READY", T.notReadyWhat(repo), T.notReadyWhy[reason] ?? null);
-            case "repositories_in_different_accounts":
-                return this.failing("INTEGRATION_ACCOUNTS_DIFFER", T.differentAccountsWhat, T.notAdminWhy);
-            case "rate_limited":
-                return this.failing("RECORD_SERVICE_ERROR", T.rateLimitedWhat, T.rateLimitedWhy, T.againFix, [rerun]);
-            case "github_unavailable":
-                return this.failing("INTEGRATION_GITHUB_DOWN", T.githubUnavailableWhat, null, T.againFix, [rerun]);
-            default:
-                return noAnswer(this.ctx, { kind: "failed" }, unknownRerun, true);
-        }
-    }
-    /** The list, or the exit of the failure it has printed. An unreadable answer is a failure, never an empty list. */
-    async connections(rerun, repository = null) {
-        // With a repository the server fills in that repository's settings page in the setup text it sends.
-        const answer = await this.request("/review-connections/list", repository === null ? {} : { repository });
-        if (answer.kind === "refused")
-            return this.refused(answer, rerun);
-        if (answer.kind !== "ok")
-            return noAnswer(this.ctx, answer, rerun, false);
-        const conns = parseConnections(answer.doc);
-        const setup = parseSetup(answer.doc.setup);
-        return conns === null || setup === null ? noAnswer(this.ctx, { kind: "failed" }, rerun, false) : { conns, setup };
-    }
-    // ── list ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-    async list() {
-        const got = await this.connections(T.accountCommands.list);
-        if (typeof got === "number")
-            return got;
-        if (got.conns.length === 0) {
-            say(this.ctx, line(T.none));
-            return EXIT.ok;
-        }
-        const now = this.ctx.now().getTime();
-        for (const c of got.conns)
-            say(this.ctx, ["", ...this.describe(c, now)]);
-        return EXIT.ok;
-    }
-    describe(c, now) {
-        const name = T.botName(c.bot);
-        const out = [`  ${paint(this.ctx.colour, "strong", name)}  ${terminalSafe(c.githubAccount)}`, ...wrap(T.repositoriesLine(c.repositories.map((r) => terminalSafe(r.repository)).join(", "), c.hidden), 4)];
-        out.push(...this.stateText(c, now).flatMap((sentence) => wrap(sentence, 4)));
-        if (c.state !== "ended" && c.accessEndsAtMs !== null)
-            out.push(...wrap(T.accessEnds(shortDate(c.accessEndsAtMs, now)), 4));
-        return out;
-    }
-    /** Where a connection stands: one sentence, and one more for each repository on it that the bot can't read. A stopped one has none it can read. */
-    stateText(c, now) {
-        const why = (access) => T.why[access] ?? T.whyFallback;
-        const blocked = c.repositories.filter((r) => r.access !== "ok");
-        if (c.state === "stopped") {
-            if (blocked.length > 0)
-                return blocked.map((r) => T.stopped(terminalSafe(r.repository), why(r.access)));
-            return [c.hidden > 0 ? T.stoppedHidden(c.hidden) : T.stopped(terminalSafe(c.repositories[0]?.repository ?? ""), T.whyFallback)];
-        }
-        const stands = c.state === "waiting"
-            ? T.waiting(c.createdAtMs === null ? "" : shortDate(c.createdAtMs, now))
-            : c.state === "working"
-                ? T.working(c.lastRead?.pullRequest != null ? T.readPullRequest(c.lastRead.pullRequest) : T.readConversation, c.lastRead === null ? "" : relativeAge(c.lastRead.atMs, now))
-                : T.ended(c.endedAtMs === null ? "" : shortDate(c.endedAtMs, now));
-        return [stands, ...blocked.map((r) => T.unreadable(terminalSafe(r.repository), why(r.access)))];
-    }
-    // ── the notice (D232) ──────────────────────────────────────────────────────────────────────────────────────────────────────────
-    /** False when a person at a terminal said no. Without a terminal it prints the notice and goes on. */
-    async notice(bot, repos, paragraphs = []) {
-        const list = repos.join(", ");
-        say(this.ctx, ["", ...line(bot === "copilot" ? T.noticeCopilot(list) : T.noticeCodeRabbit(list)), ...paragraphs.flatMap((p) => ["", ...line(p)])]);
-        if (!canAsk(this.ctx))
-            return true;
-        if (await saysYes(this.ctx, T.question))
-            return true;
-        say(this.ctx, ["", ...line(T.declined)]);
-        return false;
-    }
-    // ── connect ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-    rerun(bot, repos, renew) {
-        return this.cmd(T.accountCommands.connect(bot, repos, renew ? " --renew" : ""));
-    }
-    /** The connect request. Returns the parsed answer, or the exit of the failure printed. */
-    async connectCall(bot, repos, renew) {
-        const rerun = this.rerun(bot, repos, renew);
-        // A request that was sent and got no usable answer may still have been written: the token it made would be lost, and a plain rerun would only
-        // find `already_connected`. `--renew` makes a new one and is always safe, so that is the rerun printed.
-        const lostRerun = this.rerun(bot, repos, true);
-        // `shared`: a server from before 2026-12-24 gives no CodeRabbit token without it. Newer ones ignore it.
-        const answer = await this.request("/review-connections/connect", { bot, repositories: repos, ...(bot === "coderabbit" ? { shared: true } : {}), ...(renew ? { renew: true } : {}) });
-        if (answer.kind === "refused")
-            return this.refused(answer, rerun, lostRerun);
-        if (answer.kind !== "ok")
-            return noAnswer(this.ctx, answer, lostRerun, true);
-        const conn = parseConnection(answer.doc.connection);
-        const setup = parseSetup(answer.doc.setup);
-        const status = answer.doc.status;
-        const token = typeof answer.doc.token === "string" && TOKEN_SHAPE.test(answer.doc.token) ? answer.doc.token : null;
-        const issued = status === "created" || status === "renewed";
-        const known = issued || status === "repository_added" || status === "already_connected";
-        // An answer about another bot than the one asked for isn't this request's answer.
-        if (conn === null || conn.bot !== bot || setup === null || typeof status !== "string" || !known || (issued && token === null))
-            return noAnswer(this.ctx, { kind: "failed" }, lostRerun, true);
-        const added = Array.isArray(answer.doc.added_repositories) ? answer.doc.added_repositories.filter((s) => typeof s === "string") : [];
-        return { status, conn, token, added, setup };
-    }
-    /** End a connection this run made, so nothing is left that nobody holds a token for. Says so when that fails too. */
-    async undo(connectionId) {
-        const answer = await this.request("/review-connections/disconnect", { connection_id: connectionId, reason: "setup_failed" });
-        return answer.kind === "ok";
-    }
-    /** One command for each repository of the new CodeRabbit connection: ending it takes removing each of them, and each names its repository. */
-    undoCommands(conn, repos) {
-        const named = conn.repositories.length > 0 ? conn.repositories.map((r) => r.repository) : repos;
-        return named.map((r) => this.cmd(T.accountCommands.disconnect("coderabbit", r)));
-    }
-    /**
-     * A connection named VibeCommit is in CodeRabbit that this command can't replace: nothing was connected, and it is left alone. `ends`: the commands
-     * that end a new token that couldn't be ended. Delete advice is given for one made by hand. One marked for another account is to be left. One marked
-     * for this account under another connection id may be an earlier one, or another VibeCommit organization's live one, so deleting it is only advised
-     * on that condition.
-     */
-    notOurs(pick, ownerShown, rerun, tail, ends = []) {
-        const accounts = pick.elsewhere.map((a) => terminalSafe(a)).join(", ");
-        const join = (...parts) => parts.filter((x) => x !== null).join(" ");
-        const also = accounts === "" ? null : T.coderabbitAlsoElsewhere(accounts);
-        const retry = (what, why, fixLabel) => this.failing("CODERABBIT_FAILED", what, why, ends.length > 0 ? T.endThenRunFix : fixLabel, [...ends, rerun]);
-        if (pick.ambiguous)
-            return retry(T.coderabbitCannotReplaceWhat(ownerShown), join(T.coderabbitTwoWhy, tail), T.coderabbitNotOursFix);
-        if (pick.unmarked)
-            return retry(T.coderabbitNotOursWhat(ownerShown), join(T.coderabbitNotOursWhy, also, tail), T.coderabbitNotOursFix);
-        if (pick.earlier.length > 0)
-            return retry(T.coderabbitCannotReplaceWhat(ownerShown), join(T.coderabbitEarlierWhy(pick.earlier.join(", "), URLS.codeRabbitIntegration), also, tail), T.coderabbitEarlierFix);
-        return this.failing("CODERABBIT_FAILED", T.coderabbitNotOursElsewhereWhat(ownerShown, accounts), join(T.coderabbitNotOursElsewhereWhy, tail), ends.length > 0 ? T.endFix : undefined, ends);
-    }
-    /**
-     * A later step failed. A new connection is said to be ended only when ending it worked, and a renewed one is the person's own and stays. `placed`:
-     * the renewed token is already saved, so the rerun is a plain `connect` and the line about a missing token isn't said.
-     */
-    stepFailed(step, status, undone, rerun, extra = null, placed = false, undoCommand = null, secretLeft = null) {
-        // `secretLeft`: the token was ended but the secret that held it couldn't be deleted. The connection is gone, so no disconnect command is printed.
-        // A token that couldn't be ended is ended with commands that each stand on a line of their own, before the rerun.
-        const ends = typeof undoCommand === "string" ? [undoCommand] : undoCommand ?? [];
-        const notEnded = status === "created" && !undone && secretLeft === null && ends.length > 0;
-        const why = status === "created" ? (undone ? T.stepFailedUndone : secretLeft !== null ? T.stepFailedSecretLeft(secretLeft) : notEnded ? T.notUndone : null) : status === "renewed" ? (placed ? T.tokenPlaced : T.stepFailedRenew) : null;
-        return this.failing("INTEGRATION_STEP_FAILED", T.stepFailedWhat(step), [why, extra].filter((s) => s !== null).join(" ") || null, notEnded ? T.endThenRunFix : T.stepFailedFix, notEnded ? [...ends, rerun] : [rerun]);
-    }
-    async connectCopilot(repo, renew) {
-        this.existing = renew;
-        // The sign-in comes first, before `gh` and the notice: with none, the command prints the sign-in command and exits 3, as `read` does (C11).
-        const signedIn = await this.connections(this.rerun("copilot", [repo], renew));
-        if (typeof signedIn === "number")
-            return signedIn;
-        const gh = this.gh();
-        // Before any token is made: this machine can write the secret, and some signed-in account is an admin of the repository.
-        const support = await ghSupport(gh);
-        if (support.kind !== "ok") {
-            return support.kind === "missing"
-                ? this.failing("GH_UNAVAILABLE", T.ghMissingWhat, T.ghOldWhy, T.ghUpgradeFix, [this.rerun("copilot", [repo], renew)])
-                : this.failing("GH_UNAVAILABLE", T.ghOldWhat(support.version), T.ghOldWhy, T.ghUpgradeFix, [this.rerun("copilot", [repo], renew)]);
-        }
-        const auth = await adminAccount(gh, repo);
-        if (auth === null)
-            return this.failing("GH_NO_ADMIN_ACCOUNT", T.ghNoAdminWhat(repo), T.ghNoAdminWhy, T.ghNoAdminFix, [this.rerun("copilot", [repo], renew)]);
-        if (!(await this.notice("copilot", [repo])))
-            return EXIT.ok;
-        let made = await this.connectCall("copilot", [repo], renew);
-        if (typeof made === "number")
-            return made;
-        let secret = made.setup.copilot.secretName;
-        let secretWritten = false;
-        // Connected already: the secret is checked, and a missing one needs a new token.
-        if (made.token === null) {
-            const present = await secretPresent(gh, auth, repo, secret);
-            if (present === false) {
-                const again = await this.connectCall("copilot", [repo], true);
-                if (typeof again === "number")
-                    return again;
-                made = again;
-                secret = made.setup.copilot.secretName;
-            }
-            else if (present === null) {
-                // Couldn't tell whether the secret is there: not a success, as in `check`.
-                return this.failing("INTEGRATION_STEP_FAILED", T.stepFailedWhat(T.stepCheckSecret), T.checkSecretUnknown(secret), T.stepFailedFix, [this.rerun("copilot", [repo], renew)]);
-            }
-            else {
-                say(this.ctx, line(T.secretPresent(secret)));
-            }
-        }
-        const rerun = this.rerun("copilot", [repo], made.status === "renewed");
-        const hold = made.token;
-        if (hold !== null) {
-            // The whole header, on standard input.
-            secretWritten = await setSecret(gh, auth, repo, secret, `${made.setup.copilot.authorizationScheme} ${hold}`);
-            if (!secretWritten)
-                return this.stepFailed(T.stepSecret, made.status, made.status === "created" && (await this.undo(made.conn.id)), rerun, null, false, this.cmd(T.accountCommands.disconnect("copilot", repo)));
-            say(this.ctx, line(T.secretSet(secret)));
-        }
-        const skill = await changeSkill(gh, auth, repo, made.setup.copilot.skill, "add");
-        if (skill.kind === "failed" || skill.kind === "markers" || skill.kind === "branch-busy" || skill.kind === "open-other-way") {
-            const reason = skill.kind === "markers" ? T.skillMarkersWhy(made.setup.copilot.skill.path) : skill.kind === "branch-busy" ? T.skillBranchBusyWhy(SKILL_BRANCH) : skill.kind === "open-other-way" ? T.skillOtherWayWhy(skill.url) : null;
-            const ended = made.status === "created" && (await this.undo(made.conn.id));
-            const secretLeft = ended && secretWritten && !(await deleteSecret(gh, auth, repo, secret)) ? secret : null;
-            const undone = ended && secretLeft === null;
-            // A renewed token is already in the secret: only the pull request is left, so the rerun is a plain `connect`.
-            const placed = made.status === "renewed" && secretWritten;
-            return this.stepFailed(T.stepSkill, made.status, undone, placed ? this.rerun("copilot", [repo], false) : rerun, reason, placed, this.cmd(T.accountCommands.disconnect("copilot", repo)), secretLeft);
-        }
-        say(this.ctx, line(skill.kind === "opened" ? T.skillOpened(skill.url) : skill.kind === "open" ? T.skillWaiting(skill.url) : T.skillPresent));
-        const c = made.setup.copilot;
-        say(this.ctx, [
-            "",
-            ...line(made.status === "created" ? T.connected(T.botName("copilot"), repo) : made.status === "renewed" ? T.renewed(T.botName("copilot")) : T.alreadyConnected(T.botName("copilot"))),
-            "",
-            ...wrap(T.blockLead(terminalSafe(c.settingsPage)), 2),
-            ...JSON.stringify(c.configBlock, null, 2).split("\n").map((l) => `    ${terminalSafe(l)}`),
-            ...this.steps(c.stepsForPerson),
-        ]);
-        return EXIT.ok;
-    }
-    async connectCodeRabbit(repos, renew) {
-        const key = this.ctx.env.CODERABBIT_API_KEY;
-        const haveKey = typeof key === "string" && key !== "";
-        const base = codeRabbitBase(this.ctx.env);
-        const rerun = this.rerun("coderabbit", repos, renew);
-        const owner = repos[0].split("/")[0].toLowerCase();
-        const ownerShown = terminalSafe(repos[0].split("/")[0]);
-        // One run uses one CodeRabbit API key, and a key belongs to one GitHub account: names of two are refused before anything is asked.
-        if (repos.some((r) => r.split("/")[0].toLowerCase() !== owner))
-            return this.failing("INTEGRATION_ACCOUNTS_DIFFER", T.differentAccountsWhat, T.notAdminWhy);
-        // A new connection and a new token both need CodeRabbit's key. Found out before any token is made, from what the server says now.
-        const before = await this.connections(rerun);
-        if (typeof before === "number")
-            return before;
-        // A connection whose token ran out (`ended`: unused or expired; a disconnected one isn't listed at all) still exists, and a new token reads its
-        // repositories too: it counts for the notice, and it needs a new token.
-        const mineHere = before.conns.filter((c) => c.bot === "coderabbit" && c.githubAccount.toLowerCase() === owner);
-        const found = mineHere.find((c) => c.state !== "ended") ?? mineHere[0];
-        this.existing = renew || found !== undefined;
-        const dueMs = this.ctx.now().getTime() + 14 * 24 * 60 * 60 * 1000;
-        const needsToken = found === undefined || found.state === "ended" || renew || (found.accessEndsAtMs !== null && found.accessEndsAtMs <= dueMs);
-        if (needsToken && !haveKey)
-            return this.failing("CODERABBIT_KEY_NEEDED", T.keyNeededWhat, T.keyNeededWhy);
-        // With a key, CodeRabbit is asked BEFORE any token is made or renewed, whatever the server turns out to say: is the key for this GitHub account, and
-        // is the connection already there ours? A key belongs to one CodeRabbit organization, and a token put into another one's is lost to us and handed to them.
-        // A run that needs no token goes on without the key when it can't be confirmed, as it does with no key: nothing is sent to CodeRabbit for it.
-        let target = { kind: "create" };
-        let listed = [];
-        let checked = false;
-        // The key is confirmed to be for this account, whether or not CodeRabbit's list could then be read.
-        let keyConfirmed = false;
-        let unread = null;
-        if (haveKey) {
-            const asked = codeRabbit(this.deps.fetch, base, key, before.setup);
-            const me = await asked.me();
-            const account = me.kind === "ok" ? accountOf(me.value) : null;
-            if (account !== owner) {
-                if (needsToken) {
-                    const why = me.kind === "refused" && isDenied(me.status)
-                        ? T.coderabbitDenied(me.status, URLS.codeRabbitIntegration, true)
-                        : `${account === null ? T.keyAccountWhyUnknown : T.keyAccountWhyOther(terminalSafe(account), ownerShown)} ${T.keyAccountHow}`;
-                    return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(ownerShown), why, T.keyAccountFix(ownerShown), [rerun]);
-                }
-            }
-            else {
-                keyConfirmed = true;
-                const all = await asked.find();
-                if (all.kind !== "ok")
-                    unread = all;
-                if (all.kind === "ok") {
-                    checked = true;
-                    listed = all.value;
-                    target = pickConnection(all.value, owner, found?.id ?? null);
-                    // A connection that isn't ours blocks only a run that needs a token: adding a repository to a working by-hand connection makes none.
-                    if (target.kind === "blocked" && needsToken)
-                        return this.notOurs(target, ownerShown, rerun, null);
-                }
-                else if (needsToken) {
-                    const why = all.kind === "no-answer" ? T.coderabbitBeforeNoAnswer : isDenied(all.status) ? T.coderabbitDenied(all.status, URLS.codeRabbitIntegration, false) : T.coderabbitBeforeRefused(all.status);
-                    return this.failing("CODERABBIT_FAILED", T.coderabbitFailedWhat, why, T.stepFailedFix, [rerun]);
-                }
-            }
-        }
-        // The notice names every repository the connection will read: the ones on it already and the new ones. A bot reading one reads all of them.
-        const everyone = [...new Set([...(found?.repositories.map((r) => r.repository) ?? []), ...repos])];
-        if (!(await this.notice("coderabbit", everyone, before.setup.coderabbit.sharedNotice)))
-            return EXIT.ok;
-        const made = await this.connectCall("coderabbit", repos, renew);
-        if (typeof made === "number")
-            return made;
-        const names = repos.join(", ");
-        const undoWith = this.undoCommands(made.conn, repos);
-        // The server's own answer is compared with what the key was checked for: nothing is sent to CodeRabbit if the connection is for another account (the
-        // repositories moved), or if a token came for a connection that isn't ours or that was never checked. A new connection is ended again, and a renewal's
-        // old token has ended already.
-        const moved = checked && made.conn.githubAccount.toLowerCase() !== owner;
-        // Picked again with the id the server answered: a token only ever goes over the entry of its own connection.
-        const last = checked ? pickConnection(listed, owner, made.conn.id) : target;
-        const unowned = made.token !== null && checked && last.kind === "blocked";
-        const unchecked = made.token !== null && haveKey && !checked;
-        // The connection's name and address in CodeRabbit are the ones its entry was looked for by, or nothing is sent.
-        const renamed = made.token !== null && (made.setup.coderabbit.serverName !== before.setup.coderabbit.serverName || made.setup.mcpUrl !== before.setup.mcpUrl);
-        if (moved || renamed || unowned || unchecked) {
-            const created = made.status === "created";
-            const undone = created ? await this.undo(made.conn.id) : false;
-            const stuck = created && !undone;
-            const tail = created ? (undone ? T.stepFailedUndone : T.notUndone) : made.status === "renewed" ? T.stepFailedRenew : null;
-            const join = (...parts) => parts.filter((x) => x !== null).join(" ");
-            // A renewed token that wasn't put in place is gone: without --renew the rerun would hand out none.
-            const again = this.rerun("coderabbit", repos, renew || made.status === "renewed");
-            if (moved) {
-                const account = terminalSafe(made.conn.githubAccount.toLowerCase());
-                return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(account), join(T.keyMovedWhy(ownerShown, account), tail), stuck ? T.endFix : undefined, stuck ? undoWith : []);
-            }
-            const fixes = stuck ? [...undoWith, again] : [again];
-            if (renamed)
-                return this.failing("INTEGRATION_STEP_FAILED", T.stepFailedWhat(T.stepCodeRabbit), join(T.serverChangedWhy, tail), stuck ? T.endThenRunFix : T.stepFailedFix, fixes);
-            // The key was confirmed and only the list couldn't be read: that is the reason said.
-            if (unchecked && unread !== null) {
-                const why = unread.kind === "no-answer" ? T.coderabbitNoAnswerRenew : T.coderabbitRefusedWhy(unread.status);
-                const todo = unread.kind === "refused" && isDenied(unread.status) ? T.coderabbitDeniedTodo(unread.status, URLS.codeRabbitIntegration, false) : null;
-                return this.failing("CODERABBIT_FAILED", T.coderabbitFailedWhat, join(why, tail, todo), stuck ? T.endThenRunFix : T.stepFailedFix, fixes);
-            }
-            if (unchecked)
-                return this.failing("CODERABBIT_KEY_ACCOUNT", T.keyAccountWhat(ownerShown), join(T.keyAccountWhyUnknown, T.keyAccountHow, tail), stuck ? T.endThenRunFix : T.keyAccountFix(ownerShown), fixes);
-            return this.notOurs(last, ownerShown, again, tail, stuck ? undoWith : []);
-        }
-        if (made.token !== null) {
-            if (!haveKey)
-                return this.stepFailed(T.stepCodeRabbit, made.status, made.status === "created" && (await this.undo(made.conn.id)), this.rerun("coderabbit", repos, made.status === "renewed"), T.keyNeededHow, false, undoWith);
-            const cr = codeRabbit(this.deps.fetch, base, key, made.setup);
-            const saved = await cr.save(made.token, last.kind === "replace" ? { id: last.id, updatedAt: last.updatedAt } : null, { account: owner, connectionId: made.conn.id });
-            if (saved.kind !== "ok") {
-                // The request may have been made, so a connection may be there. A new connection is ended here (and said so only when that worked); a renewed
-                // one is the person's own and stays.
-                const created = made.status === "created";
-                const undone = created ? await this.undo(made.conn.id) : false;
-                const stuck = created && !undone;
-                const sentence = [
-                    saved.kind === "no-answer" ? (created ? T.coderabbitNoAnswerNew : T.coderabbitNoAnswerRenew) : T.coderabbitRefusedWhy(saved.status),
-                    created ? (undone ? T.stepFailedUndone : T.notUndone) : made.status === "renewed" ? T.stepFailedRenew : null,
-                    saved.kind === "refused" && isDenied(saved.status) ? T.coderabbitDeniedTodo(saved.status, URLS.codeRabbitIntegration, false) : null,
-                ];
-                const again = this.rerun("coderabbit", repos, made.status === "renewed");
-                return this.failing("CODERABBIT_FAILED", T.coderabbitFailedWhat, sentence.filter((x) => x !== null).join(" "), stuck ? T.endThenRunFix : T.stepFailedFix, stuck ? [...undoWith, again] : [again]);
-            }
-            say(this.ctx, line(saved.value === "created" ? T.coderabbitCreated : T.coderabbitUpdated));
-        }
-        // What happened is said first: a repository that was added, or a connection that was there already, is a success whatever CodeRabbit's list holds.
-        const bot = T.botName("coderabbit");
-        say(this.ctx, [
-            "",
-            ...line(made.status === "created" ? T.connected(bot, names) : made.status === "renewed" ? T.renewed(bot) : made.status === "repository_added" ? T.repositoryAdded(made.added.join(", ")) : T.alreadyConnected(bot)),
-            // The steps are for a connection that is new or was there already. A repository added to it needs at most a Review scope, also when the
-            // same run renewed the token; a renewal alone leaves nothing to do, since the token is already in place.
-            ...(made.status === "created" || made.status === "already_connected" ? this.steps(made.setup.coderabbit.stepsForPerson) : []),
-            ...(made.status === "repository_added" || made.status === "renewed" ? made.added.flatMap((r) => ["", ...line(T.addedScopeStep(r))]) : []),
-        ]);
-        // No token was made, so is the connection still in CodeRabbit, and is it the one this command made for this connection? With the key it is looked for
-        // there, and only a connection whose mark holds this account and this connection's id counts. Without a key, or with one that isn't confirmed, nothing
-        // is sent to CodeRabbit and it isn't checked.
-        if ((made.status === "already_connected" || made.status === "repository_added") && made.token === null) {
-            const lost = this.rerun("coderabbit", repos, true);
-            if (!checked) {
-                const why = keyConfirmed ? T.coderabbitNotCheckedList : haveKey ? T.coderabbitNotCheckedKey(ownerShown) : T.coderabbitNotChecked;
-                say(this.ctx, ["", ...line(why), `    ${terminalSafe(lost)}`]);
-            }
-            else if (!listed.some((f) => f.mark !== null && f.mark.account === owner && f.mark.connectionId === made.conn.id.toLowerCase())) {
-                const blocked = last.kind === "blocked" ? last : null;
-                // One made by hand: it can't be told whether it is this one, and nothing says to delete it. None at all: the failure stays, and says the
-                // repository was added. An earlier one of ours: deleting it is advised only on the condition. Another account's: it is left, and no command
-                // that would be refused is printed.
-                if (blocked?.unmarked)
-                    say(this.ctx, ["", ...line(T.coderabbitCannotTell)]);
-                else if (blocked === null)
-                    return this.failing("CODERABBIT_FAILED", T.coderabbitMissingWhat, made.status === "repository_added" ? T.coderabbitMissingWhyAdded : T.coderabbitMissingWhy, T.stepFailedFix, [lost]);
-                else if (blocked.earlier.length > 0)
-                    return this.failing("CODERABBIT_FAILED", T.coderabbitMissingWhat, T.coderabbitEarlierWhy(blocked.earlier.join(", "), URLS.codeRabbitIntegration), T.coderabbitEarlierFix, [lost]);
-                else
-                    say(this.ctx, ["", ...line(T.coderabbitNoneForOwner(ownerShown, blocked.elsewhere.map((a) => terminalSafe(a)).join(", "), URLS.codeRabbitIntegration))]);
-            }
-        }
-        return EXIT.ok;
-    }
-    steps(items) {
-        return items.length === 0 ? [] : ["", ...wrap(T.stepsLead, 2), ...items.flatMap((text, i) => wrap(T.step(i + 1, terminalSafe(text)), 4))];
-    }
-    // ── check ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-    async check(repo) {
-        const got = await this.connections(this.cmd(T.accountCommands.check(repo)), repo);
-        if (typeof got === "number")
-            return got;
-        const conn = got.conns.find((c) => c.bot === "copilot" && c.repositories.some((r) => r.repository.toLowerCase() === repo.toLowerCase()));
-        if (conn === undefined)
-            return fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.notConnectedWhat(repo), null, T.againFix, [this.rerun("copilot", [repo], false)]);
-        const gh = this.gh();
-        const support = await ghSupport(gh);
-        if (support.kind !== "ok")
-            return fail(this.ctx, EXIT.failure, "GH_UNAVAILABLE", support.kind === "missing" ? T.ghMissingWhat : T.ghOldWhat(support.version), T.ghOldWhy, T.ghUpgradeFix, [this.cmd(T.accountCommands.check(repo))]);
-        const auth = await adminAccount(gh, repo);
-        if (auth === null)
-            return fail(this.ctx, EXIT.failure, "GH_NO_ADMIN_ACCOUNT", T.ghNoAdminWhat(repo), T.ghNoAdminWhy, T.ghNoAdminFix, [this.cmd(T.accountCommands.check(repo))]);
-        const c = got.setup.copilot;
-        // A connection that isn't waiting or working can't be read by Copilot, whatever is set up on GitHub's side: say why.
-        const live = conn.state === "waiting" || conn.state === "working";
-        if (!live)
-            say(this.ctx, this.stateText(conn, this.ctx.now().getTime()).flatMap(line));
-        // Each read is true, false or unknown. An unknown read says `Couldn't check`, never "is not there", and the exit is 1.
-        const configured = await copilotMcpConfiguration(gh, auth, repo);
-        const hasBlock = configured === "unknown" ? null : configured !== null && sameJson(pick(configured, ["mcpServers", "vibecommit"]), pick(c.configBlock, ["mcpServers", "vibecommit"]));
-        const secret = await secretPresent(gh, auth, repo, c.secretName);
-        const skill = await skillInstalled(gh, auth, repo, c.skill);
-        const lines = [
-            ...line(hasBlock === null ? T.checkBlockUnknown : hasBlock ? T.checkFound : T.checkMissing),
-            ...line(secret === true ? T.secretPresent(c.secretName) : secret === false ? T.checkSecretMissing(c.secretName) : T.checkSecretUnknown(c.secretName)),
-            ...line(skill === null ? T.checkSkillUnknown : skill ? T.skillPresent : T.skillMissing),
-        ];
-        say(this.ctx, lines);
-        const ok = live && hasBlock === true && secret === true && skill === true;
-        if (hasBlock === false)
-            say(this.ctx, ["", ...wrap(T.blockLead(terminalSafe(c.settingsPage)), 2), ...JSON.stringify(c.configBlock, null, 2).split("\n").map((l) => `    ${terminalSafe(l)}`)]);
-        return ok ? EXIT.ok : EXIT.failure;
-    }
-    // ── disconnect ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-    /**
-     * No usable answer to a disconnect: it may have been done. The same command is not printed, and nothing says it is safe to run again:
-     * with another connection listing the repository, a second run could change that one. The list says what is left.
-     */
-    lostChange(answer, rerun) {
-        if (answer.kind !== "unreachable" && answer.kind !== "failed")
-            return noAnswer(this.ctx, answer, rerun, true);
-        return fail(this.ctx, EXIT.failure, answer.kind === "unreachable" ? "RECORD_SERVICE_UNREACHABLE" : "RECORD_SERVICE_ERROR", answer.kind === "unreachable" ? T.lostUnreachableWhat : T.lostFailedWhat, T.lostWhy, T.seeWhatIsLeft, [this.cmd(T.accountCommands.list)]);
-    }
-    async disconnect(bot, repo) {
-        const rerun = this.cmd(T.accountCommands.disconnect(bot, repo));
-        const got = await this.connections(rerun);
-        if (typeof got === "number")
-            return got;
-        const every = got.conns.filter((c) => c.bot === bot);
-        // A CodeRabbit connection whose token ran out is still there to be ended and cleaned up.
-        const mine = bot === "coderabbit" ? every : every.filter((c) => c.state !== "ended");
-        // The connections that list `--repo`. After a repository moves between two GitHub accounts two can, and which is meant can't be told, so neither is changed.
-        const meant = mine.filter((c) => c.repositories.some((r) => repo !== null && r.repository.toLowerCase() === repo.toLowerCase()));
-        if (bot === "coderabbit" && repo !== null && meant.length > 1) {
-            return fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.severalWhat(repo), T.severalWhy(meant.map((c) => `${terminalSafe(c.githubAccount)} (connection ${c.id})`).join(", "), URLS.codeRabbitIntegration));
-        }
-        const conn = repo === null ? (every.length === 1 ? mine[0] : undefined) : meant[0];
-        if (conn === undefined) {
-            // Nothing live in THIS organization: nothing is deleted. The secret or the CodeRabbit connection could belong to a live connection of another
-            // VibeCommit organization, which this list can't see. If an earlier run stopped halfway, what to check is the by-hand list.
-            // While this organization has a live connection for the repository's account, the entry in CodeRabbit is that one's: only the Review scope is checked.
-            const inUse = bot === "coderabbit" && repo !== null && every.some((c) => c.state !== "ended" && c.githubAccount.toLowerCase() === repo.split("/")[0].toLowerCase());
-            const byHand = bot === "copilot" ? got.setup.copilot.leftByHand : inUse ? got.setup.coderabbit.leftAfterDisconnect : got.setup.coderabbit.leftByHand;
-            // Ambiguous only without `--repo` and with several connections; with `--repo` the answer is that this one isn't connected, and the by-hand list is for it.
-            const ambiguous = repo === null && every.length > 1;
-            const code = ambiguous
-                ? fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", T.moreThanOneWhat(every.map((c) => terminalSafe(c.githubAccount)).join(", ")), T.moreThanOneWhy)
-                : fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", repo === null ? T.noConnectionWhat : T.notConnectedWhat(repo), null);
-            if (byHand.length > 0 && !ambiguous)
-                say(this.ctx, ["", ...wrap(T.checkByHandLead, 2), ...byHand.flatMap((text, i) => wrap(T.step(i + 1, terminalSafe(text)), 4))]);
-            return code;
-        }
-        const answer = await this.request("/review-connections/disconnect", { connection_id: conn.id, ...(repo === null ? {} : { repository: repo }) });
-        if (answer.kind === "refused") {
-            return answer.error === "not_allowed" || answer.error === "not_found" || answer.error === "repository_not_on_connection"
-                ? fail(this.ctx, EXIT.failure, "INTEGRATION_NOT_CONNECTED", repo === null ? T.noConnectionWhat : T.notConnectedWhat(repo), answer.error === "not_allowed" ? T.notAllowedWhy : null)
-                : this.refused(answer, rerun);
-        }
-        if (answer.kind !== "ok")
-            return this.lostChange(answer, rerun);
-        const status = answer.doc.status;
-        const done = parseConnection(answer.doc.connection);
-        const setup = parseSetup(answer.doc.setup);
-        if (done === null || setup === null || (status !== "disconnected" && status !== "already_ended" && status !== "repository_removed"))
-            return this.lostChange({ kind: "failed" }, rerun);
-        const ended = status === "disconnected" || status === "already_ended";
-        const name = T.botName(bot);
-        say(this.ctx, [
-            "",
-            ...line(status === "repository_removed" ? T.repositoryRemoved(repo ?? "") : status === "already_ended" ? T.alreadyEnded : T.disconnected(name, [...conn.repositories.map((r) => r.repository), ...(conn.hidden === 0 ? [] : [T.hiddenRepositories(conn.hidden)])].join(", "))),
-            ...(bot === "coderabbit" ? line(T.changedAccount(terminalSafe(conn.githubAccount))) : []),
-        ]);
-        const left = [];
-        // GitHub keeps one secret, one block and one skill for a repository, whichever VibeCommit organization connected it. They are this connection's only
-        // when this run ended it and the repository is still here: after a move, or an earlier end, they can be another organization's, so nothing is
-        // deleted and the server's by-hand list says what to check first.
-        if (bot === "copilot" && ended) {
-            const on = conn.repositories[0];
-            const ours = status === "disconnected" && on !== undefined && on.access !== "left_organization" && on.access !== "not_covered";
-            left.push(...(ours ? await this.cleanUpCopilot(on.repository, setup) : setup.copilot.leftByHand));
-        }
-        // Also when it had ended already: what it left in CodeRabbit is still there, and only an entry marked with its id is deleted.
-        if (bot === "coderabbit" && ended)
-            left.push(...(await this.cleanUpCodeRabbit(setup, conn.githubAccount, conn.id)));
-        if (left.length > 0)
-            say(this.ctx, ["", ...wrap(T.leftLead, 2), ...left.flatMap((text, i) => wrap(T.step(i + 1, terminalSafe(text)), 4))]);
-        return EXIT.ok;
-    }
-    /** After the token has ended: the secret and the skill section, with what could not be done left in the list. */
-    async cleanUpCopilot(repo, setup) {
-        const gh = this.gh();
-        const auth = (await ghSupport(gh)).kind === "ok" ? await adminAccount(gh, repo) : null;
-        // The command chooses which lines to show: the server's `left_after_disconnect` is static text that says the same to everyone, including a person
-        // who never pasted a block or had a pull request to merge, so it is not printed here. Each line is said only when it can be true.
-        if (auth === null)
-            return [T.cleanUpByHand(setup.copilot.secretName), T.cleanUpPastedBlockMaybe];
-        const configured = await copilotMcpConfiguration(gh, auth, repo);
-        // The block stays on the list unless GitHub says there is none: that setting can't always be read.
-        const left = configured === "unknown" ? [T.cleanUpPastedBlockMaybe] : configured === null || pick(configured, ["mcpServers", "vibecommit"]) === undefined ? [] : [T.cleanUpPastedBlock];
-        if (await deleteSecret(gh, auth, repo, setup.copilot.secretName))
-            say(this.ctx, line(T.secretDeleted(setup.copilot.secretName)));
-        // A delete that failed because there is no secret leaves nothing to do; one that can't be told stays on the list.
-        else if ((await secretPresent(gh, auth, repo, setup.copilot.secretName)) !== false)
-            left.unshift(T.cleanUpSecretByHand(setup.copilot.secretName));
-        const skill = await changeSkill(gh, auth, repo, setup.copilot.skill, "remove");
-        if (skill.kind === "opened") {
-            say(this.ctx, line(T.skillRemovalOpened(skill.url)));
-            left.unshift(T.cleanUpMergeRemoval(skill.url));
-        }
-        else if (skill.kind === "failed" || skill.kind === "markers" || skill.kind === "branch-busy")
-            left.unshift(skill.kind === "markers" ? T.skillMarkersWhy(setup.copilot.skill.path) : skill.kind === "branch-busy" ? T.skillBranchBusyAfterDisconnect(SKILL_BRANCH) : T.cleanUpSkillByHand);
-        else if (skill.kind === "open" || skill.kind === "open-other-way")
-            left.unshift(T.cleanUpOpenSkillPr(skill.url));
-        else {
-            // Nothing to remove from the default branch. The pull request that adds the skill may still be open, and merging it later would put it back.
-            const open = await openSkillPullRequest(gh, auth, repo);
-            if (open !== null && open !== "unknown")
-                left.unshift(T.cleanUpOpenSkillPr(open.url));
-        }
-        return left;
-    }
-    /** The CodeRabbit connection goes too, when the key is set; the Review scope is the person's either way. */
-    async cleanUpCodeRabbit(setup, githubAccount, connectionId) {
-        const key = this.ctx.env.CODERABBIT_API_KEY;
-        const base = codeRabbitBase(this.ctx.env);
-        const left = [...setup.coderabbit.leftAfterDisconnect];
-        // Without the key, or when the connection couldn't be deleted: what to do by hand, not "run the command again" (nothing runs again for this).
-        if (typeof key !== "string" || key === "")
-            return [...setup.coderabbit.leftByHand];
-        const cr = codeRabbit(this.deps.fetch, base, key, setup);
-        const account = githubAccount.toLowerCase();
-        // Our token has ended already. The connection in CodeRabbit is deleted only when the key is confirmed to be for this account AND the connection is
-        // marked as this one (its account and our connection's id). Otherwise nothing is deleted there, and the person is given the by-hand list.
-        const me = await cr.me();
-        if ((me.kind === "ok" ? accountOf(me.value) : null) !== account)
-            return [T.disconnectKeyAccount(terminalSafe(githubAccount)), ...setup.coderabbit.leftByHand];
-        const listed = await cr.find();
-        if (listed.kind !== "ok")
-            return [...setup.coderabbit.leftByHand];
-        if (listed.value.length === 0)
-            return left;
-        const ours = listed.value.filter((f) => f.mark !== null && f.mark.account === account && f.mark.connectionId === connectionId.toLowerCase());
-        if (ours.length === 0) {
-            const marks = listed.value.flatMap((f) => (f.mark === null ? [] : [f.mark]));
-            const elsewhere = [...new Set(marks.filter((m) => m.account !== account).map((m) => m.account))].map((a) => terminalSafe(a)).join(", ");
-            const earlier = [...new Set(marks.filter((m) => m.account === account).map((m) => m.connectionId))].join(", ");
-            const unmarked = listed.value.some((f) => f.mark === null);
-            const others = elsewhere === "" ? [] : [T.disconnectMarkedElsewhere(elsewhere)];
-            // This account's under another id: only on the condition, and without the server's lines, which say to delete it.
-            if (earlier !== "")
-                return [T.disconnectEarlier(earlier, URLS.codeRabbitIntegration), ...others, ...(unmarked ? [T.disconnectNotMarkedAlso] : [])];
-            // Made by hand: the by-hand list, which holds the Review scope step, with the one to leave named first. Another account's alone: left, with
-            // only the Review scope step.
-            if (unmarked)
-                return [...others, others.length > 0 ? T.disconnectNotMarkedAlso : T.disconnectNotMarked, ...setup.coderabbit.leftByHand];
-            return [...others, ...left];
-        }
-        // Two that carry this connection's id: which is right can't be told, so neither is deleted.
-        const removed = ours.length === 1 ? await cr.remove(ours[0].id) : null;
-        if (removed?.kind === "ok") {
-            say(this.ctx, line(T.coderabbitDeleted));
-            return left;
-        }
-        return [...setup.coderabbit.leftByHand];
-    }
-}
-/** A value at a path of keys, or undefined. */
-function pick(v, path) {
-    let at = v;
-    for (const key of path) {
-        if (at === null || typeof at !== "object")
-            return undefined;
-        at = at[key];
-    }
-    return at;
-}
-/** Equal as JSON, whatever the key order or spacing of the pasted block. */
-function sameJson(a, b) {
-    if (a === undefined || b === undefined)
-        return false;
-    if (Array.isArray(a) || Array.isArray(b))
-        return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => sameJson(x, b[i]));
-    if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
-        const [ka, kb] = [Object.keys(a), Object.keys(b)];
-        return ka.length === kb.length && ka.every((k) => k in b && sameJson(a[k], b[k]));
-    }
-    return a === b;
-}
-//# sourceMappingURL=integrations.js.map
+import{relativeAge as bt,shortDate as K}from"../copy/index.js";import{INTEGRATIONS as t}from"../copy/integrations.js";import{URLS as F}from"../copy/strings.js";
+import{EXIT as E}from"../exit.js";import{channelCommand as kt,readSignInCommandFor as yt}from"../install.js";import{terminalSafe as m}from"../printable.js";import{
+paint as mt,wrap as x}from"../term.js";import{canAsk as gt}from"../terminal.js";import{renderVerbHelp as wt}from"../verb_help.js";import{shownToken as nt}from"../args.js";
+import{accountOf as it,codeRabbit as q,codeRabbitBase as st,pickConnection as ot}from"../integrations/coderabbit.js";import{adminAccount as z,changeSkill as at,
+copilotMcpConfiguration as ct,deleteSecret as rt,ghRunner as At,ghSupport as V,openSkillPullRequest as Nt,secretPresent as Y,SKILL_BRANCH as lt,setSecret as Ct,
+skillInstalled as Rt}from"../integrations/gh.js";import{parseConnection as dt,parseConnections as _t,parseSetup as Z}from"../integrations/setup.js";import{failAccount as Et,
+noAnswer as Wt,requestAccount as Ot,saysYes as xt}from"./account_request.js";import{writeLines as ut}from"./context.js";const Tt=[400,409,429,503];const It=/^vcrb_[A-Za-z0-9_-]{43}$/;
+const Ft=/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;const ht=10;const Bt=new Set(["connect","check","disconnect","copilot","coderabbit","list"]);
+const vt=/^--?[a-z][a-z-]{0,20}$/;const M=u=>u===401||u===403;function ft(u){return Bt.has(u)||vt.test(u)?m(nt(u)):null}function J(u){return u.split("/").length===
+2?m(nt(u)):null}function Dt(u){const e=[];const n=[];let i=false;for(let r=0;r<u.length;r+=1){const l=u[r];if(l==="--renew")i=true;else if(l==="--repo")e.push(u[r+=
+1]??"");else if(l.startsWith("--repo="))e.push(l.slice("--repo=".length));else if(!l.startsWith("-"))n.push(l)}const s=e.find(r=>!Ft.test(r));if(s!==void 0)return{
+what:t.badRepoWhat(J(s)),why:null};const[c,a,...o]=n;if(o.length>0)return{what:t.usageWhat(ft(o[0])),why:t.usageWhy};if(c===void 0)return e.length>0||i?{what:t.
+usageWhat(e[0]!==void 0?J(e[0]):"--renew"),why:t.usageWhy}:{verb:"list"};if(c!=="connect"&&c!=="check"&&c!=="disconnect")return{what:t.usageWhat(ft(c)),why:t.usageWhy};
+if(a!=="copilot"&&a!=="coderabbit")return{what:t.needsBotWhat,why:null};if(i&&c!=="connect")return{what:t.flagNotHereWhat("--renew"),why:t.flagNotHereWhy("--ren\
+ew","connect")};if(c==="check")return a!=="copilot"?{what:t.checkCopilotOnlyWhat,why:null}:e.length!==1?{what:t.needsRepoWhat,why:null}:{verb:c,repo:e[0]};if(c===
+"connect"){if(e.length===0)return{what:t.needsRepoWhat,why:null};if(a==="copilot"&&e.length!==1)return{what:t.copilotOneRepoWhat,why:null};if(new Set(e).size>ht)
+return{what:t.tooManyReposWhat(ht),why:null};return{verb:c,bot:a,repos:[...new Set(e)],renew:i}}if(a==="copilot"&&e.length!==1)return{what:t.needsRepoWhat,why:null};
+if(e.length>1)return{what:t.usageWhat(J(e[1])),why:t.usageWhy};return{verb:c,bot:a,repo:e[0]??null}}async function Xt(u,e,n){if(e.includes("--help")||e.includes(
+"-h")){const c="integrations";ut(u.stdout,wt(c));return E.ok}const i=Dt(e.filter(c=>c!=="--no-color"));if("what"in i)return T(u,E.usage,"UNRECOGNIZED_ARGUMENT",
+i.what,i.why,t.usageFix,[t.helpCommand]);const s=new St(u,n);switch(i.verb){case"list":return await s.list();case"connect":return i.bot==="copilot"?await s.connectCopilot(
+i.repos[0],i.renew):await s.connectCodeRabbit(i.repos,i.renew);case"check":return await s.check(i.repo);case"disconnect":return await s.disconnect(i.bot,i.repo)}}
+function S(u,e,n,i){return Wt(u,e,n,i,yt(u.env,u.selfPath))}function T(u,e,n,i,s,c,a=[]){return Et(u,e,n,i,s,c,a)}const C=(u,e)=>ut(u.stdout,e);const A=u=>x(m(u),
+2);class St{ctx;deps;constructor(e,n){this.ctx=e;this.deps=n}existing=false;failing(e,n,i,s,c=[]){return T(this.ctx,E.failure,e,n,i===null||!this.existing?i:i.replaceAll(
+"Nothing was connected.","Nothing was changed."),s,c)}gh=()=>this.deps.gh??At(this.ctx.env);cmd=e=>kt(this.ctx.env,this.ctx.selfPath,e);request(e,n){return Ot(this.
+ctx,this.deps,e,n,Tt)}refused(e,n,i=n){const{error:s,doc:c}=e;const a=typeof c.repository==="string"?m(c.repository):"";const o=typeof c.reason==="string"?c.reason:
+"";switch(s){case"not_github_admin":return this.failing("INTEGRATION_NOT_ADMIN",t.notAdminWhat(a),t.notAdminWhy);case"repository_not_ready":return this.failing(
+"INTEGRATION_REPO_NOT_READY",t.notReadyWhat(a),t.notReadyWhy[o]??null);case"repositories_in_different_accounts":return this.failing("INTEGRATION_ACCOUNTS_DIFFER",
+t.differentAccountsWhat,t.notAdminWhy);case"rate_limited":return this.failing("RECORD_SERVICE_ERROR",t.rateLimitedWhat,t.rateLimitedWhy,t.againFix,[n]);case"git\
+hub_unavailable":return this.failing("INTEGRATION_GITHUB_DOWN",t.githubUnavailableWhat,null,t.againFix,[n]);default:return S(this.ctx,{kind:"failed"},i,true)}}async connections(e,n=null){
+const i=await this.request("/review-connections/list",n===null?{}:{repository:n});if(i.kind==="refused")return this.refused(i,e);if(i.kind!=="ok")return S(this.
+ctx,i,e,false);const s=_t(i.doc);const c=Z(i.doc.setup);return s===null||c===null?S(this.ctx,{kind:"failed"},e,false):{conns:s,setup:c}}async list(){const e=await this.
+connections(t.accountCommands.list);if(typeof e==="number")return e;if(e.conns.length===0){C(this.ctx,A(t.none));return E.ok}const n=this.ctx.now().getTime();for(const i of e.
+conns)C(this.ctx,["",...this.describe(i,n)]);return E.ok}describe(e,n){const i=t.botName(e.bot);const s=[`  ${mt(this.ctx.colour,"strong",i)}  ${m(e.githubAccount)}`,
+...x(t.repositoriesLine(e.repositories.map(c=>m(c.repository)).join(", "),e.hidden),4)];s.push(...this.stateText(e,n).flatMap(c=>x(c,4)));if(e.state!=="ended"&&
+e.accessEndsAtMs!==null)s.push(...x(t.accessEnds(K(e.accessEndsAtMs,n)),4));return s}stateText(e,n){const i=a=>t.why[a]??t.whyFallback;const s=e.repositories.filter(
+a=>a.access!=="ok");if(e.state==="stopped"){if(s.length>0)return s.map(a=>t.stopped(m(a.repository),i(a.access)));return[e.hidden>0?t.stoppedHidden(e.hidden):t.
+stopped(m(e.repositories[0]?.repository??""),t.whyFallback)]}const c=e.state==="waiting"?t.waiting(e.createdAtMs===null?"":K(e.createdAtMs,n)):e.state==="workin\
+g"?t.working(e.lastRead?.pullRequest!=null?t.readPullRequest(e.lastRead.pullRequest):t.readConversation,e.lastRead===null?"":bt(e.lastRead.atMs,n)):t.ended(e.endedAtMs===
+null?"":K(e.endedAtMs,n));return[c,...s.map(a=>t.unreadable(m(a.repository),i(a.access)))]}async notice(e,n,i=[]){const s=n.join(", ");C(this.ctx,["",...A(e==="\
+copilot"?t.noticeCopilot(s):t.noticeCodeRabbit(s)),...i.flatMap(c=>["",...A(c)])]);if(!gt(this.ctx))return true;if(await xt(this.ctx,t.question))return true;C(this.
+ctx,["",...A(t.declined)]);return false}rerun(e,n,i){return this.cmd(t.accountCommands.connect(e,n,i?" --renew":""))}async connectCall(e,n,i){const s=this.rerun(
+e,n,i);const c=this.rerun(e,n,true);const a=await this.request("/review-connections/connect",{bot:e,repositories:n,...e==="coderabbit"?{shared:true}:{},...i?{renew:true}:
+{}});if(a.kind==="refused")return this.refused(a,s,c);if(a.kind!=="ok")return S(this.ctx,a,c,true);const o=dt(a.doc.connection);const r=Z(a.doc.setup);const l=a.
+doc.status;const h=typeof a.doc.token==="string"&&It.test(a.doc.token)?a.doc.token:null;const b=l==="created"||l==="renewed";const p=b||l==="repository_added"||
+l==="already_connected";if(o===null||o.bot!==e||r===null||typeof l!=="string"||!p||b&&h===null)return S(this.ctx,{kind:"failed"},c,true);const N=Array.isArray(a.
+doc.added_repositories)?a.doc.added_repositories.filter(R=>typeof R==="string"):[];return{status:l,conn:o,token:h,added:N,setup:r}}async undo(e){const n=await this.
+request("/review-connections/disconnect",{connection_id:e,reason:"setup_failed"});return n.kind==="ok"}undoCommands(e,n){const i=e.repositories.length>0?e.repositories.
+map(s=>s.repository):n;return i.map(s=>this.cmd(t.accountCommands.disconnect("coderabbit",s)))}notOurs(e,n,i,s,c=[]){const a=e.elsewhere.map(h=>m(h)).join(", ");
+const o=(...h)=>h.filter(b=>b!==null).join(" ");const r=a===""?null:t.coderabbitAlsoElsewhere(a);const l=(h,b,p)=>this.failing("CODERABBIT_FAILED",h,b,c.length>
+0?t.endThenRunFix:p,[...c,i]);if(e.ambiguous)return l(t.coderabbitCannotReplaceWhat(n),o(t.coderabbitTwoWhy,s),t.coderabbitNotOursFix);if(e.unmarked)return l(t.
+coderabbitNotOursWhat(n),o(t.coderabbitNotOursWhy,r,s),t.coderabbitNotOursFix);if(e.earlier.length>0)return l(t.coderabbitCannotReplaceWhat(n),o(t.coderabbitEarlierWhy(
+e.earlier.join(", "),F.codeRabbitIntegration),r,s),t.coderabbitEarlierFix);return this.failing("CODERABBIT_FAILED",t.coderabbitNotOursElsewhereWhat(n,a),o(t.coderabbitNotOursElsewhereWhy,
+s),c.length>0?t.endFix:void 0,c)}stepFailed(e,n,i,s,c=null,a=false,o=null,r=null){const l=typeof o==="string"?[o]:o??[];const h=n==="created"&&!i&&r===null&&l.length>
+0;const b=n==="created"?i?t.stepFailedUndone:r!==null?t.stepFailedSecretLeft(r):h?t.notUndone:null:n==="renewed"?a?t.tokenPlaced:t.stepFailedRenew:null;return this.
+failing("INTEGRATION_STEP_FAILED",t.stepFailedWhat(e),[b,c].filter(p=>p!==null).join(" ")||null,h?t.endThenRunFix:t.stepFailedFix,h?[...l,s]:[s])}async connectCopilot(e,n){
+this.existing=n;const i=await this.connections(this.rerun("copilot",[e],n));if(typeof i==="number")return i;const s=this.gh();const c=await V(s);if(c.kind!=="ok"){
+return c.kind==="missing"?this.failing("GH_UNAVAILABLE",t.ghMissingWhat,t.ghOldWhy,t.ghUpgradeFix,[this.rerun("copilot",[e],n)]):this.failing("GH_UNAVAILABLE",t.
+ghOldWhat(c.version),t.ghOldWhy,t.ghUpgradeFix,[this.rerun("copilot",[e],n)])}const a=await z(s,e);if(a===null)return this.failing("GH_NO_ADMIN_ACCOUNT",t.ghNoAdminWhat(
+e),t.ghNoAdminWhy,t.ghNoAdminFix,[this.rerun("copilot",[e],n)]);if(!await this.notice("copilot",[e]))return E.ok;let o=await this.connectCall("copilot",[e],n);if(typeof o===
+"number")return o;let r=o.setup.copilot.secretName;let l=false;if(o.token===null){const R=await Y(s,a,e,r);if(R===false){const g=await this.connectCall("copilot",
+[e],true);if(typeof g==="number")return g;o=g;r=o.setup.copilot.secretName}else if(R===null){return this.failing("INTEGRATION_STEP_FAILED",t.stepFailedWhat(t.stepCheckSecret),
+t.checkSecretUnknown(r),t.stepFailedFix,[this.rerun("copilot",[e],n)])}else{C(this.ctx,A(t.secretPresent(r)))}}const h=this.rerun("copilot",[e],o.status==="rene\
+wed");const b=o.token;if(b!==null){l=await Ct(s,a,e,r,`${o.setup.copilot.authorizationScheme} ${b}`);if(!l)return this.stepFailed(t.stepSecret,o.status,o.status===
+"created"&&await this.undo(o.conn.id),h,null,false,this.cmd(t.accountCommands.disconnect("copilot",e)));C(this.ctx,A(t.secretSet(r)))}const p=await at(s,a,e,o.setup.
+copilot.skill,"add");if(p.kind==="failed"||p.kind==="markers"||p.kind==="branch-busy"||p.kind==="open-other-way"){const R=p.kind==="markers"?t.skillMarkersWhy(o.
+setup.copilot.skill.path):p.kind==="branch-busy"?t.skillBranchBusyWhy(lt):p.kind==="open-other-way"?t.skillOtherWayWhy(p.url):null;const g=o.status==="created"&&
+await this.undo(o.conn.id);const f=g&&l&&!await rt(s,a,e,r)?r:null;const W=g&&f===null;const k=o.status==="renewed"&&l;return this.stepFailed(t.stepSkill,o.status,
+W,k?this.rerun("copilot",[e],false):h,R,k,this.cmd(t.accountCommands.disconnect("copilot",e)),f)}C(this.ctx,A(p.kind==="opened"?t.skillOpened(p.url):p.kind==="o\
+pen"?t.skillWaiting(p.url):t.skillPresent));const N=o.setup.copilot;C(this.ctx,["",...A(o.status==="created"?t.connected(t.botName("copilot"),e):o.status==="ren\
+ewed"?t.renewed(t.botName("copilot")):t.alreadyConnected(t.botName("copilot"))),"",...x(t.blockLead(m(N.settingsPage)),2),...JSON.stringify(N.configBlock,null,2).
+split("\n").map(R=>`    ${m(R)}`),...this.steps(N.stepsForPerson)]);return E.ok}async connectCodeRabbit(e,n){const i=this.ctx.env.CODERABBIT_API_KEY;const s=typeof i===
+"string"&&i!=="";const c=st(this.ctx.env);const a=this.rerun("coderabbit",e,n);const o=e[0].split("/")[0].toLowerCase();const r=m(e[0].split("/")[0]);if(e.some(
+w=>w.split("/")[0].toLowerCase()!==o))return this.failing("INTEGRATION_ACCOUNTS_DIFFER",t.differentAccountsWhat,t.notAdminWhy);const l=await this.connections(a);
+if(typeof l==="number")return l;const h=l.conns.filter(w=>w.bot==="coderabbit"&&w.githubAccount.toLowerCase()===o);const b=h.find(w=>w.state!=="ended")??h[0];this.
+existing=n||b!==void 0;const p=this.ctx.now().getTime()+14*24*60*60*1e3;const N=b===void 0||b.state==="ended"||n||b.accessEndsAtMs!==null&&b.accessEndsAtMs<=p;if(N&&
+!s)return this.failing("CODERABBIT_KEY_NEEDED",t.keyNeededWhat,t.keyNeededWhy);let R={kind:"create"};let g=[];let f=false;let W=false;let k=null;if(s){const w=q(
+this.deps.fetch,c,i,l.setup);const y=await w.me();const O=y.kind==="ok"?it(y.value):null;if(O!==o){if(N){const _=y.kind==="refused"&&M(y.status)?t.coderabbitDenied(
+y.status,F.codeRabbitIntegration,true):`${O===null?t.keyAccountWhyUnknown:t.keyAccountWhyOther(m(O),r)} ${t.keyAccountHow}`;return this.failing("CODERABBIT_KEY_\
+ACCOUNT",t.keyAccountWhat(r),_,t.keyAccountFix(r),[a])}}else{W=true;const _=await w.find();if(_.kind!=="ok")k=_;if(_.kind==="ok"){f=true;g=_.value;R=ot(_.value,
+o,b?.id??null);if(R.kind==="blocked"&&N)return this.notOurs(R,r,a,null)}else if(N){const I=_.kind==="no-answer"?t.coderabbitBeforeNoAnswer:M(_.status)?t.coderabbitDenied(
+_.status,F.codeRabbitIntegration,false):t.coderabbitBeforeRefused(_.status);return this.failing("CODERABBIT_FAILED",t.coderabbitFailedWhat,I,t.stepFailedFix,[a])}}}
+const H=[...new Set([...b?.repositories.map(w=>w.repository)??[],...e])];if(!await this.notice("coderabbit",H,l.setup.coderabbit.sharedNotice))return E.ok;const d=await this.
+connectCall("coderabbit",e,n);if(typeof d==="number")return d;const P=e.join(", ");const U=this.undoCommands(d.conn,e);const tt=f&&d.conn.githubAccount.toLowerCase()!==
+o;const v=f?ot(g,o,d.conn.id):R;const pt=d.token!==null&&f&&v.kind==="blocked";const j=d.token!==null&&s&&!f;const et=d.token!==null&&(d.setup.coderabbit.serverName!==
+l.setup.coderabbit.serverName||d.setup.mcpUrl!==l.setup.mcpUrl);if(tt||et||pt||j){const w=d.status==="created";const y=w?await this.undo(d.conn.id):false;const O=w&&
+!y;const _=w?y?t.stepFailedUndone:t.notUndone:d.status==="renewed"?t.stepFailedRenew:null;const I=(...B)=>B.filter($=>$!==null).join(" ");const L=this.rerun("co\
+derabbit",e,n||d.status==="renewed");if(tt){const B=m(d.conn.githubAccount.toLowerCase());return this.failing("CODERABBIT_KEY_ACCOUNT",t.keyAccountWhat(B),I(t.keyMovedWhy(
+r,B),_),O?t.endFix:void 0,O?U:[])}const D=O?[...U,L]:[L];if(et)return this.failing("INTEGRATION_STEP_FAILED",t.stepFailedWhat(t.stepCodeRabbit),I(t.serverChangedWhy,
+_),O?t.endThenRunFix:t.stepFailedFix,D);if(j&&k!==null){const B=k.kind==="no-answer"?t.coderabbitNoAnswerRenew:t.coderabbitRefusedWhy(k.status);const $=k.kind===
+"refused"&&M(k.status)?t.coderabbitDeniedTodo(k.status,F.codeRabbitIntegration,false):null;return this.failing("CODERABBIT_FAILED",t.coderabbitFailedWhat,I(B,_,
+$),O?t.endThenRunFix:t.stepFailedFix,D)}if(j)return this.failing("CODERABBIT_KEY_ACCOUNT",t.keyAccountWhat(r),I(t.keyAccountWhyUnknown,t.keyAccountHow,_),O?t.endThenRunFix:
+t.keyAccountFix(r),D);return this.notOurs(v,r,L,_,O?U:[])}if(d.token!==null){if(!s)return this.stepFailed(t.stepCodeRabbit,d.status,d.status==="created"&&await this.
+undo(d.conn.id),this.rerun("coderabbit",e,d.status==="renewed"),t.keyNeededHow,false,U);const w=q(this.deps.fetch,c,i,d.setup);const y=await w.save(d.token,v.kind===
+"replace"?{id:v.id,updatedAt:v.updatedAt}:null,{account:o,connectionId:d.conn.id});if(y.kind!=="ok"){const O=d.status==="created";const _=O?await this.undo(d.conn.
+id):false;const I=O&&!_;const L=[y.kind==="no-answer"?O?t.coderabbitNoAnswerNew:t.coderabbitNoAnswerRenew:t.coderabbitRefusedWhy(y.status),O?_?t.stepFailedUndone:
+t.notUndone:d.status==="renewed"?t.stepFailedRenew:null,y.kind==="refused"&&M(y.status)?t.coderabbitDeniedTodo(y.status,F.codeRabbitIntegration,false):null];const D=this.
+rerun("coderabbit",e,d.status==="renewed");return this.failing("CODERABBIT_FAILED",t.coderabbitFailedWhat,L.filter(B=>B!==null).join(" "),I?t.endThenRunFix:t.stepFailedFix,
+I?[...U,D]:[D])}C(this.ctx,A(y.value==="created"?t.coderabbitCreated:t.coderabbitUpdated))}const G=t.botName("coderabbit");C(this.ctx,["",...A(d.status==="creat\
+ed"?t.connected(G,P):d.status==="renewed"?t.renewed(G):d.status==="repository_added"?t.repositoryAdded(d.added.join(", ")):t.alreadyConnected(G)),...d.status===
+"created"||d.status==="already_connected"?this.steps(d.setup.coderabbit.stepsForPerson):[],...d.status==="repository_added"||d.status==="renewed"?d.added.flatMap(
+w=>["",...A(t.addedScopeStep(w))]):[]]);if((d.status==="already_connected"||d.status==="repository_added")&&d.token===null){const w=this.rerun("coderabbit",e,true);
+if(!f){const y=W?t.coderabbitNotCheckedList:s?t.coderabbitNotCheckedKey(r):t.coderabbitNotChecked;C(this.ctx,["",...A(y),`    ${m(w)}`])}else if(!g.some(y=>y.mark!==
+null&&y.mark.account===o&&y.mark.connectionId===d.conn.id.toLowerCase())){const y=v.kind==="blocked"?v:null;if(y?.unmarked)C(this.ctx,["",...A(t.coderabbitCannotTell)]);else if(y===
+null)return this.failing("CODERABBIT_FAILED",t.coderabbitMissingWhat,d.status==="repository_added"?t.coderabbitMissingWhyAdded:t.coderabbitMissingWhy,t.stepFailedFix,
+[w]);else if(y.earlier.length>0)return this.failing("CODERABBIT_FAILED",t.coderabbitMissingWhat,t.coderabbitEarlierWhy(y.earlier.join(", "),F.codeRabbitIntegration),
+t.coderabbitEarlierFix,[w]);else C(this.ctx,["",...A(t.coderabbitNoneForOwner(r,y.elsewhere.map(O=>m(O)).join(", "),F.codeRabbitIntegration))])}}return E.ok}steps(e){
+return e.length===0?[]:["",...x(t.stepsLead,2),...e.flatMap((n,i)=>x(t.step(i+1,m(n)),4))]}async check(e){const n=await this.connections(this.cmd(t.accountCommands.
+check(e)),e);if(typeof n==="number")return n;const i=n.conns.find(g=>g.bot==="copilot"&&g.repositories.some(f=>f.repository.toLowerCase()===e.toLowerCase()));if(i===
+void 0)return T(this.ctx,E.failure,"INTEGRATION_NOT_CONNECTED",t.notConnectedWhat(e),null,t.againFix,[this.rerun("copilot",[e],false)]);const s=this.gh();const c=await V(
+s);if(c.kind!=="ok")return T(this.ctx,E.failure,"GH_UNAVAILABLE",c.kind==="missing"?t.ghMissingWhat:t.ghOldWhat(c.version),t.ghOldWhy,t.ghUpgradeFix,[this.cmd(t.
+accountCommands.check(e))]);const a=await z(s,e);if(a===null)return T(this.ctx,E.failure,"GH_NO_ADMIN_ACCOUNT",t.ghNoAdminWhat(e),t.ghNoAdminWhy,t.ghNoAdminFix,
+[this.cmd(t.accountCommands.check(e))]);const o=n.setup.copilot;const r=i.state==="waiting"||i.state==="working";if(!r)C(this.ctx,this.stateText(i,this.ctx.now().
+getTime()).flatMap(A));const l=await ct(s,a,e);const h=l==="unknown"?null:l!==null&&Q(X(l,["mcpServers","vibecommit"]),X(o.configBlock,["mcpServers","vibecommit"]));
+const b=await Y(s,a,e,o.secretName);const p=await Rt(s,a,e,o.skill);const N=[...A(h===null?t.checkBlockUnknown:h?t.checkFound:t.checkMissing),...A(b===true?t.secretPresent(
+o.secretName):b===false?t.checkSecretMissing(o.secretName):t.checkSecretUnknown(o.secretName)),...A(p===null?t.checkSkillUnknown:p?t.skillPresent:t.skillMissing)];
+C(this.ctx,N);const R=r&&h===true&&b===true&&p===true;if(h===false)C(this.ctx,["",...x(t.blockLead(m(o.settingsPage)),2),...JSON.stringify(o.configBlock,null,2).
+split("\n").map(g=>`    ${m(g)}`)]);return R?E.ok:E.failure}lostChange(e,n){if(e.kind!=="unreachable"&&e.kind!=="failed")return S(this.ctx,e,n,true);return T(this.
+ctx,E.failure,e.kind==="unreachable"?"RECORD_SERVICE_UNREACHABLE":"RECORD_SERVICE_ERROR",e.kind==="unreachable"?t.lostUnreachableWhat:t.lostFailedWhat,t.lostWhy,
+t.seeWhatIsLeft,[this.cmd(t.accountCommands.list)])}async disconnect(e,n){const i=this.cmd(t.accountCommands.disconnect(e,n));const s=await this.connections(i);
+if(typeof s==="number")return s;const c=s.conns.filter(f=>f.bot===e);const a=e==="coderabbit"?c:c.filter(f=>f.state!=="ended");const o=a.filter(f=>f.repositories.
+some(W=>n!==null&&W.repository.toLowerCase()===n.toLowerCase()));if(e==="coderabbit"&&n!==null&&o.length>1){return T(this.ctx,E.failure,"INTEGRATION_NOT_CONNECT\
+ED",t.severalWhat(n),t.severalWhy(o.map(f=>`${m(f.githubAccount)} (connection ${f.id})`).join(", "),F.codeRabbitIntegration))}const r=n===null?c.length===1?a[0]:
+void 0:o[0];if(r===void 0){const f=e==="coderabbit"&&n!==null&&c.some(d=>d.state!=="ended"&&d.githubAccount.toLowerCase()===n.split("/")[0].toLowerCase());const W=e===
+"copilot"?s.setup.copilot.leftByHand:f?s.setup.coderabbit.leftAfterDisconnect:s.setup.coderabbit.leftByHand;const k=n===null&&c.length>1;const H=k?T(this.ctx,E.
+failure,"INTEGRATION_NOT_CONNECTED",t.moreThanOneWhat(c.map(d=>m(d.githubAccount)).join(", ")),t.moreThanOneWhy):T(this.ctx,E.failure,"INTEGRATION_NOT_CONNECTED",
+n===null?t.noConnectionWhat:t.notConnectedWhat(n),null);if(W.length>0&&!k)C(this.ctx,["",...x(t.checkByHandLead,2),...W.flatMap((d,P)=>x(t.step(P+1,m(d)),4))]);
+return H}const l=await this.request("/review-connections/disconnect",{connection_id:r.id,...n===null?{}:{repository:n}});if(l.kind==="refused"){return l.error===
+"not_allowed"||l.error==="not_found"||l.error==="repository_not_on_connection"?T(this.ctx,E.failure,"INTEGRATION_NOT_CONNECTED",n===null?t.noConnectionWhat:t.notConnectedWhat(
+n),l.error==="not_allowed"?t.notAllowedWhy:null):this.refused(l,i)}if(l.kind!=="ok")return this.lostChange(l,i);const h=l.doc.status;const b=dt(l.doc.connection);
+const p=Z(l.doc.setup);if(b===null||p===null||h!=="disconnected"&&h!=="already_ended"&&h!=="repository_removed")return this.lostChange({kind:"failed"},i);const N=h===
+"disconnected"||h==="already_ended";const R=t.botName(e);C(this.ctx,["",...A(h==="repository_removed"?t.repositoryRemoved(n??""):h==="already_ended"?t.alreadyEnded:
+t.disconnected(R,[...r.repositories.map(f=>f.repository),...r.hidden===0?[]:[t.hiddenRepositories(r.hidden)]].join(", "))),...e==="coderabbit"?A(t.changedAccount(
+m(r.githubAccount))):[]]);const g=[];if(e==="copilot"&&N){const f=r.repositories[0];const W=h==="disconnected"&&f!==void 0&&f.access!=="left_organization"&&f.access!==
+"not_covered";g.push(...W?await this.cleanUpCopilot(f.repository,p):p.copilot.leftByHand)}if(e==="coderabbit"&&N)g.push(...await this.cleanUpCodeRabbit(p,r.githubAccount,
+r.id));if(g.length>0)C(this.ctx,["",...x(t.leftLead,2),...g.flatMap((f,W)=>x(t.step(W+1,m(f)),4))]);return E.ok}async cleanUpCopilot(e,n){const i=this.gh();const s=(await V(
+i)).kind==="ok"?await z(i,e):null;if(s===null)return[t.cleanUpByHand(n.copilot.secretName),t.cleanUpPastedBlockMaybe];const c=await ct(i,s,e);const a=c==="unkno\
+wn"?[t.cleanUpPastedBlockMaybe]:c===null||X(c,["mcpServers","vibecommit"])===void 0?[]:[t.cleanUpPastedBlock];if(await rt(i,s,e,n.copilot.secretName))C(this.ctx,
+A(t.secretDeleted(n.copilot.secretName)));else if(await Y(i,s,e,n.copilot.secretName)!==false)a.unshift(t.cleanUpSecretByHand(n.copilot.secretName));const o=await at(
+i,s,e,n.copilot.skill,"remove");if(o.kind==="opened"){C(this.ctx,A(t.skillRemovalOpened(o.url)));a.unshift(t.cleanUpMergeRemoval(o.url))}else if(o.kind==="faile\
+d"||o.kind==="markers"||o.kind==="branch-busy")a.unshift(o.kind==="markers"?t.skillMarkersWhy(n.copilot.skill.path):o.kind==="branch-busy"?t.skillBranchBusyAfterDisconnect(
+lt):t.cleanUpSkillByHand);else if(o.kind==="open"||o.kind==="open-other-way")a.unshift(t.cleanUpOpenSkillPr(o.url));else{const r=await Nt(i,s,e);if(r!==null&&r!==
+"unknown")a.unshift(t.cleanUpOpenSkillPr(r.url))}return a}async cleanUpCodeRabbit(e,n,i){const s=this.ctx.env.CODERABBIT_API_KEY;const c=st(this.ctx.env);const a=[
+...e.coderabbit.leftAfterDisconnect];if(typeof s!=="string"||s==="")return[...e.coderabbit.leftByHand];const o=q(this.deps.fetch,c,s,e);const r=n.toLowerCase();
+const l=await o.me();if((l.kind==="ok"?it(l.value):null)!==r)return[t.disconnectKeyAccount(m(n)),...e.coderabbit.leftByHand];const h=await o.find();if(h.kind!==
+"ok")return[...e.coderabbit.leftByHand];if(h.value.length===0)return a;const b=h.value.filter(N=>N.mark!==null&&N.mark.account===r&&N.mark.connectionId===i.toLowerCase());
+if(b.length===0){const N=h.value.flatMap(k=>k.mark===null?[]:[k.mark]);const R=[...new Set(N.filter(k=>k.account!==r).map(k=>k.account))].map(k=>m(k)).join(", ");
+const g=[...new Set(N.filter(k=>k.account===r).map(k=>k.connectionId))].join(", ");const f=h.value.some(k=>k.mark===null);const W=R===""?[]:[t.disconnectMarkedElsewhere(
+R)];if(g!=="")return[t.disconnectEarlier(g,F.codeRabbitIntegration),...W,...f?[t.disconnectNotMarkedAlso]:[]];if(f)return[...W,W.length>0?t.disconnectNotMarkedAlso:
+t.disconnectNotMarked,...e.coderabbit.leftByHand];return[...W,...a]}const p=b.length===1?await o.remove(b[0].id):null;if(p?.kind==="ok"){C(this.ctx,A(t.coderabbitDeleted));
+return a}return[...e.coderabbit.leftByHand]}}function X(u,e){let n=u;for(const i of e){if(n===null||typeof n!=="object")return void 0;n=n[i]}return n}function Q(u,e){
+if(u===void 0||e===void 0)return false;if(Array.isArray(u)||Array.isArray(e))return Array.isArray(u)&&Array.isArray(e)&&u.length===e.length&&u.every((n,i)=>Q(n,
+e[i]));if(u!==null&&e!==null&&typeof u==="object"&&typeof e==="object"){const[n,i]=[Object.keys(u),Object.keys(e)];return n.length===i.length&&n.every(s=>s in e&&
+Q(u[s],e[s]))}return u===e}export{Xt as integrations};

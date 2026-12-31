@@ -1,86 +1,19 @@
-/** What `why` does more in local mode: before the question it tells the package what git knows about the commits, and with the answer it says what is known about the ones with no session. */
-import { COMMANDS, shortDate } from "../copy/index.js";
-import { LOCAL } from "../copy/local.js";
-import { gitProbe } from "../git.js";
-import { channelCommand } from "../install.js";
-import { looksAtLocal, modeAt } from "../mode.js";
-import { neverReadEnds, readIn, readingNow } from "../old_sessions.js";
-import { terminalSafe } from "../printable.js";
-import { resolveProjectKeys } from "../project.js";
-/** The newest ones, so that somebody waits for seconds. The rest come with the next question. */
-const MERGES_AT_MOST = 5;
-/** Returns the merges it hasn't come to. */
-export async function tellAboutCommits(ctx, root, repo, commits) {
-    if (modeAt(ctx.home) !== "local")
-        return [];
-    const keys = resolveProjectKeys(root);
-    if (keys === null)
-        return [];
-    // Not told is an answer with less in it, and the question itself says whether the package works.
-    const told = await (await import("../repository_facts.js")).tellFacts({ home: ctx.home, env: ctx.env, repo, commonDir: keys.consent, shas: commits, nowMs: ctx.now().getTime(), mergesAtMost: MERGES_AT_MOST });
-    return told?.later ?? [];
-}
-const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-const rows = (value) => (Array.isArray(value) ? value.filter(isRecord) : []);
-const short = (sha) => (typeof sha === "string" ? terminalSafe(sha).slice(0, 7) : "?");
-const count = (value) => (typeof value === "number" && value >= 0 ? value : 0);
-/**
- * How many of the sessions that can't be read could have made this commit: not those that ended before somebody wrote it. ⛔ By the author's date, which an amend and
- * a rebase keep: the first form of the commit can be in one of them.
- */
-function couldHold(ctx, root, shas, failed) {
-    if (failed === 0 || shas.length === 0)
-        return () => failed;
-    const ends = neverReadEnds(ctx.home);
-    const out = root === null || ends.length === 0 ? null : gitProbe(root, ["log", "--no-walk", "--no-show-signature", "--format=%H %at", ...shas]);
-    const written = new Map((out ?? "").split("\n").map((line) => [line.slice(0, 40), Number(line.slice(41)) * 1000]));
-    return (sha) => Math.max(0, failed - ends.filter((ms) => ms < (written.get(sha) ?? 0)).length);
-}
-/** The page's `local` part in sentences. The cloud sends none. A part this build can't read is left out. */
-export function localAnswerLines(ctx, page, later = [], root = null) {
-    const local = isRecord(page) && isRecord(page.local) ? page.local : null;
-    if (local === null)
-        return { lines: [], said: new Set() };
-    const none = (...why) => rows(local.none).filter((one) => why.includes(String(one.why)) && !later.includes(String(one.sha))).map((one) => short(one.sha)).join(", ");
-    // The package knows the sessions it was told about. Only this side knows whether somebody is reading, and that there are sessions it hasn't heard of yet.
-    const reading = readingNow(ctx.home);
-    const readOn = looksAtLocal(ctx.home) ? null : channelCommand(ctx.env, ctx.selfPath, COMMANDS.backfill);
-    const stopped = reading !== null && !reading.running && reading.done < reading.of;
-    // A package that was told how many are left has the last word: it knows which of its own it hasn't looked at yet.
-    const knows = isRecord(local.reading) && typeof local.reading.left === "number" ? local.reading : null;
-    const noSession = rows(local.none).filter((one) => one.why === "no_session" && !later.includes(String(one.sha))).map(({ sha }) => String(sha));
-    const holds = couldHold(ctx, root, noSession, count(knows?.failed));
-    const maybe = noSession.filter((sha) => holds(sha) > 0);
-    const oldest = typeof local.oldest_ms === "number" ? shortDate(local.oldest_ms, ctx.now().getTime()) : null;
-    // One row for each commit of a squashed branch.
-    const copies = new Map();
-    for (const one of rows(local.same_change)) {
-        const { of, sources } = copies.get(short(one.sha)) ?? { of: count(one.of), sources: [] };
-        copies.set(short(one.sha), { of, sources: [...sources, short(one.source)] });
-    }
-    const said = [
-        [knows === null && (reading?.running === true || stopped) ? "" : none("no_session"), LOCAL.noSession],
-        [maybe.map(short).join(", "), (shas) => LOCAL.someNeverRead(Math.max(...maybe.map(holds)), shas)],
-        [none("older_than_oldest"), (shas) => LOCAL.olderThanOldest(shas, oldest)],
-        [none("made_on_github"), LOCAL.madeOnGithub],
-        [later.map(short).join(", "), LOCAL.githubLater],
-        [none("two_sessions"), LOCAL.twoSessions],
-        ...(knows !== null ? [[none("not_all_read"), (shas) => LOCAL.notAllRead(shas, readOn)]] : []),
-        // Nobody reads here and the package still does: it reads its own saved sessions again after an update, and only it knows how far that is.
-        knows !== null
-            ? [none("still_reading"), (shas) => (reading?.running === true ? LOCAL.stillReading(shas, readIn(reading), reading.of) : LOCAL.stillReading(shas, count(knows.done), count(knows.of)))]
-            : reading?.running === true
-                ? [none("still_reading", "no_session"), (shas) => LOCAL.stillReading(shas, readIn(reading), reading.of)]
-                : [stopped ? none("still_reading", "no_session") : none("still_reading"), (shas) => LOCAL.notAllRead(shas, readOn)],
-        [Array.isArray(local.no_edit_found) ? local.no_edit_found.map(short).join(", ") : "", LOCAL.noEditFound],
-    ];
-    const unread = reading === null && none("no_session", "older_than_oldest") !== "" ? [LOCAL.neverRead(readOn)] : [];
-    const lines = [
-        ...[...copies].map(([sha, { of, sources }]) => LOCAL.sameChange(sha, sources, of)),
-        ...said.flatMap(([shas, words]) => (shas === "" ? [] : [words(shas)])),
-        ...unread,
-        ...rows(local.prompts_not_shown).filter((one) => count(one.count) > 0).map((one) => LOCAL.promptsNotShown(short(one.sha), count(one.count))),
-    ];
-    return { lines, said: new Set([...rows(local.none), ...rows(local.same_change)].map(({ sha }) => String(sha))) };
-}
-//# sourceMappingURL=why_local.js.map
+import{COMMANDS as k,shortDate as C}from"../copy/index.js";import{LOCAL as t}from"../copy/local.js";import{gitProbe as L}from"../git.js";import{channelCommand as N}from"../install.js";
+import{looksAtLocal as T,modeAt as E}from"../mode.js";import{neverReadEnds as D,readIn as b,readingNow as P}from"../old_sessions.js";import{terminalSafe as v}from"../printable.js";
+import{resolveProjectKeys as F}from"../project.js";const G=5;async function V(o,i,a,c){if(E(o.home)!=="local")return[];const e=F(i);if(e===null)return[];const s=await(await import("../repository_facts.js")).
+tellFacts({home:o.home,env:o.env,repo:a,commonDir:e.consent,shas:c,nowMs:o.now().getTime(),mergesAtMost:G});return s?.later??[]}const h=o=>o!==null&&typeof o===
+"object"&&!Array.isArray(o);const f=o=>Array.isArray(o)?o.filter(h):[];const d=o=>typeof o==="string"?v(o).slice(0,7):"?";const g=o=>typeof o==="number"&&o>=0?o:
+0;function H(o,i,a,c){if(c===0||a.length===0)return()=>c;const e=D(o.home);const s=i===null||e.length===0?null:L(i,["log","--no-walk","--no-show-signature","--f\
+ormat=%H %at",...a]);const r=new Map((s??"").split("\n").map(m=>[m.slice(0,40),Number(m.slice(41))*1e3]));return m=>Math.max(0,c-e.filter(p=>p<(r.get(m)??0)).length)}
+function W(o,i,a=[],c=null){const e=h(i)&&h(i.local)?i.local:null;if(e===null)return{lines:[],said:new Set};const s=(...n)=>f(e.none).filter(l=>n.includes(String(
+l.why))&&!a.includes(String(l.sha))).map(l=>d(l.sha)).join(", ");const r=P(o.home);const m=T(o.home)?null:N(o.env,o.selfPath,k.backfill);const p=r!==null&&!r.running&&
+r.done<r.of;const u=h(e.reading)&&typeof e.reading.left==="number"?e.reading:null;const y=f(e.none).filter(n=>n.why==="no_session"&&!a.includes(String(n.sha))).
+map(({sha:n})=>String(n));const A=H(o,c,y,g(u?.failed));const S=y.filter(n=>A(n)>0);const M=typeof e.oldest_ms==="number"?C(e.oldest_ms,o.now().getTime()):null;
+const _=new Map;for(const n of f(e.same_change)){const{of:l,sources:w}=_.get(d(n.sha))??{of:g(n.of),sources:[]};_.set(d(n.sha),{of:l,sources:[...w,d(n.source)]})}
+const R=[[u===null&&(r?.running===true||p)?"":s("no_session"),t.noSession],[S.map(d).join(", "),n=>t.someNeverRead(Math.max(...S.map(A)),n)],[s("older_than_olde\
+st"),n=>t.olderThanOldest(n,M)],[s("made_on_github"),t.madeOnGithub],[a.map(d).join(", "),t.githubLater],[s("two_sessions"),t.twoSessions],...u!==null?[[s("not_\
+all_read"),n=>t.notAllRead(n,m)]]:[],u!==null?[s("still_reading"),n=>r?.running===true?t.stillReading(n,b(r),r.of):t.stillReading(n,g(u.done),g(u.of))]:r?.running===
+true?[s("still_reading","no_session"),n=>t.stillReading(n,b(r),r.of)]:[p?s("still_reading","no_session"):s("still_reading"),n=>t.notAllRead(n,m)],[Array.isArray(
+e.no_edit_found)?e.no_edit_found.map(d).join(", "):"",t.noEditFound]];const j=r===null&&s("no_session","older_than_oldest")!==""?[t.neverRead(m)]:[];const O=[...[
+..._].map(([n,{of:l,sources:w}])=>t.sameChange(n,w,l)),...R.flatMap(([n,l])=>n===""?[]:[l(n)]),...j,...f(e.prompts_not_shown).filter(n=>g(n.count)>0).map(n=>t.promptsNotShown(
+d(n.sha),g(n.count)))];return{lines:O,said:new Set([...f(e.none),...f(e.same_change)].map(({sha:n})=>String(n)))}}export{W as localAnswerLines,V as tellAboutCommits};

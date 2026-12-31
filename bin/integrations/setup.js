@@ -1,100 +1,18 @@
-/**
- * What the review-connection routes answer, read into typed values. Every field is checked: the answer is the server's, and what it holds is
- * printed, written to a repository or sent to CodeRabbit, so a shape that isn't the contract's is `null` and the command says it can't read it.
- *
- * The setup text is the server's alone (the review skill, the Copilot block, CodeRabbit's guidance, the steps left for a person). This client
- * keeps no copy of it, so a finding from the live trial changes the server and not this package.
- *
- * Contract: the review-bot build's CONTRACT.md section B.3 and B.4, retyped.
- */
-const obj = (v) => (v !== null && typeof v === "object" && !Array.isArray(v) ? v : {});
-const text = (v) => (typeof v === "string" && v !== "" ? v : null);
-const time = (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null);
-const strings = (v) => (Array.isArray(v) && v.every((s) => typeof s === "string") ? v : null);
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
-const STATES = new Set(["waiting", "working", "stopped", "ended"]);
-export function parseSetup(v) {
-    const d = obj(v);
-    const c = obj(d.copilot);
-    const s = obj(c.skill);
-    const r = obj(d.coderabbit);
-    const mcpUrl = text(d.mcp_url);
-    const [skillPath, skillName, skillDescription, skillBody, begin, end] = [s.path, s.name, s.description, s.body, s.section_begin, s.section_end].map(text);
-    const [secretName, scheme, page, crName, crTransport, crHeader, crScheme, guidance] = [c.secret_name, c.authorization_scheme, c.settings_page, r.server_name, r.transport, r.auth_header_name, r.authorization_scheme, r.usage_guidance].map(text);
-    const [cSteps, cLeft, rSteps, rLeft, rNoKey, cHand, rHand] = [strings(c.steps_for_person), strings(c.left_after_disconnect), strings(r.steps_for_person), strings(r.left_after_disconnect), strings(r.left_without_api_key), strings(c.left_by_hand), strings(r.left_by_hand)];
-    if ([mcpUrl, skillPath, skillName, skillDescription, skillBody, begin, end, secretName, scheme, page, crName, crTransport, crHeader, crScheme, guidance].includes(null))
-        return null;
-    if (cSteps === null || cLeft === null || rSteps === null || rLeft === null || rNoKey === null || cHand === null || rHand === null || typeof c.config_block !== "object" || c.config_block === null)
-        return null;
-    // The token goes out as `Authorization: Bearer …` and nothing else. A different header or scheme from the server is not taken.
-    if (scheme !== "Bearer" || crScheme !== "Bearer" || crHeader !== "Authorization")
-        return null;
-    return {
-        mcpUrl: mcpUrl,
-        copilot: {
-            secretName: secretName,
-            authorizationScheme: scheme,
-            configBlock: c.config_block,
-            skill: { path: skillPath, name: skillName, description: skillDescription, body: skillBody, sectionBegin: begin, sectionEnd: end },
-            settingsPage: page,
-            stepsForPerson: cSteps,
-            leftAfterDisconnect: cLeft,
-            leftByHand: cHand,
-        },
-        coderabbit: { serverName: crName, transport: crTransport, authHeaderName: crHeader, authorizationScheme: crScheme, usageGuidance: guidance, sharedNotice: (strings(r.shared_notice) ?? []).filter((p) => p !== ""), stepsForPerson: rSteps, leftAfterDisconnect: rLeft, leftWithoutKey: rNoKey, leftByHand: rHand },
-    };
-}
-function repos(v) {
-    if (!Array.isArray(v))
-        return null;
-    const out = [];
-    for (const one of v) {
-        const d = obj(one);
-        const repository = text(d.repository);
-        const access = text(d.access);
-        if (repository === null || access === null || !SLUG.test(repository))
-            return null;
-        out.push({ repository, access });
-    }
-    return out;
-}
-const count = (v) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0);
-export function parseConnection(v) {
-    const d = obj(v);
-    const id = text(d.id);
-    const state = text(d.state);
-    const account = text(d.github_account);
-    const repositories = repos(d.repositories);
-    if (id === null || !UUID.test(id) || (d.bot !== "copilot" && d.bot !== "coderabbit") || state === null || !STATES.has(state) || account === null || repositories === null)
-        return null;
-    const read = d.last_read === null || d.last_read === undefined ? null : obj(d.last_read);
-    const readAt = read === null ? null : time(read.at);
-    const ended = d.ended === null || d.ended === undefined ? null : obj(d.ended);
-    return {
-        id,
-        bot: d.bot,
-        githubAccount: account,
-        state: state,
-        repositories,
-        hidden: count(d.hidden_repositories),
-        createdAtMs: time(d.created_at),
-        lastRead: read === null || readAt === null ? null : { atMs: readAt, pullRequest: typeof read.pull_request === "number" && Number.isSafeInteger(read.pull_request) ? read.pull_request : null },
-        accessEndsAtMs: time(d.access_ends_at),
-        endedAtMs: ended === null ? null : time(ended.at),
-    };
-}
-/** The `connections` of a list answer, or null when any one isn't the contract's. An empty list is a real answer. */
-export function parseConnections(doc) {
-    if (!Array.isArray(doc.connections))
-        return null;
-    const out = [];
-    for (const one of doc.connections) {
-        const c = parseConnection(one);
-        if (c === null)
-            return null;
-        out.push(c);
-    }
-    return out;
-}
-//# sourceMappingURL=setup.js.map
+const c=e=>e!==null&&typeof e==="object"&&!Array.isArray(e)?e:{};const a=e=>typeof e==="string"&&e!==""?e:null;const p=e=>typeof e==="string"&&Number.isFinite(Date.
+parse(e))?Date.parse(e):null;const i=e=>Array.isArray(e)&&e.every(t=>typeof t==="string")?e:null;const M=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const P=/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;const j=new Set(["waiting","working","stopped","ended"]);function L(e){const t=c(e);const n=c(t.copilot);const o=c(
+n.skill);const s=c(t.coderabbit);const l=a(t.mcp_url);const[r,u,d,b,m,y]=[o.path,o.name,o.description,o.body,o.section_begin,o.section_end].map(a);const[g,f,A,k,
+S,_,h,N]=[n.secret_name,n.authorization_scheme,n.settings_page,s.server_name,s.transport,s.auth_header_name,s.authorization_scheme,s.usage_guidance].map(a);const[
+z,B,D,H,U,q,w]=[i(n.steps_for_person),i(n.left_after_disconnect),i(s.steps_for_person),i(s.left_after_disconnect),i(s.left_without_api_key),i(n.left_by_hand),i(
+s.left_by_hand)];if([l,r,u,d,b,m,y,g,f,A,k,S,_,h,N].includes(null))return null;if(z===null||B===null||D===null||H===null||U===null||q===null||w===null||typeof n.
+config_block!=="object"||n.config_block===null)return null;if(f!=="Bearer"||h!=="Bearer"||_!=="Authorization")return null;return{mcpUrl:l,copilot:{secretName:g,
+authorizationScheme:f,configBlock:n.config_block,skill:{path:r,name:u,description:d,body:b,sectionBegin:m,sectionEnd:y},settingsPage:A,stepsForPerson:z,leftAfterDisconnect:B,
+leftByHand:q},coderabbit:{serverName:k,transport:S,authHeaderName:_,authorizationScheme:h,usageGuidance:N,sharedNotice:(i(s.shared_notice)??[]).filter(x=>x!==""),
+stepsForPerson:D,leftAfterDisconnect:H,leftWithoutKey:U,leftByHand:w}}}function E(e){if(!Array.isArray(e))return null;const t=[];for(const n of e){const o=c(n);
+const s=a(o.repository);const l=a(o.access);if(s===null||l===null||!P.test(s))return null;t.push({repository:s,access:l})}return t}const F=e=>typeof e==="number"&&
+Number.isSafeInteger(e)&&e>0?e:0;function I(e){const t=c(e);const n=a(t.id);const o=a(t.state);const s=a(t.github_account);const l=E(t.repositories);if(n===null||
+!M.test(n)||t.bot!=="copilot"&&t.bot!=="coderabbit"||o===null||!j.has(o)||s===null||l===null)return null;const r=t.last_read===null||t.last_read===void 0?null:c(
+t.last_read);const u=r===null?null:p(r.at);const d=t.ended===null||t.ended===void 0?null:c(t.ended);return{id:n,bot:t.bot,githubAccount:s,state:o,repositories:l,
+hidden:F(t.hidden_repositories),createdAtMs:p(t.created_at),lastRead:r===null||u===null?null:{atMs:u,pullRequest:typeof r.pull_request==="number"&&Number.isSafeInteger(
+r.pull_request)?r.pull_request:null},accessEndsAtMs:p(t.access_ends_at),endedAtMs:d===null?null:p(d.at)}}function T(e){if(!Array.isArray(e.connections))return null;
+const t=[];for(const n of e.connections){const o=I(n);if(o===null)return null;t.push(o)}return t}export{I as parseConnection,T as parseConnections,L as parseSetup};

@@ -1,45 +1,5 @@
-/**
- * What a Pi session file says about itself, for everything that needs it: the live path, `backfill`, `finalize`, `scan` and `resume`.
- *
- * Pi names the folder of a session once, on the first line, and its id twice: there and in the file's name. A file whose two ids differ is not one Pi wrote.
- */
-import { closeSync, openSync, readSync } from "node:fs";
-import { isAbsolute } from "node:path";
-import { piSessionOf } from "../paths.js";
-/** Longer than any path a first line can name. */
-const FIRST_LINE_MAX_BYTES = 64 * 1024;
-const text = (value) => (typeof value === "string" ? value : "");
-export function readPiSession(path) {
-    const id = piSessionOf(path);
-    const line = id === null ? null : firstLine(path);
-    if (line === null)
-        return null;
-    let head;
-    try {
-        head = JSON.parse(line);
-    }
-    catch {
-        return null;
-    }
-    const startedMs = Date.parse(text(head?.timestamp));
-    if (head?.type !== "session" || head.id !== id || !isAbsolute(text(head.cwd)) || !Number.isFinite(startedMs))
-        return null;
-    return { id: text(id), cwd: text(head.cwd), startedMs, parent: text(head.parentSession) || null, oldForm: head.version === undefined || Number(head.version) < 3 };
-}
-function firstLine(path) {
-    let fd = null;
-    try {
-        fd = openSync(path, "r");
-        const block = Buffer.alloc(FIRST_LINE_MAX_BYTES);
-        const end = block.subarray(0, readSync(fd, block, 0, block.length, 0)).indexOf(0x0a);
-        return end === -1 ? null : block.toString("utf8", 0, end);
-    }
-    catch {
-        return null;
-    }
-    finally {
-        if (fd !== null)
-            closeSync(fd);
-    }
-}
-//# sourceMappingURL=pi_file.js.map
+import{closeSync as o,openSync as s,readSync as u}from"node:fs";import{isAbsolute as c}from"node:path";import{piSessionOf as f}from"../paths.js";const d=64*1024;
+const l=e=>typeof e==="string"?e:"";function y(e){const t=f(e);const r=t===null?null:a(e);if(r===null)return null;let n;try{n=JSON.parse(r)}catch{return null}const i=Date.
+parse(l(n?.timestamp));if(n?.type!=="session"||n.id!==t||!c(l(n.cwd))||!Number.isFinite(i))return null;return{id:l(t),cwd:l(n.cwd),startedMs:i,parent:l(n.parentSession)||
+null,oldForm:n.version===void 0||Number(n.version)<3}}function a(e){let t=null;try{t=s(e,"r");const r=Buffer.alloc(d);const n=r.subarray(0,u(t,r,0,r.length,0)).
+indexOf(10);return n===-1?null:r.toString("utf8",0,n)}catch{return null}finally{if(t!==null)o(t)}}export{y as readPiSession};

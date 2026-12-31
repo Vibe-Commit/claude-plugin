@@ -1,799 +1,98 @@
-/**
- * The `connect` picker — style guide §10.12, design review D5-D35; capture 0.7.0, PR 3.
- *
- * Which repositories does the person want captured? This module is the PURE half: it turns a `scan` result and the
- * grants already on disk into rows, parses what the person types, renders the typed screen and the `You chose:` block,
- * and says what a choice changes. It reads no file, opens no transcript and writes nothing — `connect` supplies the
- * facts and applies the change, and `picker_checklist.ts` is the arrow-key driver over the same model.
- *
- * ## What the rows are
- *
- *   on now      grants and per-clone consents that are already admitting capture. REMOVABLE (D31): unticking one, or
- *               typing `-N`, deletes the grant. It is not an exclusion (`off` is), so the repo can be chosen again.
- *   owners      one group per owner NOT yet granted, its repos behind an `aN` "all, including repos you clone later"
- *               row (D9: at most 8 repos before `+ N more`).
- *   folders     (any-folder capture, R3) folders outside every work tree that hold sessions, one `Folders` group. A folder grant
- *               captures the sessions there that touch no repository, under a `local:folder:` identity that only the uploader
- *               can read; its grant line SAYS so ("visible only to you", R7). Granted folders are `on now` rows, removable like any.
- *   turned off  slugs in `excluded`. Choosing one is a re-include; the grant block names it on a `turn on` row, inside
- *               the same y/N (D7 · 3A), and only a yes clears the exclusion.
- *   on your account  (slice 2) what the account grants that this machine has not named. Unticked until chosen, like any
- *               row: choosing one is an ordinary addition, so it goes through the same disclosure and y/N (R3-8, R3-9).
- *
- * ⛔ **A pre-tick is not a consent** (D34): the working folder's repo starts ticked, and Enter on it leads to the naming
- * y/N, which defaults to N. It is an ADDITION to the diff, never part of the baseline.
- */
-import { ownerOfSlug, normalizeSlug, normalizeOwner, isLocalSlug } from "./consent.js";
-import { SCAN, PICKER, shortDate } from "./copy/index.js";
-import { DIALECTS, agentIsolatesRecords } from "./agents/registry.js";
-import { LABEL_GUTTER, paint, truncateMiddle, wrap } from "./term.js";
-import { GITHUB_HOSTS, HOSTNAME, OWNER, REPO, parseRemoteSlug } from "./git.js";
-import { defaultTempRoots, safeRealpath } from "./temp_roots.js";
-import { terminalSafe } from "./printable.js";
-/** D9: each owner group shows at most this many repos before the `+ N more` row. */
-export const GROUP_CAP = 8;
-/** The gap between the name column and the counts, as `scan`'s screen has it. */
-const GAP = 3;
-/** The width of the lead before a name: a right-aligned number and two spaces, or a cursor and a tick box. */
-const LEAD = 8;
-const AGENT_ORDER = ["claude-code", "codex-cli", "cursor", "antigravity", "pi"];
-export const NO_CHANGE = {
-    addOwners: [],
-    addRepos: [],
-    turnOn: [],
-    stopOwners: [],
-    stopRepos: [],
-    stopClones: [],
-};
-export function isNoChange(change) {
-    return (change.addOwners.length === 0 &&
-        change.addRepos.length === 0 &&
-        change.turnOn.length === 0 &&
-        change.stopOwners.length === 0 &&
-        change.stopRepos.length === 0 &&
-        change.stopClones.length === 0 &&
-        (change.addFolders ?? []).length === 0 &&
-        (change.stopFolders ?? []).length === 0);
-}
-/**
- * What Enter means when the working folder's repo is pre-selected (D34): choosing it, which leads to the y/N and never to
- * a grant. `null` when nothing is pre-selected, where Enter changes nothing (D5).
- */
-export function preChange(model) {
-    const repo = model.owners.flatMap((g) => g.repos).find((r) => r.pre);
-    if (repo !== undefined)
-        return { ...NO_CHANGE, addRepos: [repo.slug] };
-    const off = model.turnedOff.find((r) => r.pre);
-    return off === undefined ? null : { ...NO_CHANGE, turnOn: [off.slug] };
-}
-/** Anything the person is ADDING needs the D65 disclosure; removals alone do not. */
-export function hasAdditions(change) {
-    return change.addOwners.length + change.addRepos.length + change.turnOn.length + (change.addFolders ?? []).length > 0;
-}
-/**
- * The folder as a FOLDER GRANT would capture it (C34): only the sessions of agents whose records can be isolated count, because a
- * Cursor session (or a Codex one, until its isolation lands) under a granted folder is never captured, and a count or an offer that
- * included it would promise what does not happen. `null` when no session passes. Times and counts are recomputed from the members
- * when the scan kept them; a hand-built folder without members keeps its own times and zeroes the agents that fail.
- */
-export function capturableFolder(folder, isolates = agentIsolatesRecords) {
-    const agents = emptyAgents();
-    if (folder.members !== undefined) {
-        const kept = folder.members.filter((member) => isolates(member.agent));
-        if (kept.length === 0)
-            return null;
-        let sinceMs = Infinity;
-        let latestMs = 0;
-        for (const member of kept) {
-            const at = member.session.startedMs ?? member.session.mtimeMs;
-            sinceMs = Math.min(sinceMs, at);
-            latestMs = Math.max(latestMs, at);
-            agents[member.agent] += 1;
-        }
-        return { path: folder.path, sessions: kept.length, sinceMs, latestMs, agents, members: kept };
-    }
-    let sessions = 0;
-    for (const agent of Object.keys(agents)) {
-        if (isolates(agent)) {
-            agents[agent] = folder.agents[agent] ?? 0;
-            sessions += agents[agent];
-        }
-    }
-    return sessions === 0 ? null : { path: folder.path, sessions, sinceMs: folder.sinceMs, latestMs: folder.latestMs, agents };
-}
-/**
- * The agents a folder grant captures, as the copy names them: `Claude Code`, `Claude Code or Codex`, `Claude Code, Codex or Cursor`.
- * Built from the same predicate as the offers (C34), so the sentence and the behaviour cannot disagree.
- */
-export function folderCaptureAgents(isolates = agentIsolatesRecords) {
-    const names = DIALECTS.filter((dialect) => isolates(dialect.id)).map((dialect) => SCAN.agent[dialect.id]);
-    if (names.length <= 1)
-        return names.join("");
-    return `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
-}
-function splitSlug(slug) {
-    const owner = ownerOfSlug(slug);
-    return { owner, name: owner === "" ? slug : slug.slice(owner.length + 1) };
-}
-function emptyAgents() {
-    return { "claude-code": 0, "codex-cli": 0, cursor: 0, antigravity: 0, pi: 0 };
-}
-export function buildModel(input) {
-    const { grants } = input;
-    const excluded = new Set(grants.excluded);
-    const coveredByGrant = (slug) => grants.repos.includes(slug) || grants.owners.includes(ownerOfSlug(slug));
-    const repos = new Map();
-    for (const repo of input.repos) {
-        const slug = normalizeSlug(repo.slug);
-        const { owner, name } = splitSlug(slug);
-        repos.set(slug, {
-            slug,
-            owner,
-            name,
-            sessions: repo.sessions,
-            sinceMs: repo.sinceMs,
-            latestMs: repo.latestMs,
-            agents: repo.agents,
-            clones: repo.clones,
-            here: null,
-            pre: false,
-        });
-    }
-    // This repo's row comes from the working folder, not the scan: a repo no agent has run in yet still appears (D34).
-    if (input.here !== null) {
-        const slug = normalizeSlug(input.here.slug);
-        const found = repos.get(slug);
-        const { owner, name } = splitSlug(slug);
-        const base = found ?? {
-            slug,
-            owner,
-            name,
-            sessions: 0,
-            sinceMs: 0,
-            latestMs: 0,
-            agents: emptyAgents(),
-            clones: [{ path: input.here.toplevel, hooksPath: null }],
-            here: null,
-            pre: false,
-        };
-        repos.set(slug, { ...base, here: input.here.kind, pre: input.here.kind === "repo" });
-    }
-    const perCloneSlugs = new Map();
-    for (const entry of input.perClone) {
-        if (entry.slug === null)
-            continue;
-        const slug = normalizeSlug(entry.slug);
-        if (isLocalSlug(slug))
-            continue;
-        perCloneSlugs.set(slug, [...(perCloneSlugs.get(slug) ?? []), entry.commonDir]);
-    }
-    const countsOf = (slug) => {
-        const r = repos.get(slug);
-        return r === undefined || r.sessions === 0 ? null : r;
-    };
-    const onNow = [];
-    for (const owner of grants.owners) {
-        const reposHere = [...repos.values()].filter((r) => r.owner === owner).length;
-        onNow.push({ kind: "owner", key: owner, reason: PICKER.reasonOwner, counts: null, reposHere, commonDirs: [] });
-    }
-    for (const slug of grants.repos) {
-        if (excluded.has(slug) || grants.owners.includes(ownerOfSlug(slug)))
-            continue;
-        onNow.push({ kind: "repo", key: slug, reason: PICKER.reasonRepo, counts: countsOf(slug), reposHere: 0, commonDirs: [] });
-    }
-    for (const [slug, commonDirs] of perCloneSlugs) {
-        if (excluded.has(slug) || coveredByGrant(slug))
-            continue;
-        onNow.push({ kind: "clone", key: slug, reason: PICKER.reasonPerClone, counts: countsOf(slug), reposHere: 0, commonDirs });
-    }
-    // Folder grants (R3): a granted folder is an `on now` row (removable); every other folder with sessions is offered.
-    // Sweep (CR-PRB2): a folder's label is a path on this disk, so it is printed through terminalSafe wherever the model carries it.
-    const folderLabel = (path) => terminalSafe(input.folderLabel?.(path) ?? path);
-    const grantedFolders = new Set(input.grantedFolders ?? []);
-    // ⛔ C34: counts and offers cover only what a folder grant would capture. A folder with no passing session is not offered; a granted
-    // one stays a removable `on now` row, with no counts.
-    const isolates = input.isolates ?? agentIsolatesRecords;
-    const capturable = (input.folders ?? []).flatMap((folder) => {
-        const kept = capturableFolder(folder, isolates);
-        return kept === null ? [] : [kept];
-    });
-    const folderCounts = new Map(capturable.map((folder) => [folder.path, folder]));
-    for (const path of input.grantedFolders ?? []) {
-        onNow.push({ kind: "folder", key: path, label: folderLabel(path), reason: PICKER.reasonFolder, counts: folderCounts.get(path) ?? null, reposHere: 0, commonDirs: [] });
-    }
-    const excludedSet = new Set(input.excludedFolders ?? []);
-    const offered = capturable.filter((folder) => !grantedFolders.has(folder.path));
-    const candidates = [
-        ...offered.map((folder) => ({
-            path: folder.path,
-            label: folderLabel(folder.path),
-            sessions: folder.sessions,
-            sinceMs: folder.sinceMs,
-            latestMs: folder.latestMs,
-            agents: folder.agents,
-            ...(excludedSet.has(folder.path) ? { excluded: true } : {}),
-        })),
-        // A folder turned off that no scan found any more is still a row, so it can be turned back on.
-        ...[...excludedSet]
-            .filter((path) => !offered.some((folder) => folder.path === path))
-            .map((path) => ({ path, label: folderLabel(path), sessions: 0, sinceMs: 0, latestMs: 0, agents: emptyAgents(), excluded: true })),
-    ];
-    // D-TEMP: temporary folders are classified here, not in `scan`, so the scan's own folders are untouched. Granted ones are never here
-    // (they are `on now` rows above), so a granted temporary folder still shows there.
-    const inTemp = temporaryPredicate(input.tempRoots ?? defaultTempRoots(), input.realpath ?? safeRealpath);
-    const folders = candidates.filter((folder) => !inTemp(folder.path));
-    const temporaryFolders = candidates.filter((folder) => inTemp(folder.path));
-    const isOn = (slug) => coveredByGrant(slug) || perCloneSlugs.has(slug);
-    const byOwner = new Map();
-    for (const repo of repos.values()) {
-        if (excluded.has(repo.slug) || isOn(repo.slug))
-            continue;
-        byOwner.set(repo.owner, [...(byOwner.get(repo.owner) ?? []), repo]);
-    }
-    const groups = [...byOwner.entries()]
-        .map(([owner, list]) => ({
-        owner,
-        list: [...list].sort((a, b) => b.latestMs - a.latestMs || (a.slug < b.slug ? -1 : 1)),
-    }))
-        .sort((a, b) => b.list[0].latestMs - a.list[0].latestMs || (a.owner < b.owner ? -1 : 1));
-    const owners = groups.map((g, i) => ({ owner: g.owner, token: `a${i + 1}`, repos: g.list }));
-    const hereSlug = input.here?.kind === "repo" ? normalizeSlug(input.here.slug) : null;
-    const turnedOff = [...excluded]
-        .sort()
-        .map((slug) => ({ slug, counts: countsOf(slug), pre: slug === hereSlug }));
-    // ⛔ THE SCAN ROW WINS: an owner that already has a group above, and a repo already listed under one, are not repeated under "on
-    // your account" — choosing the scan row is the same change, and one row per thing is what a person can read.
-    const shownOwners = new Set(owners.map((group) => group.owner));
-    const shownRepos = new Set(owners.flatMap((group) => group.repos.map((repo) => repo.slug)));
-    const account = (input.accountNotHere ?? [])
-        .map((name) => name.endsWith("/")
-        ? { kind: "owner", key: normalizeOwner(name.slice(0, -1)) }
-        : { kind: "repo", key: normalizeSlug(name) })
-        .filter((row) => (row.kind === "owner" ? !shownOwners.has(row.key) : !shownRepos.has(row.key)));
-    return {
-        onNow,
-        owners,
-        account,
-        turnedOff,
-        folders,
-        notListed: input.notListed,
-        found: input.repos.length,
-        sawNothing: input.sawNothing,
-        temporaryFolders,
-    };
-}
-/**
- * D-TEMP: is `path` under one of `roots`? Both sides are realpathed, and a root matches whole path segments only (`/tmpx/foo` is not under
- * `/tmp`). A repository is never tested with this: only folders are.
- */
-export function temporaryPredicate(roots, realpath = safeRealpath) {
-    // Both the path as given and its realpath are tested, against both forms of each root: a folder that does not exist (a test fixture, or
-    // a path under macOS's `/var/folders`, which realpaths to `/private/var/folders`) still matches its root's spelling.
-    const forms = (path) => [path, realpath(path)].map((p) => p.replace(/\/+$/, ""));
-    const realRoots = roots.flatMap(forms);
-    return (path) => forms(path).some((p) => realRoots.some((root) => p === root || p.startsWith(`${root}/`)));
-}
-/**
- * The numbered rows in screen order. `showAll` is the `more` token: every repo is shown and numbered afresh. Without it
- * each owner shows `GROUP_CAP` repos and the rest are reachable only by typing `owner/repo` or `more`.
- */
-export function numberedRows(model, showAll) {
-    const rows = model.onNow.map((row) => ({ kind: "on", row }));
-    for (const group of model.owners) {
-        const shown = showAll ? group.repos : group.repos.slice(0, GROUP_CAP);
-        for (const repo of shown)
-            rows.push({ kind: "repo", repo });
-    }
-    // D-TEMP: the temporary folders are numbered only once expanded (`more`), after the folders they follow on screen.
-    const folderRows = showAll ? [...model.folders, ...model.temporaryFolders] : model.folders.slice(0, GROUP_CAP);
-    for (const folder of folderRows)
-        rows.push({ kind: "folder", folder });
-    for (const row of model.account)
-        rows.push({ kind: "account", row });
-    for (const row of model.turnedOff)
-        rows.push({ kind: "off", row });
-    return rows;
-}
-/** The remote's host and path, for the forms a person pastes: `https://host/path`, `ssh://user@host/path`, `user@host:path`, `host/path`. */
-const REMOTE_FORM = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^/@]*@)?([^/:]+)(?::\d+)?[:/](.*)$/i;
-/**
- * D-TEMP's sibling (ENG-1): the fix target for a refused name, which is `parseRemoteSlug`'s own answer for the token, with `https://` put in
- * front so it spawns nothing (an `https` host never reaches `ssh -G`). Only a GitHub or dotted host has an answer; an SSH alias
- * (`git@github-work:…`) has none, because only `ssh` could say which host it means.
- */
-export function fixTarget(token) {
-    const m = REMOTE_FORM.exec(token);
-    if (m === null)
-        return null;
-    const host = m[1].toLowerCase();
-    if (!host.includes(".") && !GITHUB_HOSTS.has(host))
-        return null;
-    return parseRemoteSlug(`https://${host}/${m[2]}`);
-}
-/** A host a name may carry (`host/owner/repo`): it passes the scan's HOSTNAME rule and is not a GitHub host (ENG-43). */
-function isQualifyingHost(host) {
-    return HOSTNAME.test(host) && !GITHUB_HOSTS.has(host.toLowerCase());
-}
-/**
- * ENG-1 / ENG-37: the ONE name validator, for every input path (the typed prompt now; positional names and `off` later). It implements the
- * grammar the scan emits: `owner/repo` and `owner/`, and `host/owner/repo` and `host/owner/` when the host is a qualifying host. Refused:
- * a token with `://`, `:` or `@`, a `.git` ending, a GitHub host first, a dotted two-segment owner, a three-segment token whose first
- * segment is not a qualifying host, more than three segments, and an empty segment. A refusal carries the fix target (`fixTarget`).
- */
-export function checkName(token) {
-    const refuse = () => ({ ok: false, target: fixTarget(token) });
-    if (token.includes("://") || token.includes(":") || token.includes("@") || token.endsWith(".git"))
-        return refuse();
-    const trailing = token.endsWith("/");
-    const segments = (trailing ? token.slice(0, -1) : token).split("/");
-    if (segments.some((segment) => segment === ""))
-        return refuse();
-    const repoOk = (repo) => REPO.test(repo) && repo !== "." && repo !== "..";
-    if (trailing) {
-        if (segments.length === 1 && OWNER.test(segments[0]))
-            return { ok: true, kind: "owner", key: normalizeSlug(segments[0]) };
-        if (segments.length === 2 && isQualifyingHost(segments[0]) && OWNER.test(segments[1])) {
-            return { ok: true, kind: "owner", key: normalizeSlug(segments.join("/")) };
-        }
-        return refuse();
-    }
-    if (segments.length === 2 && OWNER.test(segments[0]) && repoOk(segments[1])) {
-        return { ok: true, kind: "repo", key: normalizeSlug(segments.join("/")) };
-    }
-    if (segments.length === 3 && isQualifyingHost(segments[0]) && OWNER.test(segments[1]) && repoOk(segments[2])) {
-        return { ok: true, kind: "repo", key: normalizeSlug(segments.join("/")) };
-    }
-    return refuse();
-}
-/**
- * Parse one typed answer (D8 · 4A). ⛔ **Never applies part of an answer:** any token that is not understood returns
- * `error` naming each such token, and nothing is chosen. `owner/` and `owner/repo` are always accepted, a clone here or
- * not, because a new laptop needs them; the grant block flags `(no clone here yet)`.
- *
- * ⛔ **`g` STANDS ALONE** (exception 3, R3-12): where `offerAccount` is true, `g` alone is the account's grants, and `g` mixed with
- * any other token is refused with nothing applied, so the y/N after it always names a single list. Where it was not offered `g` is
- * an ordinary token nobody understands.
- */
-export function parseTyped(input, model, showAll, offerAccount = false) {
-    const tokens = input.split(/[\s,]+/u).filter((t) => t !== "");
-    if (tokens.length === 0)
-        return { kind: "empty" };
-    if (tokens.length === 1 && tokens[0].toLowerCase() === "more")
-        return { kind: "more" };
-    if (offerAccount && tokens.some((t) => t.toLowerCase() === "g")) {
-        return tokens.length === 1 ? { kind: "account" } : { kind: "error", tokens: [PICKER.gMixedToken] };
-    }
-    const rows = numberedRows(model, showAll);
-    const bad = [];
-    const addOwners = new Set();
-    const addRepos = new Set();
-    const turnOn = new Set();
-    const stopOwners = new Set();
-    const stopRepos = new Set();
-    const stopClones = new Set();
-    const addFolders = new Set();
-    const stopFolders = new Set();
-    const grantedOwners = new Set(model.onNow.filter((r) => r.kind === "owner").map((r) => r.key));
-    const grantedRepos = new Set(model.onNow.filter((r) => r.kind === "repo").map((r) => r.key));
-    const cloneSlugs = new Set(model.onNow.filter((r) => r.kind === "clone").map((r) => r.key));
-    const offSlugs = new Set(model.turnedOff.map((r) => r.slug));
-    const stop = (row) => {
-        if (row.kind === "owner")
-            stopOwners.add(row.key);
-        else if (row.kind === "repo")
-            stopRepos.add(row.key);
-        else if (row.kind === "folder")
-            stopFolders.add(row.key);
-        else
-            stopClones.add(row.key);
-    };
-    const addSlug = (slug, token) => {
-        if (offSlugs.has(slug))
-            turnOn.add(slug);
-        else if (grantedRepos.has(slug) || cloneSlugs.has(slug) || grantedOwners.has(ownerOfSlug(slug))) {
-            bad.push(PICKER.alreadyOn(token, `-${token}`));
-        }
-        else
-            addRepos.add(slug);
-    };
-    for (const token of tokens) {
-        const owner = /^a(\d+)$/iu.exec(token);
-        const remove = token.startsWith("-") && token.length > 1 ? token.slice(1) : null;
-        if (owner !== null) {
-            const group = model.owners.find((g) => g.token === `a${Number(owner[1])}`);
-            if (group === undefined)
-                bad.push(PICKER.noRow(token));
-            else
-                addOwners.add(normalizeOwner(group.owner));
-        }
-        else if (/^\d+$/u.test(token)) {
-            const row = rows[Number(token) - 1];
-            if (row === undefined)
-                bad.push(PICKER.noRow(token));
-            else if (row.kind === "on")
-                bad.push(PICKER.alreadyOn(token, `-${token}`));
-            else if (row.kind === "off")
-                turnOn.add(row.row.slug);
-            else if (row.kind === "folder")
-                addFolders.add(row.folder.path);
-            else if (row.kind === "account") {
-                if (row.row.kind === "owner")
-                    addOwners.add(row.row.key);
-                else
-                    addSlug(row.row.key, token);
-            }
-            else
-                addSlug(row.repo.slug, token);
-        }
-        else if (remove !== null) {
-            const n = /^\d+$/u.test(remove) ? rows[Number(remove) - 1] : undefined;
-            if (/^\d+$/u.test(remove)) {
-                if (n === undefined)
-                    bad.push(PICKER.noRow(remove));
-                else if (n.kind === "on")
-                    stop(n.row);
-                else
-                    bad.push(PICKER.notOn(token));
-            }
-            else {
-                const named = checkName(remove);
-                if (!named.ok)
-                    bad.push(token);
-                else if (named.kind === "owner") {
-                    if (grantedOwners.has(named.key))
-                        stopOwners.add(named.key);
-                    else
-                        bad.push(PICKER.notOn(token));
-                }
-                else if (grantedRepos.has(named.key))
-                    stopRepos.add(named.key);
-                else if (cloneSlugs.has(named.key))
-                    stopClones.add(named.key);
-                else
-                    bad.push(PICKER.notOn(token));
-            }
-        }
-        else {
-            const named = checkName(token);
-            if (!named.ok)
-                bad.push(token);
-            else if (named.kind === "owner") {
-                if (grantedOwners.has(named.key))
-                    bad.push(PICKER.alreadyOn(token, `-${token}`));
-                else
-                    addOwners.add(named.key);
-            }
-            else
-                addSlug(named.key, token);
-        }
-    }
-    if (bad.length > 0)
-        return { kind: "error", tokens: bad };
-    // Typed owners/repos with no clone on this machine are accepted and flagged in the grant block.
-    const known = new Set(model.owners.map((g) => normalizeOwner(g.owner)));
-    const knownRepos = new Set(model.owners.flatMap((g) => g.repos.map((r) => r.slug)));
-    const noClone = [
-        ...[...addOwners].filter((o) => !known.has(o) && !model.onNow.some((r) => r.kind === "owner" && r.key === o)).map((o) => `${o}/`),
-        ...[...addRepos].filter((r) => !knownRepos.has(r)),
-    ];
-    return {
-        kind: "change",
-        noClone,
-        change: {
-            addOwners: [...addOwners],
-            addRepos: [...addRepos].filter((slug) => ![...addOwners].includes(ownerOfSlug(slug))),
-            turnOn: [...turnOn],
-            stopOwners: [...stopOwners],
-            stopRepos: [...stopRepos],
-            stopClones: [...stopClones],
-            // Present only when something was chosen, so a repo-only answer is the object it always was.
-            ...(addFolders.size > 0 ? { addFolders: [...addFolders] } : {}),
-            ...(stopFolders.size > 0 ? { stopFolders: [...stopFolders] } : {}),
-        },
-    };
-}
-function countsText(counts, nowMs) {
-    if (counts === null)
-        return "";
-    return `${SCAN.sessions(counts.sessions)} · ${SCAN.since(shortDate(counts.sinceMs, nowMs))}`;
-}
-function agentsText(counts) {
-    if (counts === null)
-        return "";
-    const used = AGENT_ORDER.filter((agent) => counts.agents[agent] > 0);
-    return used.length > 1 ? used.map((agent) => SCAN.agent[agent]).join(", ") : "";
-}
-function joinMeta(...parts) {
-    return parts.filter((p) => p !== "").join(" · ");
-}
-function onNowDisplay(row, nowMs) {
-    if (row.kind === "owner") {
-        return { name: `${row.key}/`, meta: joinMeta(row.reason, PICKER.ownerOnReposHere(row.reposHere)), agents: "" };
-    }
-    return {
-        name: row.kind === "folder" ? (row.label ?? row.key) : row.key,
-        meta: joinMeta(row.reason, countsText(row.counts, nowMs)),
-        agents: agentsText(row.counts),
-    };
-}
-function folderDisplay(folder, nowMs) {
-    const counts = folder.sessions === 0 ? null : folder;
-    return {
-        name: folder.label,
-        meta: joinMeta(folder.excluded === true ? PICKER.turnOnHint : "", countsText(counts, nowMs)),
-        agents: agentsText(counts),
-    };
-}
-function repoDisplay(repo, nowMs) {
-    const flag = repo.here === "repo" ? PICKER.thisRepo : repo.here === "folder" ? PICKER.thisFolder : "";
-    return {
-        name: repo.name,
-        meta: joinMeta(countsText(repo.sessions === 0 ? null : repo, nowMs), flag),
-        agents: agentsText(repo.sessions === 0 ? null : repo),
-    };
-}
-/**
- * The name column and the cut names (D27 · 21A). A name is cut in the MIDDLE to the widest column whose counts still fit
- * in 80 columns; the agent-names suffix is dropped before any name is cut; an owner is never cut (it is in the group
- * heading, and an on-now/turned-off row keeps its owner and cuts only the repo part).
- */
-function layout(rows) {
-    const longestMeta = rows.reduce((n, r) => Math.max(n, r.meta.length), 0);
-    const longestName = rows.reduce((n, r) => Math.max(n, r.name.length), 0);
-    const room = 80 - LEAD - GAP - longestMeta;
-    const column = Math.max(12, Math.min(longestName, room));
-    const cut = (name) => {
-        if (name.length <= column)
-            return name;
-        const slash = name.lastIndexOf("/");
-        if (slash >= 0 && slash + 1 < column) {
-            return `${name.slice(0, slash + 1)}${truncateMiddle(name.slice(slash + 1), column - slash - 1)}`;
-        }
-        return truncateMiddle(name, column);
-    };
-    const withAgents = (row) => row.agents !== "" && LEAD + column + GAP + row.meta.length + 3 + row.agents.length <= 80
-        ? `${row.meta} · ${row.agents}`
-        : row.meta;
-    return { column, cut, withAgents };
-}
-/** `  alexvibecommit/    a1  all 3 repos here, including repos you clone later` */
-function ownerLine(group, colour) {
-    return `  ${paint(colour, "text", `${group.owner}/`)}    ${paint(colour, "text", group.token)}  ${paint(colour, "text", PICKER.ownerAll(group.repos.length))}`;
-}
-/** FD1: `wrap` at `width`, except that a backtick span is one unbreakable word (its inner spaces are held back while wrapping). */
-function wrapKeepingSpans(line, indent, width) {
-    const HELD = "\u0001";
-    const held = line.replace(/`[^`]*`/g, (span) => span.replaceAll(" ", HELD));
-    return wrap(held, indent, indent, width).map((l) => l.replaceAll(HELD, " "));
-}
-/** The `Not listed here:` block, muted, or nothing. */
-export function notListedBlock(model, colour, width) {
-    if (model.notListed.length === 0)
-        return [];
-    // FA2: a checklist passes its frame width, so a long line wraps instead of being cut. The typed screen passes none and is unchanged.
-    // FD1: a backtick span (a command) is never broken across lines, so the command is drawn whole.
-    const body = (line) => (width === undefined ? [`    ${line}`] : wrapKeepingSpans(line, 4, width));
-    return [
-        "",
-        paint(colour, "muted", `  ${SCAN.notListed}`),
-        ...model.notListed.flatMap((line) => body(line).map((l) => paint(colour, "muted", l))),
-    ];
-}
-/** The screen above the prompt, as lines — the typed picker (§10.12 "The picker, typed"). */
-export function renderTyped(model, options) {
-    const { colour, nowMs, showAll } = options;
-    // `headerPrinted`: the static block was printed already (by the checklist, or an earlier typed screen of this run). Then this screen
-    // starts at its rows, and the blank line before them is the one the block ends with (T1, ENG-41; FA4: no doubled blank line).
-    const header = options.headerPrinted !== true;
-    const lines = header ? [""] : [];
-    if (model.found === 0 &&
-        model.onNow.length === 0 &&
-        model.turnedOff.length === 0 &&
-        model.owners.length === 0 &&
-        model.folders.length === 0 &&
-        model.temporaryFolders.length === 0 &&
-        model.account.length === 0) {
-        return [
-            ...lines,
-            ...wrap(model.sawNothing ? PICKER.emptyNone : SCAN.noneListable, 2).map((l) => paint(colour, "strong", l)),
-            // D-CODEX (C2): no Codex trust line here. Nothing is written on this screen, so ENG-16's "written this run" rule holds.
-            ...(model.sawNothing ? wrap(PICKER.emptyExpected, 2) : []),
-            ...(header ? notListedBlock(model, colour) : []),
-            "",
-            ...wrap(model.sawNothing ? PICKER.emptyType : PICKER.emptyListable, 2),
-            ...(options.offerAccount === true ? wrap(PICKER.gLine, 2) : []),
-            `  ${PICKER.enterNothing}`,
-        ];
-    }
-    if (header)
-        lines.push(...wrap(SCAN.found(model.found), 2).map((l) => paint(colour, "strong", l)));
-    if (header)
-        lines.push("");
-    const onNow = model.onNow.map((row) => onNowDisplay(row, nowMs));
-    const shown = (g) => (showAll ? g.repos : g.repos.slice(0, GROUP_CAP));
-    const repoRows = model.owners.flatMap((g) => shown(g).map((r) => repoDisplay(r, nowMs)));
-    const shownFolders = showAll ? model.folders : model.folders.slice(0, GROUP_CAP);
-    const folderRows = shownFolders.map((f) => folderDisplay(f, nowMs));
-    // D-TEMP: expanded (`more`), the temporary folders are listed after the folders; unexpanded, they are one collapsed row.
-    const tempRows = showAll ? model.temporaryFolders.map((f) => folderDisplay(f, nowMs)) : [];
-    const account = model.account.map((row) => ({
-        name: row.kind === "owner" ? `${row.key}/` : row.key,
-        meta: PICKER.onAccountHint,
-        agents: "",
-    }));
-    const off = model.turnedOff.map((row) => ({
-        name: row.slug,
-        meta: PICKER.turnOnHint,
-        agents: "",
-    }));
-    const { cut, column, withAgents } = layout([...onNow, ...repoRows, ...folderRows, ...tempRows, ...account, ...off]);
-    const row = (n, display) => `${String(n).padStart(6)}  ${paint(colour, "text", cut(display.name).padEnd(column))}${" ".repeat(GAP)}${paint(colour, "muted", withAgents(display))}`;
-    let n = 0;
-    if (model.onNow.length > 0) {
-        lines.push(paint(colour, "muted", `  ${PICKER.onNow}`));
-        for (const d of onNow)
-            lines.push(row(++n, d));
-    }
-    for (const group of model.owners) {
-        lines.push(ownerLine(group, colour));
-        for (const repo of shown(group))
-            lines.push(row(++n, repoDisplay(repo, nowMs)));
-        const hidden = group.repos.length - shown(group).length;
-        if (hidden > 0) {
-            lines.push(paint(colour, "muted", `     +  ${PICKER.moreTyped(hidden, group.owner)}`));
-        }
-    }
-    if (folderRows.length > 0 || model.temporaryFolders.length > 0) {
-        lines.push(paint(colour, "muted", `  ${PICKER.folders}`));
-        for (const d of folderRows)
-            lines.push(row(++n, d));
-        const hiddenFolders = model.folders.length - shownFolders.length;
-        if (hiddenFolders > 0)
-            lines.push(paint(colour, "muted", `     +  ${PICKER.moreFoldersTyped(hiddenFolders)}`));
-        for (const d of tempRows)
-            lines.push(row(++n, d));
-        if (!showAll && model.temporaryFolders.length > 0) {
-            lines.push(paint(colour, "muted", `     +  ${PICKER.temporaryFoldersTyped(model.temporaryFolders.length)}`));
-        }
-    }
-    if (account.length > 0) {
-        lines.push(paint(colour, "muted", `  ${PICKER.onAccount}`));
-        for (const d of account)
-            lines.push(row(++n, d));
-    }
-    if (model.turnedOff.length > 0) {
-        lines.push(paint(colour, "muted", `  ${PICKER.turnedOff}`));
-        for (const d of off)
-            lines.push(row(++n, d));
-    }
-    if (header)
-        lines.push(...notListedBlock(model, colour));
-    lines.push("");
-    lines.push(`  ${paint(colour, "text", PICKER.choose(model.owners.length > 0))}`);
-    if (options.offerAccount === true)
-        lines.push(...wrap(PICKER.gLine, 2).map((l) => paint(colour, "text", l)));
-    if (model.onNow.length > 0)
-        lines.push(`  ${paint(colour, "text", PICKER.removeHint)}`);
-    const pre = preChange(model);
-    const preSlug = pre === null ? null : (pre.addRepos[0] ?? pre.turnOn[0] ?? null);
-    lines.push(`  ${paint(colour, "text", preSlug === null ? PICKER.enterNothing : PICKER.enterThisRepo(preSlug))}`);
-    return lines;
-}
-/** The `Not understood:` line the prompt prints before it asks again, and the fix line under it for a refused name. */
-export function notUnderstoodLines(tokens) {
-    const lines = wrap(PICKER.notUnderstood(tokens.join(", ")), 2);
-    // ENG-37 (FA1): a refused NAME re-asks with the name to TYPE at the prompt. This build refuses positional names, so no `connect`
-    // command is printed. Only a raw token (no spaces: the formatted refusals of `alreadyOn`, `notOn` and `noRow` contain spaces) that
-    // has a name's separator is checked; any other token keeps the one line, and a refusal with no fix target prints no extra line.
-    for (const token of tokens) {
-        if (!/^\S+$/u.test(token) || !/[/:@]/u.test(token))
-            continue;
-        const removal = token.startsWith("-");
-        const named = checkName(token.replace(/^-/u, ""));
-        if (!named.ok && named.target)
-            lines.push(`  ${PICKER.typeInstead(`${removal ? "-" : ""}${named.target}`)}`);
-    }
-    return lines;
-}
-/**
- * The `You chose:` block — the thing the y/N is asking about (D7 · 3A), on the §13.5 label gutter. One label per kind of
- * change; an owner row says how many repos are here and that later clones are covered, and a typed name with no clone
- * on this machine says so, so a typo shows BEFORE the question.
- */
-export function renderGrantBlock(change, facts, colour, 
-/** `You chose:` for the person's picks; the account's own list (`g`, screen 1b) is headed `Your account grants:`. */
-heading = PICKER.chose) {
-    const lines = [`  ${paint(colour, "strong", heading)}`];
-    const rows = [
-        [
-            PICKER.labelOwners,
-            change.addOwners.map((o) => {
-                const here = facts.reposHere.get(o) ?? 0;
-                return `${o}/  ${here > 0 ? PICKER.ownerHere(here) : PICKER.ownerNoClone}`;
-            }),
-        ],
-        [
-            PICKER.labelRepos,
-            change.addRepos.map((r) => (facts.noClone.has(r) ? `${r}  ${PICKER.noCloneHere}` : r)),
-        ],
-        [
-            PICKER.labelTurnOn,
-            change.turnOn.map((slug) => (facts.accountOff?.has(slug) === true ? `${slug}  ${PICKER.turnedOffOnAccount}` : slug)),
-        ],
-        // ⛔ THE FOLDER GRANT LINE SAYS WHO CAN READ IT (R7 · D9): the server makes a folder repository private to its uploader, and the
-        // person is told so at the one moment they are asked. Nothing here claims more than that.
-        [
-            PICKER.labelFolders,
-            (change.addFolders ?? []).map((path) => `${terminalSafe(facts.folderLabels?.get(path) ?? path)}  ${PICKER.folderPrivate}`),
-        ],
-        [
-            PICKER.labelStop,
-            [
-                ...change.stopOwners.map((o) => `${o}/`),
-                ...change.stopRepos,
-                ...change.stopClones,
-                ...(change.stopFolders ?? []).map((path) => terminalSafe(facts.folderLabels?.get(path) ?? path)),
-            ],
-        ],
-    ];
-    // 3E (plan 4.8): when the change also adds something, each stop row says it stops on either answer.
-    const marking = hasAdditions(change) ? `  ${paint(colour, "muted", PICKER.stopOnEither)}` : "";
-    for (const [label, values] of rows) {
-        values.forEach((value, i) => {
-            const key = i === 0 ? label.padEnd(LABEL_GUTTER) : " ".repeat(LABEL_GUTTER);
-            const suffix = label === PICKER.labelStop ? marking : "";
-            lines.push(`    ${paint(colour, "muted", key)}${paint(colour, "text", value)}${suffix}`);
-        });
-    }
-    return lines;
-}
-/**
- * What the upload question names (plan 4.8, Marking): one addition by its name (a slug, an owner with `/`, or a folder label),
- * more by a count. `labels` gives each folder its `~`-relative label.
- */
-export function grantTarget(change, labels = new Map()) {
-    const repoCount = change.addOwners.length + change.addRepos.length + change.turnOn.length;
-    const folders = change.addFolders ?? [];
-    if (repoCount + folders.length === 1) {
-        if (change.addOwners.length === 1)
-            return `${change.addOwners[0]}/`;
-        if (change.addRepos.length === 1)
-            return change.addRepos[0] ?? "";
-        if (change.turnOn.length === 1)
-            return change.turnOn[0] ?? "";
-        const only = folders[0] ?? "";
-        return terminalSafe(labels.get(only) ?? only);
-    }
-    // T20 sweep (CL-B F1): an owner is not one repository, so a change that adds an owner is never counted as N repositories.
-    if (folders.length === 0)
-        return change.addOwners.length > 0 ? PICKER.grantTargetReposUncounted : PICKER.grantTargetRepos(repoCount);
-    if (repoCount === 0)
-        return PICKER.grantTargetFolders(folders.length);
-    return PICKER.grantTargetMixed;
-}
-/** The scope sentence and the check line (plan 4.8), after the `You chose:` rows and before the question. Empty with no additions. */
-export function grantScopeLines(change, check) {
-    if (!hasAdditions(change))
-        return [];
-    const folders = (change.addFolders ?? []).length > 0;
-    const repos = change.addOwners.length + change.addRepos.length + change.turnOn.length > 0;
-    const where = folders ? (repos ? PICKER.grantScopeWhereMixed : PICKER.grantScopeWhereFolders) : PICKER.grantScopeWhereRepos;
-    const sentences = [
-        PICKER.grantScopeStart(where),
-        ...(check === null ? [] : [PICKER.grantScopeCheck(check.agent, check.activity)]),
-        check === null ? PICKER.grantScopeEnd : PICKER.grantScopeEndChecked,
-    ];
-    return ["", ...wrap(sentences.join(" "), 2), ""];
-}
-/** The grant y/N: additions (with or without removals) get the upload question, removals alone the stop question. */
-export function grantQuestion(change, colour, answers, labels) {
-    const folders = (change.addFolders ?? []).length > 0 || (change.stopFolders ?? []).length > 0;
-    const repos = change.addOwners.length + change.addRepos.length + change.turnOn.length + change.stopOwners.length + change.stopRepos.length + change.stopClones.length > 0;
-    const q = hasAdditions(change)
-        ? PICKER.questionGrant(grantTarget(change, labels))
-        : folders
-            ? repos ? PICKER.questionStopMixed : PICKER.questionStopFolders
-            : PICKER.questionStop;
-    return `  ${paint(colour, "text", q)} ${paint(colour, "muted", answers)} `;
-}
-//# sourceMappingURL=picker.js.map
+import{ownerOfSlug as j,normalizeSlug as N,normalizeOwner as z,isLocalSlug as ie}from"./consent.js";import{SCAN as E,PICKER as l,shortDate as ue}from"./copy/index.js";
+import{DIALECTS as de,agentIsolatesRecords as U}from"./agents/registry.js";import{LABEL_GUTTER as V,paint as g,truncateMiddle as X,wrap as b}from"./term.js";import{
+GITHUB_HOSTS as Y,HOSTNAME as pe,OWNER as P,REPO as ce,parseRemoteSlug as fe}from"./git.js";import{defaultTempRoots as he,safeRealpath as Z}from"./temp_roots.js";
+import{terminalSafe as W}from"./printable.js";const G=8;const _=3;const ee=8;const ge=["claude-code","codex-cli","cursor","antigravity","pi"];const ne={addOwners:[],
+addRepos:[],turnOn:[],stopOwners:[],stopRepos:[],stopClones:[]};function He(e){return e.addOwners.length===0&&e.addRepos.length===0&&e.turnOn.length===0&&e.stopOwners.
+length===0&&e.stopRepos.length===0&&e.stopClones.length===0&&(e.addFolders??[]).length===0&&(e.stopFolders??[]).length===0}function we(e){const t=e.owners.flatMap(
+a=>a.repos).find(a=>a.pre);if(t!==void 0)return{...ne,addRepos:[t.slug]};const s=e.turnedOff.find(a=>a.pre);return s===void 0?null:{...ne,turnOn:[s.slug]}}function q(e){
+return e.addOwners.length+e.addRepos.length+e.turnOn.length+(e.addFolders??[]).length>0}function me(e,t=U){const s=B();if(e.members!==void 0){const o=e.members.
+filter(i=>t(i.agent));if(o.length===0)return null;let p=Infinity;let u=0;for(const i of o){const f=i.session.startedMs??i.session.mtimeMs;p=Math.min(p,f);u=Math.
+max(u,f);s[i.agent]+=1}return{path:e.path,sessions:o.length,sinceMs:p,latestMs:u,agents:s,members:o}}let a=0;for(const o of Object.keys(s)){if(t(o)){s[o]=e.agents[o]??
+0;a+=s[o]}}return a===0?null:{path:e.path,sessions:a,sinceMs:e.sinceMs,latestMs:e.latestMs,agents:s}}function De(e=U){const t=de.filter(s=>e(s.id)).map(s=>E.agent[s.
+id]);if(t.length<=1)return t.join("");return`${t.slice(0,-1).join(", ")} or ${t[t.length-1]}`}function te(e){const t=j(e);return{owner:t,name:t===""?e:e.slice(t.
+length+1)}}function B(){return{"claude-code":0,"codex-cli":0,cursor:0,antigravity:0,pi:0}}function ve(e){const{grants:t}=e;const s=new Set(t.excluded);const a=n=>t.
+repos.includes(n)||t.owners.includes(j(n));const o=new Map;for(const n of e.repos){const c=N(n.slug);const{owner:T,name:v}=te(c);o.set(c,{slug:c,owner:T,name:v,
+sessions:n.sessions,sinceMs:n.sinceMs,latestMs:n.latestMs,agents:n.agents,clones:n.clones,here:null,pre:false})}if(e.here!==null){const n=N(e.here.slug);const c=o.
+get(n);const{owner:T,name:v}=te(n);const ae=c??{slug:n,owner:T,name:v,sessions:0,sinceMs:0,latestMs:0,agents:B(),clones:[{path:e.here.toplevel,hooksPath:null}],
+here:null,pre:false};o.set(n,{...ae,here:e.here.kind,pre:e.here.kind==="repo"})}const p=new Map;for(const n of e.perClone){if(n.slug===null)continue;const c=N(n.
+slug);if(ie(c))continue;p.set(c,[...p.get(c)??[],n.commonDir])}const u=n=>{const c=o.get(n);return c===void 0||c.sessions===0?null:c};const i=[];for(const n of t.
+owners){const c=[...o.values()].filter(T=>T.owner===n).length;i.push({kind:"owner",key:n,reason:l.reasonOwner,counts:null,reposHere:c,commonDirs:[]})}for(const n of t.
+repos){if(s.has(n)||t.owners.includes(j(n)))continue;i.push({kind:"repo",key:n,reason:l.reasonRepo,counts:u(n),reposHere:0,commonDirs:[]})}for(const[n,c]of p){if(s.
+has(n)||a(n))continue;i.push({kind:"clone",key:n,reason:l.reasonPerClone,counts:u(n),reposHere:0,commonDirs:c})}const f=n=>W(e.folderLabel?.(n)??n);const R=new Set(
+e.grantedFolders??[]);const O=e.isolates??U;const m=(e.folders??[]).flatMap(n=>{const c=me(n,O);return c===null?[]:[c]});const $=new Map(m.map(n=>[n.path,n]));for(const n of e.
+grantedFolders??[]){i.push({kind:"folder",key:n,label:f(n),reason:l.reasonFolder,counts:$.get(n)??null,reposHere:0,commonDirs:[]})}const x=new Set(e.excludedFolders??
+[]);const F=m.filter(n=>!R.has(n.path));const C=[...F.map(n=>({path:n.path,label:f(n.path),sessions:n.sessions,sinceMs:n.sinceMs,latestMs:n.latestMs,agents:n.agents,
+...x.has(n.path)?{excluded:true}:{}})),...[...x].filter(n=>!F.some(c=>c.path===n)).map(n=>({path:n,label:f(n),sessions:0,sinceMs:0,latestMs:0,agents:B(),excluded:true}))];
+const A=ke(e.tempRoots??he(),e.realpath??Z);const H=C.filter(n=>!A(n.path));const M=C.filter(n=>A(n.path));const S=n=>a(n)||p.has(n);const y=new Map;for(const n of o.
+values()){if(s.has(n.slug)||S(n.slug))continue;y.set(n.owner,[...y.get(n.owner)??[],n])}const D=[...y.entries()].map(([n,c])=>({owner:n,list:[...c].sort((T,v)=>v.
+latestMs-T.latestMs||(T.slug<v.slug?-1:1))})).sort((n,c)=>c.list[0].latestMs-n.list[0].latestMs||(n.owner<c.owner?-1:1));const d=D.map((n,c)=>({owner:n.owner,token:`\
+a${c+1}`,repos:n.list}));const w=e.here?.kind==="repo"?N(e.here.slug):null;const r=[...s].sort().map(n=>({slug:n,counts:u(n),pre:n===w}));const k=new Set(d.map(
+n=>n.owner));const L=new Set(d.flatMap(n=>n.repos.map(c=>c.slug)));const h=(e.accountNotHere??[]).map(n=>n.endsWith("/")?{kind:"owner",key:z(n.slice(0,-1))}:{kind:"\
+repo",key:N(n)}).filter(n=>n.kind==="owner"?!k.has(n.key):!L.has(n.key));return{onNow:i,owners:d,account:h,turnedOff:r,folders:H,notListed:e.notListed,found:e.repos.
+length,sawNothing:e.sawNothing,temporaryFolders:M}}function ke(e,t=Z){const s=o=>[o,t(o)].map(p=>p.replace(/\/+$/,""));const a=e.flatMap(s);return o=>s(o).some(
+p=>a.some(u=>p===u||p.startsWith(`${u}/`)))}function ye(e,t){const s=e.onNow.map(o=>({kind:"on",row:o}));for(const o of e.owners){const p=t?o.repos:o.repos.slice(
+0,G);for(const u of p)s.push({kind:"repo",repo:u})}const a=t?[...e.folders,...e.temporaryFolders]:e.folders.slice(0,G);for(const o of a)s.push({kind:"folder",folder:o});
+for(const o of e.account)s.push({kind:"account",row:o});for(const o of e.turnedOff)s.push({kind:"off",row:o});return s}const Oe=/^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^/@]*@)?([^/:]+)(?::\d+)?[:/](.*)$/i;
+function $e(e){const t=Oe.exec(e);if(t===null)return null;const s=t[1].toLowerCase();if(!s.includes(".")&&!Y.has(s))return null;return fe(`https://${s}/${t[2]}`)}
+function se(e){return pe.test(e)&&!Y.has(e.toLowerCase())}function K(e){const t=()=>({ok:false,target:$e(e)});if(e.includes("://")||e.includes(":")||e.includes(
+"@")||e.endsWith(".git"))return t();const s=e.endsWith("/");const a=(s?e.slice(0,-1):e).split("/");if(a.some(p=>p===""))return t();const o=p=>ce.test(p)&&p!=="."&&
+p!=="..";if(s){if(a.length===1&&P.test(a[0]))return{ok:true,kind:"owner",key:N(a[0])};if(a.length===2&&se(a[0])&&P.test(a[1])){return{ok:true,kind:"owner",key:N(
+a.join("/"))}}return t()}if(a.length===2&&P.test(a[0])&&o(a[1])){return{ok:true,kind:"repo",key:N(a.join("/"))}}if(a.length===3&&se(a[0])&&P.test(a[1])&&o(a[2])){
+return{ok:true,kind:"repo",key:N(a.join("/"))}}return t()}function je(e,t,s,a=false){const o=e.split(/[\s,]+/u).filter(r=>r!=="");if(o.length===0)return{kind:"e\
+mpty"};if(o.length===1&&o[0].toLowerCase()==="more")return{kind:"more"};if(a&&o.some(r=>r.toLowerCase()==="g")){return o.length===1?{kind:"account"}:{kind:"erro\
+r",tokens:[l.gMixedToken]}}const p=ye(t,s);const u=[];const i=new Set;const f=new Set;const R=new Set;const O=new Set;const m=new Set;const $=new Set;const x=new Set;
+const F=new Set;const C=new Set(t.onNow.filter(r=>r.kind==="owner").map(r=>r.key));const A=new Set(t.onNow.filter(r=>r.kind==="repo").map(r=>r.key));const H=new Set(
+t.onNow.filter(r=>r.kind==="clone").map(r=>r.key));const M=new Set(t.turnedOff.map(r=>r.slug));const S=r=>{if(r.kind==="owner")O.add(r.key);else if(r.kind==="re\
+po")m.add(r.key);else if(r.kind==="folder")F.add(r.key);else $.add(r.key)};const y=(r,k)=>{if(M.has(r))R.add(r);else if(A.has(r)||H.has(r)||C.has(j(r))){u.push(
+l.alreadyOn(k,`-${k}`))}else f.add(r)};for(const r of o){const k=/^a(\d+)$/iu.exec(r);const L=r.startsWith("-")&&r.length>1?r.slice(1):null;if(k!==null){const h=t.
+owners.find(n=>n.token===`a${Number(k[1])}`);if(h===void 0)u.push(l.noRow(r));else i.add(z(h.owner))}else if(/^\d+$/u.test(r)){const h=p[Number(r)-1];if(h===void 0)
+u.push(l.noRow(r));else if(h.kind==="on")u.push(l.alreadyOn(r,`-${r}`));else if(h.kind==="off")R.add(h.row.slug);else if(h.kind==="folder")x.add(h.folder.path);else if(h.
+kind==="account"){if(h.row.kind==="owner")i.add(h.row.key);else y(h.row.key,r)}else y(h.repo.slug,r)}else if(L!==null){const h=/^\d+$/u.test(L)?p[Number(L)-1]:void 0;
+if(/^\d+$/u.test(L)){if(h===void 0)u.push(l.noRow(L));else if(h.kind==="on")S(h.row);else u.push(l.notOn(r))}else{const n=K(L);if(!n.ok)u.push(r);else if(n.kind===
+"owner"){if(C.has(n.key))O.add(n.key);else u.push(l.notOn(r))}else if(A.has(n.key))m.add(n.key);else if(H.has(n.key))$.add(n.key);else u.push(l.notOn(r))}}else{
+const h=K(r);if(!h.ok)u.push(r);else if(h.kind==="owner"){if(C.has(h.key))u.push(l.alreadyOn(r,`-${r}`));else i.add(h.key)}else y(h.key,r)}}if(u.length>0)return{
+kind:"error",tokens:u};const D=new Set(t.owners.map(r=>z(r.owner)));const d=new Set(t.owners.flatMap(r=>r.repos.map(k=>k.slug)));const w=[...[...i].filter(r=>!D.
+has(r)&&!t.onNow.some(k=>k.kind==="owner"&&k.key===r)).map(r=>`${r}/`),...[...f].filter(r=>!d.has(r))];return{kind:"change",noClone:w,change:{addOwners:[...i],addRepos:[
+...f].filter(r=>![...i].includes(j(r))),turnOn:[...R],stopOwners:[...O],stopRepos:[...m],stopClones:[...$],...x.size>0?{addFolders:[...x]}:{},...F.size>0?{stopFolders:[
+...F]}:{}}}}function Q(e,t){if(e===null)return"";return`${E.sessions(e.sessions)} \xB7 ${E.since(ue(e.sinceMs,t))}`}function J(e){if(e===null)return"";const t=ge.
+filter(s=>e.agents[s]>0);return t.length>1?t.map(s=>E.agent[s]).join(", "):""}function I(...e){return e.filter(t=>t!=="").join(" \xB7 ")}function xe(e,t){if(e.kind===
+"owner"){return{name:`${e.key}/`,meta:I(e.reason,l.ownerOnReposHere(e.reposHere)),agents:""}}return{name:e.kind==="folder"?e.label??e.key:e.key,meta:I(e.reason,
+Q(e.counts,t)),agents:J(e.counts)}}function oe(e,t){const s=e.sessions===0?null:e;return{name:e.label,meta:I(e.excluded===true?l.turnOnHint:"",Q(s,t)),agents:J(
+s)}}function re(e,t){const s=e.here==="repo"?l.thisRepo:e.here==="folder"?l.thisFolder:"";return{name:e.name,meta:I(Q(e.sessions===0?null:e,t),s),agents:J(e.sessions===
+0?null:e)}}function Me(e){const t=e.reduce((i,f)=>Math.max(i,f.meta.length),0);const s=e.reduce((i,f)=>Math.max(i,f.name.length),0);const a=80-ee-_-t;const o=Math.
+max(12,Math.min(s,a));const p=i=>{if(i.length<=o)return i;const f=i.lastIndexOf("/");if(f>=0&&f+1<o){return`${i.slice(0,f+1)}${X(i.slice(f+1),o-f-1)}`}return X(
+i,o)};const u=i=>i.agents!==""&&ee+o+_+i.meta.length+3+i.agents.length<=80?`${i.meta} \xB7 ${i.agents}`:i.meta;return{column:o,cut:p,withAgents:u}}function Se(e,t){
+return`  ${g(t,"text",`${e.owner}/`)}    ${g(t,"text",e.token)}  ${g(t,"text",l.ownerAll(e.repos.length))}`}function Re(e,t,s){const a="";const o=e.replace(/`[^`]*`/g,
+p=>p.replaceAll(" ",a));return b(o,t,t,s).map(p=>p.replaceAll(a," "))}function le(e,t,s){if(e.notListed.length===0)return[];const a=o=>s===void 0?[`    ${o}`]:Re(
+o,4,s);return["",g(t,"muted",`  ${E.notListed}`),...e.notListed.flatMap(o=>a(o).map(p=>g(t,"muted",p)))]}function Pe(e,t){const{colour:s,nowMs:a,showAll:o}=t;const p=t.
+headerPrinted!==true;const u=p?[""]:[];if(e.found===0&&e.onNow.length===0&&e.turnedOff.length===0&&e.owners.length===0&&e.folders.length===0&&e.temporaryFolders.
+length===0&&e.account.length===0){return[...u,...b(e.sawNothing?l.emptyNone:E.noneListable,2).map(d=>g(s,"strong",d)),...e.sawNothing?b(l.emptyExpected,2):[],...p?
+le(e,s):[],"",...b(e.sawNothing?l.emptyType:l.emptyListable,2),...t.offerAccount===true?b(l.gLine,2):[],`  ${l.enterNothing}`]}if(p)u.push(...b(E.found(e.found),
+2).map(d=>g(s,"strong",d)));if(p)u.push("");const i=e.onNow.map(d=>xe(d,a));const f=d=>o?d.repos:d.repos.slice(0,G);const R=e.owners.flatMap(d=>f(d).map(w=>re(w,
+a)));const O=o?e.folders:e.folders.slice(0,G);const m=O.map(d=>oe(d,a));const $=o?e.temporaryFolders.map(d=>oe(d,a)):[];const x=e.account.map(d=>({name:d.kind===
+"owner"?`${d.key}/`:d.key,meta:l.onAccountHint,agents:""}));const F=e.turnedOff.map(d=>({name:d.slug,meta:l.turnOnHint,agents:""}));const{cut:C,column:A,withAgents:H}=Me(
+[...i,...R,...m,...$,...x,...F]);const M=(d,w)=>`${String(d).padStart(6)}  ${g(s,"text",C(w.name).padEnd(A))}${" ".repeat(_)}${g(s,"muted",H(w))}`;let S=0;if(e.
+onNow.length>0){u.push(g(s,"muted",`  ${l.onNow}`));for(const d of i)u.push(M(++S,d))}for(const d of e.owners){u.push(Se(d,s));for(const r of f(d))u.push(M(++S,
+re(r,a)));const w=d.repos.length-f(d).length;if(w>0){u.push(g(s,"muted",`     +  ${l.moreTyped(w,d.owner)}`))}}if(m.length>0||e.temporaryFolders.length>0){u.push(
+g(s,"muted",`  ${l.folders}`));for(const w of m)u.push(M(++S,w));const d=e.folders.length-O.length;if(d>0)u.push(g(s,"muted",`     +  ${l.moreFoldersTyped(d)}`));
+for(const w of $)u.push(M(++S,w));if(!o&&e.temporaryFolders.length>0){u.push(g(s,"muted",`     +  ${l.temporaryFoldersTyped(e.temporaryFolders.length)}`))}}if(x.
+length>0){u.push(g(s,"muted",`  ${l.onAccount}`));for(const d of x)u.push(M(++S,d))}if(e.turnedOff.length>0){u.push(g(s,"muted",`  ${l.turnedOff}`));for(const d of F)
+u.push(M(++S,d))}if(p)u.push(...le(e,s));u.push("");u.push(`  ${g(s,"text",l.choose(e.owners.length>0))}`);if(t.offerAccount===true)u.push(...b(l.gLine,2).map(d=>g(
+s,"text",d)));if(e.onNow.length>0)u.push(`  ${g(s,"text",l.removeHint)}`);const y=we(e);const D=y===null?null:y.addRepos[0]??y.turnOn[0]??null;u.push(`  ${g(s,"\
+text",D===null?l.enterNothing:l.enterThisRepo(D))}`);return u}function We(e){const t=b(l.notUnderstood(e.join(", ")),2);for(const s of e){if(!/^\S+$/u.test(s)||
+!/[/:@]/u.test(s))continue;const a=s.startsWith("-");const o=K(s.replace(/^-/u,""));if(!o.ok&&o.target)t.push(`  ${l.typeInstead(`${a?"-":""}${o.target}`)}`)}return t}
+function Ge(e,t,s,a=l.chose){const o=[`  ${g(s,"strong",a)}`];const p=[[l.labelOwners,e.addOwners.map(i=>{const f=t.reposHere.get(i)??0;return`${i}/  ${f>0?l.ownerHere(
+f):l.ownerNoClone}`})],[l.labelRepos,e.addRepos.map(i=>t.noClone.has(i)?`${i}  ${l.noCloneHere}`:i)],[l.labelTurnOn,e.turnOn.map(i=>t.accountOff?.has(i)===true?
+`${i}  ${l.turnedOffOnAccount}`:i)],[l.labelFolders,(e.addFolders??[]).map(i=>`${W(t.folderLabels?.get(i)??i)}  ${l.folderPrivate}`)],[l.labelStop,[...e.stopOwners.
+map(i=>`${i}/`),...e.stopRepos,...e.stopClones,...(e.stopFolders??[]).map(i=>W(t.folderLabels?.get(i)??i))]]];const u=q(e)?`  ${g(s,"muted",l.stopOnEither)}`:"";
+for(const[i,f]of p){f.forEach((R,O)=>{const m=O===0?i.padEnd(V):" ".repeat(V);const $=i===l.labelStop?u:"";o.push(`    ${g(s,"muted",m)}${g(s,"text",R)}${$}`)})}
+return o}function Fe(e,t=new Map){const s=e.addOwners.length+e.addRepos.length+e.turnOn.length;const a=e.addFolders??[];if(s+a.length===1){if(e.addOwners.length===
+1)return`${e.addOwners[0]}/`;if(e.addRepos.length===1)return e.addRepos[0]??"";if(e.turnOn.length===1)return e.turnOn[0]??"";const o=a[0]??"";return W(t.get(o)??
+o)}if(a.length===0)return e.addOwners.length>0?l.grantTargetReposUncounted:l.grantTargetRepos(s);if(s===0)return l.grantTargetFolders(a.length);return l.grantTargetMixed}
+function Ie(e,t){if(!q(e))return[];const s=(e.addFolders??[]).length>0;const a=e.addOwners.length+e.addRepos.length+e.turnOn.length>0;const o=s?a?l.grantScopeWhereMixed:
+l.grantScopeWhereFolders:l.grantScopeWhereRepos;const p=[l.grantScopeStart(o),...t===null?[]:[l.grantScopeCheck(t.agent,t.activity)],t===null?l.grantScopeEnd:l.
+grantScopeEndChecked];return["",...b(p.join(" "),2),""]}function ze(e,t,s,a){const o=(e.addFolders??[]).length>0||(e.stopFolders??[]).length>0;const p=e.addOwners.
+length+e.addRepos.length+e.turnOn.length+e.stopOwners.length+e.stopRepos.length+e.stopClones.length>0;const u=q(e)?l.questionGrant(Fe(e,a)):o?p?l.questionStopMixed:
+l.questionStopFolders:l.questionStop;return`  ${g(t,"text",u)} ${g(t,"muted",s)} `}export{G as GROUP_CAP,ne as NO_CHANGE,ve as buildModel,me as capturableFolder,K as checkName,$e as fixTarget,De as folderCaptureAgents,ze as grantQuestion,Ie as grantScopeLines,
+Fe as grantTarget,q as hasAdditions,He as isNoChange,le as notListedBlock,We as notUnderstoodLines,ye as numberedRows,je as parseTyped,we as preChange,Ge as renderGrantBlock,
+Pe as renderTyped,ke as temporaryPredicate};

@@ -1,25 +1,6 @@
-/** What waits here because the account refused it (`holds.ts`): asked about once more, and said with the same words by every command. */
-import { COMMANDS, STATUS } from "../copy/index.js";
-import { loadCredential } from "../credential.js";
-import { GRANTS_TIMEOUT_MS } from "../grants_sync.js";
-import { heldNames } from "../holds.js";
-import { refreshAccountGrants } from "../hooks/session_grants.js";
-import { channelCommand } from "../install.js";
-import { terminalSafe } from "../printable.js";
-import { allowedSlugs } from "../slug_consent.js";
-import { wrap } from "../term.js";
-/** The names that wait. Not what was turned off here since: nobody waits for that. */
-export const waitingNames = (home) => allowedSlugs(home, heldNames(home));
-/** Before a command says that something waits it asks the account, which may have it again. */
-export async function askAboutHeld(ctx) {
-    const load = loadCredential({ env: ctx.env, home: ctx.home });
-    if (load.kind !== "ok" || heldNames(ctx.home).length === 0)
-        return;
-    await refreshAccountGrants({ env: ctx.env, home: ctx.home, credential: load.credential, patient: { timeoutMs: GRANTS_TIMEOUT_MS, held: true }, now: ctx.now });
-}
-/** `connect` with their names is what turns them on in the account. */
-export const turnOnThere = (ctx, names) => channelCommand(ctx.env, ctx.selfPath, [COMMANDS.connect, ...names].join(" "));
-/** `a`, `a and b`, `a, b and c`. */
-const listed = (names) => (names.length < 2 ? names.join() : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
-export const waitingLines = (ctx, names, indent) => names.length === 0 ? [] : wrap(STATUS.waitForAccount(listed(names.map((name) => terminalSafe(name))), names.length, turnOnThere(ctx, names)), indent);
-//# sourceMappingURL=held.js.map
+import{COMMANDS as i,STATUS as m}from"../copy/index.js";import{loadCredential as a}from"../credential.js";import{GRANTS_TIMEOUT_MS as l}from"../grants_sync.js";
+import{heldNames as e}from"../holds.js";import{refreshAccountGrants as p}from"../hooks/session_grants.js";import{channelCommand as f}from"../install.js";import{
+terminalSafe as h}from"../printable.js";import{allowedSlugs as d}from"../slug_consent.js";import{wrap as c}from"../term.js";const k=o=>d(o,e(o));async function C(o){
+const t=a({env:o.env,home:o.home});if(t.kind!=="ok"||e(o.home).length===0)return;await p({env:o.env,home:o.home,credential:t.credential,patient:{timeoutMs:l,held:true},
+now:o.now})}const s=(o,t)=>f(o.env,o.selfPath,[i.connect,...t].join(" "));const u=o=>o.length<2?o.join():`${o.slice(0,-1).join(", ")} and ${o.at(-1)}`;const O=(o,t,n)=>t.
+length===0?[]:c(m.waitForAccount(u(t.map(r=>h(r))),t.length,s(o,t)),n);export{C as askAboutHeld,s as turnOnThere,O as waitingLines,k as waitingNames};

@@ -1,185 +1,30 @@
-/**
- * THE MOVE OF LOCAL MODE'S HISTORY TO AN ACCOUNT, as it stands on disk: what somebody said yes to, what is done, and the request that is under way. In the
- * cloud's own folder. `status`, `connect` and the upload worker look at it; `commands/upload_history.ts` does the work.
- */
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { writeFileAtomic } from "./atomic_write.js";
-import { claimPath, isRunning, lockHolder, lockIsHeld } from "./hooks/fire_lock.js";
-import { machineDir } from "./mode.js";
-import { repoKeyDigest, sessionFileStem, stateDir } from "./paths.js";
-/** Was everything of `other` said yes to with `one`? */
-export const covers = (one, other) => one.end >= other.end && Object.entries(other.agents).every(([file, end]) => (one.agents[file] ?? 0) >= end);
-export const copyName = ({ id, repo }) => `${id} ${repo}`;
-const folder = (home) => join(stateDir(home), "history-upload");
-const at = (home, name) => join(folder(home), name);
-const STALE_MS = 10 * 60_000;
-function readJson(path) {
-    try {
-        return JSON.parse(readFileSync(path, "utf8"));
-    }
-    catch {
-        return null;
-    }
-}
-const write = (home, name, value) => {
-    mkdirSync(folder(home), { recursive: true, mode: 0o700 });
-    writeFileAtomic(at(home, name), JSON.stringify(value), 0o600);
-};
-export function readPlan(home) {
-    const plan = readJson(at(home, "plan.json"));
-    return typeof plan?.identity === "string" && typeof plan.repos === "object" && plan.repos !== null && Array.isArray(plan.sessions) ? { identity: plan.identity, repos: plan.repos, sessions: plan.sessions } : null;
-}
-/** A yes joins what is still under way for the same account. ⛔ A plan that is finished is over: it says nothing about what is recorded later. */
-export function savePlan(home, plan) {
-    const last = readPlan(home);
-    const before = last?.identity === plan.identity && moveIsOpen(home) ? last : null;
-    // Asked for again, what couldn't be taken gets another try.
-    if (!isMoving(home) && readDone(home).some(({ kind }) => kind === "left"))
-        writeFileAtomic(at(home, "done.jsonl"), readDone(home).flatMap((one) => (one.kind === "left" ? [] : [`\n${JSON.stringify(one)}`])).join(""), 0o600);
-    const agreedMs = Date.now();
-    const sessions = [...new Map([...(before?.sessions ?? []), ...plan.sessions.map((one) => ({ ...one, agreedMs }))].map((one) => [copyName(one), one])).values()];
-    write(home, "plan.json", { identity: plan.identity, repos: { ...before?.repos, ...plan.repos }, sessions });
-    // ⛔ After the plan: a move under way writes "finished" and then reads the plan again. There may be more to do now, and whoever does it counts anew.
-    saveCounted(home, sessions.length, false);
-}
-/** The upload that a yes for this account started and that isn't finished. */
-export function openPlan(home, identity) {
-    const plan = readPlan(home);
-    return plan?.identity === identity && moveIsOpen(home) ? plan : null;
-}
-/** ⛔ The last answer counts: after a no, only what is done stays in the plan, for `status`. A move that is under way sees that before its next request. False: there was nothing to stop. */
-export function stopPlan(home, identity) {
-    const plan = openPlan(home, identity);
-    if (plan === null)
-        return false;
-    const done = readDone(home).filter((one) => one.account === identity && one.kind !== "known");
-    const sessions = plan.sessions.filter((one) => done.some((other) => copyName(other) === copyName(one) && isUpto(other, one.end)));
-    if (sessions.length === 0)
-        rmSync(at(home, "plan.json"), { force: true });
-    else
-        write(home, "plan.json", { ...plan, sessions });
-    saveCounted(home, sessions.length, true);
-    return true;
-}
-/** When this copy was said yes to, by the plan as it is now. After a no it isn't in there. */
-export const agreedTo = (home, copy) => readPlan(home)?.sessions.find((one) => copyName(one) === copyName(copy))?.agreedMs;
-/** Is all of this plan still asked for? More can have been added. */
-export function isStillAsked(home, { identity, sessions }) {
-    const now = readPlan(home);
-    const names = new Set(now?.sessions.map(copyName));
-    return now?.identity === identity && sessions.every((one) => names.has(copyName(one)));
-}
-/** Is there nothing more to do for it? */
-export const isSettled = ({ kind }) => kind === "moved" || kind === "there";
-export const isUpto = (one, end) => (one.upto ?? Infinity) >= end;
-export const readDone = (home) => doneIn(at(home, "done.jsonl"));
-const cloudFolder = (home) => join(machineDir(home), "state", "history-upload");
-/** Asked from local mode, whose own folder is another one. Only `known` says nothing about what is there. */
-export function movedAs(home, sessionId) {
-    const its = doneIn(join(cloudFolder(home), "done.jsonl")).filter(({ id, kind }) => id === sessionId && kind !== "left");
-    return its.find(isSettled) ?? its[0];
-}
-/** In how many repositories the account has it as far as this, because somebody said yes. In either mode. `size`: past that nothing is meant that is in the file now. */
-export const movedUpto = (home, sessionId, end, size) => new Set(doneIn(join(cloudFolder(home), "done.jsonl")).filter((one) => one.id === sessionId && isSettled(one) && one.upto !== undefined && isUpto(one, end) && one.upto <= size).map(({ repo }) => repo)).size;
-function doneIn(path) {
-    try {
-        return readFileSync(path, "utf8").split("\n").flatMap((line) => {
-            try {
-                return line === "" ? [] : [JSON.parse(line)];
-            }
-            catch {
-                return []; // a line that was cut off: the session is asked about again
-            }
-        });
-    }
-    catch {
-        return [];
-    }
-}
-export function noteDone(home, done) {
-    mkdirSync(folder(home), { recursive: true, mode: 0o700 });
-    // The line break first: what a stop in the middle of a line left stays a line of its own.
-    appendFileSync(at(home, "done.jsonl"), `\n${JSON.stringify(done)}`, { mode: 0o600 });
-    if (done.kind !== "known")
-        for (const name of [nowName(done), waitName(done.id)])
-            rmSync(at(home, name), { force: true });
-}
-/** One file for each session and repository, because the move and a hook's upload can each be at one. Null: every answer was heard, and nothing was left out. */
-const nowName = ({ id, repo }) => `now-${sessionFileStem(id)}-${repoKeyDigest(repo)}.json`;
-export const readNow = (home, id, repo) => readJson(at(home, nowName({ id, repo })));
-export const saveNow = (home, now) => (now.shas.length + now.lost.length === 0 && !now.partly ? rmSync(at(home, nowName(now)), { force: true }) : write(home, nowName(now), now));
-/**
- * Local's package gave no answer when a session needed it. The first time is kept until it answers again: from then on a session's patience counts, and `status`
- * says so. In the cloud's own folder, whoever asks: `why --local` works in the other one.
- */
-/** The erase in the account that also started one here, so that a cancel there takes back that one and no other. */
-const pairName = (conversationId) => `erased-${sessionFileStem(conversationId.toLowerCase())}.json`;
-export const pairOf = (home, conversationId) => readJson(at(home, pairName(conversationId)));
-export const notePair = (home, conversationId, copy) => copy === null ? rmSync(at(home, pairName(conversationId)), { force: true }) : write(home, pairName(conversationId), copy);
-/** The erase here was cancelled or asked for on its own: from now on it isn't the one that an erase in the account started. `id`: the session's in local mode. */
-export function endPairs(home, id) {
-    let names = [];
-    try {
-        names = readdirSync(cloudFolder(home)).filter((name) => name.startsWith("erased-"));
-    }
-    catch {
-        // Nothing was ever moved from here.
-    }
-    for (const name of names)
-        if (readJson(join(cloudFolder(home), name))?.id?.toLowerCase() === id.toLowerCase())
-            rmSync(join(cloudFolder(home), name), { force: true });
-}
-const troublePath = (home) => join(cloudFolder(home), "trouble.json");
-export const troubleSince = (home) => readJson(troublePath(home))?.since ?? null;
-export function noteTrouble(home, is) {
-    if (!is)
-        return rmSync(troublePath(home), { force: true });
-    if (troubleSince(home) !== null)
-        return;
-    mkdirSync(dirname(troublePath(home)), { recursive: true, mode: 0o700 });
-    writeFileAtomic(troublePath(home), JSON.stringify({ since: Date.now() }), 0o600);
-}
-/** How long a session waits for the package before it goes without it. */
-const PATIENCE_MS = 10 * 60_000;
-const waitName = (id) => `wait-${sessionFileStem(id)}.json`;
-/**
- * The package gave no answer for this session. May it still wait? ⛔ The session's own first time counts too, until the session is done: the package can fail
- * for one session alone, and its answers to all the others would start the patience anew each time.
- */
-export function mayWait(home, id) {
-    noteTrouble(home, true);
-    const now = Date.now();
-    const own = readJson(at(home, waitName(id)))?.since;
-    if (own === undefined)
-        write(home, waitName(id), { since: now });
-    return now - Math.min(own ?? now, troubleSince(home) ?? now) < PATIENCE_MS;
-}
-/** How many copies there are to upload, whether every one was tried, and whether the move waits for one that was used a short while ago. */
-export const saveCounted = (home, of, finished, waits = false) => write(home, "counted.json", { of, finished, ...(waits ? { waits } : {}) });
-const isMoving = (home) => {
-    const holder = lockHolder(at(home, "lock"));
-    return holder !== null && isRunning(holder) && lockIsHeld(at(home, "lock"), STALE_MS);
-};
-export function claimMove(home) {
-    mkdirSync(folder(home), { recursive: true, mode: 0o700 });
-    if (!isMoving(home))
-        rmSync(at(home, "lock"), { force: true });
-    return claimPath(at(home, "lock"), STALE_MS);
-}
-/** Null: nobody asked for it on this computer. */
-export function historyView(home) {
-    if (readPlan(home) === null)
-        return null;
-    const plan = readPlan(home);
-    const planned = new Map(plan?.sessions.map((one) => [copyName(one), one.end]));
-    // A session that went twice counts once, as it was the last time.
-    const done = [...new Map(readDone(home).filter((one) => one.account === plan?.identity && one.kind !== "known" && isUpto(one, planned.get(copyName(one)) ?? Infinity) && planned.has(copyName(one))).map((one) => [copyName(one), one])).values()];
-    const { of = 0, finished = false, waits = false } = readJson(at(home, "counted.json")) ?? {};
-    const count = (kind) => done.filter((one) => one.kind === kind).length;
-    return { moved: count("moved"), there: count("there"), left: count("left"), of: Math.max(of, done.length), running: isMoving(home), finished, waits };
-}
-/** Is there something left to move, with nobody at it? Cheap: the upload worker asks at every start. */
-export const moveWaits = (home) => readPlan(home) !== null && moveIsOpen(home) && !isMoving(home);
-const moveIsOpen = (home) => readJson(at(home, "counted.json"))?.finished !== true;
-//# sourceMappingURL=history_state.js.map
+import{appendFileSync as T,mkdirSync as g,readdirSync as _,readFileSync as A,rmSync as p}from"node:fs";import{dirname as E,join as u}from"node:path";import{writeFileAtomic as M}from"./atomic_write.js";
+import{claimPath as W,isRunning as H,lockHolder as U,lockIsHeld as z}from"./hooks/fire_lock.js";import{machineDir as K}from"./mode.js";import{repoKeyDigest as R,
+sessionFileStem as N,stateDir as V}from"./paths.js";const nt=(t,n)=>t.end>=n.end&&Object.entries(n.agents).every(([e,s])=>(t.agents[e]??0)>=s);const a=({id:t,repo:n})=>`${t}\
+ ${n}`;const w=t=>u(V(t),"history-upload");const r=(t,n)=>u(w(t),n);const J=10*6e4;function f(t){try{return JSON.parse(A(t,"utf8"))}catch{return null}}const y=(t,n,e)=>{
+g(w(t),{recursive:true,mode:448});M(r(t,n),JSON.stringify(e),384)};function d(t){const n=f(r(t,"plan.json"));return typeof n?.identity==="string"&&typeof n.repos===
+"object"&&n.repos!==null&&Array.isArray(n.sessions)?{identity:n.identity,repos:n.repos,sessions:n.sessions}:null}function et(t,n){const e=d(t);const s=e?.identity===
+n.identity&&b(t)?e:null;if(!m(t)&&j(t).some(({kind:i})=>i==="left"))M(r(t,"done.jsonl"),j(t).flatMap(i=>i.kind==="left"?[]:[`
+${JSON.stringify(i)}`]).join(""),384);const o=Date.now();const l=[...new Map([...s?.sessions??[],...n.sessions.map(i=>({...i,agreedMs:o}))].map(i=>[a(i),i])).values()];
+y(t,"plan.json",{identity:n.identity,repos:{...s?.repos,...n.repos},sessions:l});I(t,l.length,false)}function q(t,n){const e=d(t);return e?.identity===n&&b(t)?e:
+null}function st(t,n){const e=q(t,n);if(e===null)return false;const s=j(t).filter(l=>l.account===n&&l.kind!=="known");const o=e.sessions.filter(l=>s.some(i=>a(i)===
+a(l)&&O(i,l.end)));if(o.length===0)p(r(t,"plan.json"),{force:true});else y(t,"plan.json",{...e,sessions:o});I(t,o.length,true);return true}const ot=(t,n)=>d(t)?.
+sessions.find(e=>a(e)===a(n))?.agreedMs;function rt(t,{identity:n,sessions:e}){const s=d(t);const o=new Set(s?.sessions.map(a));return s?.identity===n&&e.every(
+l=>o.has(a(l)))}const C=({kind:t})=>t==="moved"||t==="there";const O=(t,n)=>(t.upto??Infinity)>=n;const j=t=>P(r(t,"done.jsonl"));const x=t=>u(K(t),"state","his\
+tory-upload");function it(t,n){const e=P(u(x(t),"done.jsonl")).filter(({id:s,kind:o})=>s===n&&o!=="left");return e.find(C)??e[0]}const ct=(t,n,e,s)=>new Set(P(u(
+x(t),"done.jsonl")).filter(o=>o.id===n&&C(o)&&o.upto!==void 0&&O(o,e)&&o.upto<=s).map(({repo:o})=>o)).size;function P(t){try{return A(t,"utf8").split("\n").flatMap(
+n=>{try{return n===""?[]:[JSON.parse(n)]}catch{return[]}})}catch{return[]}}function lt(t,n){g(w(t),{recursive:true,mode:448});T(r(t,"done.jsonl"),`
+${JSON.stringify(n)}`,{mode:384});if(n.kind!=="known")for(const e of[v(n),$(n.id)])p(r(t,e),{force:true})}const v=({id:t,repo:n})=>`now-${N(t)}-${R(n)}.json`;const at=(t,n,e)=>f(
+r(t,v({id:n,repo:e})));const ut=(t,n)=>n.shas.length+n.lost.length===0&&!n.partly?p(r(t,v(n)),{force:true}):y(t,v(n),n);const D=t=>`erased-${N(t.toLowerCase())}\
+.json`;const ft=(t,n)=>f(r(t,D(n)));const pt=(t,n,e)=>e===null?p(r(t,D(n)),{force:true}):y(t,D(n),e);function dt(t,n){let e=[];try{e=_(x(t)).filter(s=>s.startsWith(
+"erased-"))}catch{}for(const s of e)if(f(u(x(t),s))?.id?.toLowerCase()===n.toLowerCase())p(u(x(t),s),{force:true})}const S=t=>u(x(t),"trouble.json");const F=t=>f(
+S(t))?.since??null;function B(t,n){if(!n)return p(S(t),{force:true});if(F(t)!==null)return;g(E(S(t)),{recursive:true,mode:448});M(S(t),JSON.stringify({since:Date.
+now()}),384)}const G=10*6e4;const $=t=>`wait-${N(t)}.json`;function yt(t,n){B(t,true);const e=Date.now();const s=f(r(t,$(n)))?.since;if(s===void 0)y(t,$(n),{since:e});
+return e-Math.min(s??e,F(t)??e)<G}const I=(t,n,e,s=false)=>y(t,"counted.json",{of:n,finished:e,...s?{waits:s}:{}});const m=t=>{const n=U(r(t,"lock"));return n!==
+null&&H(n)&&z(r(t,"lock"),J)};function xt(t){g(w(t),{recursive:true,mode:448});if(!m(t))p(r(t,"lock"),{force:true});return W(r(t,"lock"),J)}function gt(t){if(d(
+t)===null)return null;const n=d(t);const e=new Map(n?.sessions.map(c=>[a(c),c.end]));const s=[...new Map(j(t).filter(c=>c.account===n?.identity&&c.kind!=="known"&&
+O(c,e.get(a(c))??Infinity)&&e.has(a(c))).map(c=>[a(c),c])).values()];const{of:o=0,finished:l=false,waits:i=false}=f(r(t,"counted.json"))??{};const k=c=>s.filter(
+L=>L.kind===c).length;return{moved:k("moved"),there:k("there"),left:k("left"),of:Math.max(o,s.length),running:m(t),finished:l,waits:i}}const wt=t=>d(t)!==null&&
+b(t)&&!m(t);const b=t=>f(r(t,"counted.json"))?.finished!==true;export{ot as agreedTo,xt as claimMove,a as copyName,nt as covers,dt as endPairs,gt as historyView,C as isSettled,rt as isStillAsked,O as isUpto,yt as mayWait,wt as moveWaits,
+it as movedAs,ct as movedUpto,lt as noteDone,pt as notePair,B as noteTrouble,q as openPlan,ft as pairOf,j as readDone,at as readNow,d as readPlan,I as saveCounted,
+ut as saveNow,et as savePlan,st as stopPlan,F as troubleSince};

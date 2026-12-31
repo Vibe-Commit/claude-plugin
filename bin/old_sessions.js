@@ -1,207 +1,27 @@
-/**
- * READING OLD SESSIONS INTO LOCAL MODE: what its process (`commands/read_old_sessions.ts`) leaves on disk for the others.
- *
- * Beside the client's own state: the list of sessions somebody said yes to, how far the reading is, a lock while it runs, and the sessions a question needs first.
- * ⛔ The list holds names of files and folders, never text, and it is no permission: each session is asked about again before it is read.
- *
- * `status`, `why` and the guard load this file. It loads the reading itself only when a question needs a session now.
- */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { writeFileAtomic } from "./atomic_write.js";
-import { grantsUnreadable, isCaptureAllowed } from "./consent.js";
-import { readErased } from "./erased_list.js";
-import { isRunning, lockHolder } from "./hooks/fire_lock.js";
-import { claimHeldForUs, claimPath, lockIsHeld } from "./lock_file.js";
-import { looksAtLocal, switchesToCloud } from "./mode.js";
-import { onDisk } from "./packed_sessions.js";
-import { stateDir } from "./paths.js";
-const at = (home, name) => join(stateDir(home), "old-sessions", name);
-/** Longer than the largest session's file takes from one sign of life to the next. */
-const STALE_MS = 10 * 60_000;
-/** Is somebody reading? A process that was killed left its lock, and nobody reads any more. */
-function isReading(home) {
-    const holder = lockHolder(at(home, "lock"));
-    return holder !== null && isRunning(holder) && lockIsHeld(at(home, "lock"), STALE_MS);
-}
-/** For the process that reads. The command that started it may have taken the lock for it, before or just now (`holdFor`). */
-export function claimReading(home) {
-    const path = at(home, "lock");
-    const held = claimHeldForUs(path);
-    if (held?.refresh() === true)
-        return held;
-    clearDeadLock(home);
-    return claimPath(path, STALE_MS) ?? claimHeldForUs(path);
-}
-/** Before a process is started that will hold it. ⛔ Not after: by then the lock can be its own. */
-export function clearDeadLock(home) {
-    if (!isReading(home))
-        rmSync(at(home, "lock"), { force: true });
-}
-/** Take the lock for the process just started: until it has come that far itself, it would look as if nobody were reading. If it ends before, the lock counts for nothing. */
-export function holdFor(home, pid) {
-    claimPath(at(home, "lock"), STALE_MS, pid);
-}
-function readJson(path) {
-    try {
-        const value = JSON.parse(readFileSync(path, "utf8"));
-        return value !== null && typeof value === "object" ? value : null;
-    }
-    catch {
-        return null;
-    }
-}
-export function saveList(home, list) {
-    mkdirSync(dirname(at(home, "list.json")), { recursive: true, mode: 0o700 });
-    writeFileAtomic(at(home, "list.json"), JSON.stringify(list), 0o600);
-}
-export function readList(home) {
-    const { repos, parents } = readJson(at(home, "list.json")) ?? {};
-    return { repos: Array.isArray(repos) ? repos : [], parents: Array.isArray(parents) ? parents : [] };
-}
-export function saveProgress(home, progress) {
-    try {
-        mkdirSync(dirname(at(home, "progress.json")), { recursive: true, mode: 0o700 });
-        writeFileAtomic(at(home, "progress.json"), JSON.stringify({ ...progress, by: process.pid }), 0o600);
-    }
-    catch {
-        // Only what `status` shows.
-    }
-}
-/** How far it is. Null: nobody has asked for it on this computer. */
-export function readingNow(home) {
-    const saved = readJson(at(home, "progress.json"));
-    const running = isReading(home);
-    if (saved === null)
-        return running ? { done: 0, of: 0, failed: 0, nowhere: 0, never: 0, running } : null;
-    const count = (value) => (typeof value === "number" && value >= 0 ? value : 0);
-    return { done: count(saved.done), of: count(saved.of), failed: count(saved.failed), nowhere: count(saved.nowhere), never: neverInChosen(home), running };
-}
-/** How many of them were really read. One that was tried and failed is dealt with, and not read. */
-export const readIn = ({ done, failed }) => Math.max(0, done - failed);
-const rows = (value) => (Array.isArray(value) ? value.filter((one) => one !== null && typeof one === "object") : []);
-/** Those of the readings before that can't be read any more. */
-export const neverRead = (home) => rows(readJson(at(home, "progress.json"))?.never).filter(({ id }) => typeof id === "string");
-/** What the last reading left, by its own numbers. */
-export function leftBefore(home) {
-    const saved = readJson(at(home, "progress.json"));
-    const number = (value) => (typeof value === "number" ? value : 0);
-    return { left: rows(saved?.left), outside: number(saved?.outside), silent: number(saved?.silent) };
-}
-/** Is this place chosen now? Each is asked about once. */
-function chosenNow(home) {
-    const known = new Map();
-    return ({ slug, commonDir, clone }) => {
-        if (typeof slug !== "string" || typeof commonDir !== "string" || typeof clone !== "string")
-            return false;
-        const key = JSON.stringify([slug, commonDir, clone]);
-        const is = known.get(key) ?? isCaptureAllowed(home, { worktree: clone, consent: commonDir }, () => slug);
-        known.set(key, is);
-        return is;
-    };
-}
-function neverHere(home, isChosen = chosenNow(home)) {
-    const [never, erased] = [neverRead(home), readErased(home)];
-    return never.filter((one) => erased !== "unreadable" && !erased.has(one.id) && (one.slug === undefined || isChosen(one)));
-}
-const neverInChosen = (home, isChosen = chosenNow(home)) => neverHere(home, isChosen).length;
-/** When those that can't be read any more were last written, as far as that is known: none of them made a commit later than that. ⛔ Asked of the file while it's there: somebody can go on with one that the package didn't take. */
-export const neverReadEnds = (home) => neverHere(home).flatMap(({ lastMs, path }) => {
-    try {
-        if (typeof path === "string")
-            return [statSync(path).mtimeMs];
-    }
-    catch {
-        // It's gone, or packed: then nobody goes on with it.
-    }
-    return typeof lastMs === "number" ? [lastMs] : [];
-});
-const MOST = 999_999;
-/**
- * How many old sessions that somebody said yes to are left, for the package, which can't know it: `<n>; running=<0|1>; failed=<m>`, in what is chosen now. `n` is an
- * upper bound. ⛔ Null when it can't be worked out, never a 0 then: with a 0 an answer may say that a commit has no session.
- */
-export function oldSessionsLeft(home) {
-    if (looksAtLocal(home) || grantsUnreadable(home))
-        return null;
-    const holder = isReading(home) ? lockHolder(at(home, "lock")) : null;
-    const said = (left, failed) => `${Math.min(left, MOST)}; running=${holder === null ? 0 : 1}; failed=${Math.min(failed, MOST)}`;
-    const saved = readJson(at(home, "progress.json"));
-    // Nobody ever said yes, or the first reading hasn't made its plan yet.
-    if (saved === null)
-        return existsSync(at(home, "progress.json")) ? null : said(holder === null ? 0 : 1, 0);
-    const isChosen = chosenNow(home);
-    const number = (value) => (typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0);
-    const left = Array.isArray(saved.left)
-        ? rows(saved.left).filter(isChosen).reduce((sum, one) => sum + number(one.count), 0) + number(saved.outside) + number(saved.silent)
-        // Left by 0.30.1, which didn't say of which repository, nor which of the failed ones can be tried again.
-        : Math.max(0, number(saved.of) - number(saved.done)) + number(saved.failed);
-    // ⛔ Between its lock and its first number a reading leaves those of the one before, which can be 0.
-    return said(holder !== null && saved.by !== holder ? Math.max(1, left) : left, neverInChosen(home, isChosen));
-}
-/** The sessions a question asked for and couldn't have in time: read next. */
-export function takeAskedFor(home) {
-    try {
-        const ids = readFileSync(at(home, "next"), "utf8").split("\n").filter((id) => id !== "");
-        rmSync(at(home, "next"), { force: true });
-        return ids;
-    }
-    catch {
-        return [];
-    }
-}
-export function askFor(home, ids) {
-    try {
-        appendFileSync(at(home, "next"), ids.map((id) => `${id}\n`).join(""), { mode: 0o600 });
-    }
-    catch {
-        // They come in their turn.
-    }
-}
-/** Somebody waits for an answer: no more than this is read for it, in bytes and in time. */
-const FIRST_BYTES = 12 * 1024 * 1024;
-const FIRST_MS = 8_000;
-/**
- * Asked after the way back (`why --local`): did somebody go on with the session since? Then it isn't read. ⛔ It would be read to its end, and what was typed since
- * would count as typed in local mode (`recordedTo`), so the session would wait.
- */
-function goesOnInCloud(home, path) {
-    try {
-        return looksAtLocal(home) && statSync(onDisk(path)).mtimeMs >= (switchesToCloud(home).at(-1) ?? Infinity);
-    }
-    catch {
-        // It can't be read either.
-        return false;
-    }
-}
-/** The sessions an answer said it needs (`x-read-first`). False when the question needn't be asked again. */
-export async function readFirst(home, env, header) {
-    let ids;
-    try {
-        ids = JSON.parse(header);
-    }
-    catch {
-        return false;
-    }
-    if (!Array.isArray(ids))
-        return false;
-    const wanted = new Set(ids.filter((id) => typeof id === "string"));
-    const { repos, parents } = readList(home);
-    const listed = [...repos, ...parents].filter(({ sessionId, path }) => sessionId !== null && wanted.has(sessionId) && !goesOnInCloud(home, path));
-    if (listed.length === 0)
-        return false;
-    const small = listed.reduce((bytes, { size }) => bytes + size, 0) <= FIRST_BYTES;
-    let timer;
-    const read = small &&
-        (await Promise.race([
-            import("./commands/read_old_sessions.js").then(({ readThese }) => readThese(home, env, listed)).catch(() => false),
-            new Promise((resolve) => {
-                timer = setTimeout(() => resolve(false), FIRST_MS);
-            }),
-        ]));
-    clearTimeout(timer);
-    if (!read)
-        askFor(home, listed.map(({ sessionId }) => sessionId));
-    return read;
-}
-//# sourceMappingURL=old_sessions.js.map
+import{appendFileSync as R,existsSync as J,mkdirSync as k,readFileSync as w,rmSync as A,statSync as j}from"node:fs";import{dirname as b,join as L}from"node:path";
+import{writeFileAtomic as M}from"./atomic_write.js";import{grantsUnreadable as _,isCaptureAllowed as C}from"./consent.js";import{readErased as E}from"./erased_list.js";
+import{isRunning as H,lockHolder as F}from"./hooks/fire_lock.js";import{claimHeldForUs as h,claimPath as v,lockIsHeld as P}from"./lock_file.js";import{looksAtLocal as N,
+switchesToCloud as $}from"./mode.js";import{onDisk as B}from"./packed_sessions.js";import{stateDir as U}from"./paths.js";const o=(r,t)=>L(U(r),"old-sessions",t);
+const d=10*6e4;function y(r){const t=F(o(r,"lock"));return t!==null&&H(t)&&P(o(r,"lock"),d)}function ir(r){const t=o(r,"lock");const e=h(t);if(e?.refresh()===true)
+return e;D(r);return v(t,d)??h(t)}function D(r){if(!y(r))A(o(r,"lock"),{force:true})}function cr(r,t){v(o(r,"lock"),d,t)}function u(r){try{const t=JSON.parse(w(
+r,"utf8"));return t!==null&&typeof t==="object"?t:null}catch{return null}}function lr(r,t){k(b(o(r,"list.json")),{recursive:true,mode:448});M(o(r,"list.json"),JSON.
+stringify(t),384)}function Y(r){const{repos:t,parents:e}=u(o(r,"list.json"))??{};return{repos:Array.isArray(t)?t:[],parents:Array.isArray(e)?e:[]}}function ar(r,t){
+try{k(b(o(r,"progress.json")),{recursive:true,mode:448});M(o(r,"progress.json"),JSON.stringify({...t,by:process.pid}),384)}catch{}}function fr(r){const t=u(o(r,
+"progress.json"));const e=y(r);if(t===null)return e?{done:0,of:0,failed:0,nowhere:0,never:0,running:e}:null;const n=s=>typeof s==="number"&&s>=0?s:0;return{done:n(
+t.done),of:n(t.of),failed:n(t.failed),nowhere:n(t.nowhere),never:I(r),running:e}}const ur=({done:r,failed:t})=>Math.max(0,r-t);const m=r=>Array.isArray(r)?r.filter(
+t=>t!==null&&typeof t==="object"):[];const q=r=>m(u(o(r,"progress.json"))?.never).filter(({id:t})=>typeof t==="string");function pr(r){const t=u(o(r,"progress.j\
+son"));const e=n=>typeof n==="number"?n:0;return{left:m(t?.left),outside:e(t?.outside),silent:e(t?.silent)}}function g(r){const t=new Map;return({slug:e,commonDir:n,
+clone:s})=>{if(typeof e!=="string"||typeof n!=="string"||typeof s!=="string")return false;const l=JSON.stringify([e,n,s]);const a=t.get(l)??C(r,{worktree:s,consent:n},
+()=>e);t.set(l,a);return a}}function T(r,t=g(r)){const[e,n]=[q(r),E(r)];return e.filter(s=>n!=="unreadable"&&!n.has(s.id)&&(s.slug===void 0||t(s)))}const I=(r,t=g(
+r))=>T(r,t).length;const dr=r=>T(r).flatMap(({lastMs:t,path:e})=>{try{if(typeof e==="string")return[j(e).mtimeMs]}catch{}return typeof t==="number"?[t]:[]});const O=999999;
+function yr(r){if(N(r)||_(r))return null;const t=y(r)?F(o(r,"lock")):null;const e=(i,f)=>`${Math.min(i,O)}; running=${t===null?0:1}; failed=${Math.min(f,O)}`;const n=u(
+o(r,"progress.json"));if(n===null)return J(o(r,"progress.json"))?null:e(t===null?0:1,0);const s=g(r);const l=i=>typeof i==="number"&&Number.isInteger(i)&&i>=0?i:
+0;const a=Array.isArray(n.left)?m(n.left).filter(s).reduce((i,f)=>i+l(f.count),0)+l(n.outside)+l(n.silent):Math.max(0,l(n.of)-l(n.done))+l(n.failed);return e(t!==
+null&&n.by!==t?Math.max(1,a):a,I(r,s))}function mr(r){try{const t=w(o(r,"next"),"utf8").split("\n").filter(e=>e!=="");A(o(r,"next"),{force:true});return t}catch{
+return[]}}function z(r,t){try{R(o(r,"next"),t.map(e=>`${e}
+`).join(""),{mode:384})}catch{}}const G=12*1024*1024;const K=8e3;function Q(r,t){try{return N(r)&&j(B(t)).mtimeMs>=($(r).at(-1)??Infinity)}catch{return false}}async function gr(r,t,e){
+let n;try{n=JSON.parse(e)}catch{return false}if(!Array.isArray(n))return false;const s=new Set(n.filter(c=>typeof c==="string"));const{repos:l,parents:a}=Y(r);const i=[
+...l,...a].filter(({sessionId:c,path:p})=>c!==null&&s.has(c)&&!Q(r,p));if(i.length===0)return false;const f=i.reduce((c,{size:p})=>c+p,0)<=G;let x;const S=f&&await Promise.
+race([import("./commands/read_old_sessions.js").then(({readThese:c})=>c(r,t,i)).catch(()=>false),new Promise(c=>{x=setTimeout(()=>c(false),K)})]);clearTimeout(x);
+if(!S)z(r,i.map(({sessionId:c})=>c));return S}export{z as askFor,ir as claimReading,D as clearDeadLock,cr as holdFor,pr as leftBefore,q as neverRead,dr as neverReadEnds,yr as oldSessionsLeft,gr as readFirst,
+ur as readIn,Y as readList,fr as readingNow,lr as saveList,ar as saveProgress,mr as takeAskedFor};
