@@ -1,85 +1,16 @@
-/**
- * What `status` says about the account: when agents stop being able to read, who signed in during the last week, and what is waiting to be
- * deleted. Some accounts have no email address to send these to, so this is where such a person sees them.
- *
- * It never fails `status`: without an answer it prints what this machine knows by itself.
- */
-import { COMMANDS, shortDate, STATUS, URLS } from "../copy/index.js";
-import { ACCOUNT, ACCOUNT_STATUS, MACHINES } from "../copy/account.js";
-import { loadCredential } from "../credential.js";
-import { endDateText } from "../credential_meta.js";
-import { channelCommand, signInCommandFor } from "../install.js";
-import { erasesIn, machinesIn } from "../oauth/account.js";
-import { loadSession } from "../oauth/session.js";
-import { credentialFingerprint } from "../post.js";
-import { terminalSafe } from "../printable.js";
-import { readingEndsAtMs, RENEW_WITHIN_MS } from "../reading_end.js";
-import { wrap } from "../term.js";
-import { requestAccount } from "./account_request.js";
-import { dueText } from "./erase.js";
-import { howSignedIn } from "./machines.js";
-/** `status` is run to look at something quickly, so it doesn't wait long for this part. */
-const TIMEOUT_MS = 3_000;
-/**
- * How to revoke this machine: its command, or the website. ⛔ The command only where uploads go out with the credential the saved sign-in
- * made. After `auth --paste`, or with `VIBECOMMIT_TOKEN` set, they go out with another one, and would go on after the machine is revoked. A
- * sign-in from before 0.19.1 doesn't say which one it made.
- */
-export function revokeThisMachine(ctx) {
-    const signIn = loadSession(ctx.home);
-    const uploads = loadCredential({ env: ctx.env, home: ctx.home });
-    if (signIn.kind === "ok" && uploads.kind === "ok" && signIn.session.uploadCredential === credentialFingerprint(uploads.credential)) {
-        const { machineId } = signIn.session;
-        if (machineId !== undefined)
-            return [STATUS.revokeMachineLabel, channelCommand(ctx.env, ctx.selfPath, COMMANDS.machinesRevoke(terminalSafe(machineId.slice(0, 8))))];
-    }
-    return [STATUS.revokeLabel, URLS.settings];
-}
-export async function accountStatusLines(ctx, deps) {
-    // A machine that only uploads, such as a build server, has nothing here.
-    if (loadSession(ctx.home).kind !== "ok")
-        return [];
-    const command = (text) => channelCommand(ctx.env, ctx.selfPath, text);
-    const renew = signInCommandFor(ctx.env, ctx.selfPath);
-    const nowMs = ctx.now().getTime();
-    const paragraph = (text) => ["", ...wrap(text, 2)];
-    const answer = await requestAccount(ctx, { timeoutMs: TIMEOUT_MS, ...deps }, "/cli/status");
-    // A server from before these routes.
-    if (answer.kind === "refused")
-        return [];
-    if (answer.kind === "not-authorized" && answer.authorized.kind === "expired") {
-        const { machineRevoked, error } = answer.authorized;
-        return paragraph(machineRevoked === true ? ACCOUNT_STATUS.revoked : (error === "sign_in_again" ? ACCOUNT_STATUS.signInAgain : ACCOUNT_STATUS.readingEnded)(renew));
-    }
-    const served = answer.kind === "ok" ? Date.parse(String(answer.doc.reading_ends_at)) : Number.NaN;
-    const ends = Number.isFinite(served) ? served : readingEndsAtMs(ctx.home);
-    const date = ends !== null && ends - nowMs < RENEW_WITHIN_MS ? endDateText(new Date(ends).toISOString()) : null;
-    const lines = date === null ? [] : paragraph(ACCOUNT_STATUS.readingEnds(date, renew));
-    if (answer.kind !== "ok")
-        return [...lines, ...paragraph(ACCOUNT_STATUS.unchecked)];
-    const recent = machinesIn(answer.doc.recent_sign_ins);
-    const signIn = (machine) => {
-        const label = `${terminalSafe(machine.label)}${machine.current ? ` (${MACHINES.thisMachine})` : ""}`;
-        const at = machine.atMs === null ? "" : shortDate(machine.atMs, nowMs);
-        const line = ACCOUNT_STATUS.recentLine(label, at, machine.revoked ? MACHINES.revokedOnly : (howSignedIn(machine) ?? ""));
-        const ended = machine.current || machine.revoked;
-        return [...wrap(line, 4), ...(ended ? [] : wrap(ACCOUNT_STATUS.notYours(command(COMMANDS.machinesRevoke(machine.shortId))), 6))];
-    };
-    const open = erasesIn(answer.doc.waiting_deletions);
-    const deletion = (session) => {
-        const name = [session.atMs === null ? null : shortDate(session.atMs, nowMs), session.agent === null ? null : ACCOUNT.agent(session.agent), session.repo]
-            .filter((part) => part !== null)
-            .map((part) => terminalSafe(part))
-            .join(" ");
-        const shown = name === "" ? session.conversation : name;
-        if (session.status !== "waiting")
-            return wrap(ACCOUNT_STATUS.deleting(shown), 4);
-        return [...wrap(ACCOUNT_STATUS.waitingLine(shown, dueText(session)), 4), ...wrap(ACCOUNT_STATUS.toCancel(command(COMMANDS.eraseCancel(session.conversation))), 6)];
-    };
-    return [
-        ...lines,
-        ...(recent.length === 0 ? [] : [...paragraph(ACCOUNT_STATUS.recent), ...recent.flatMap(signIn)]),
-        ...(open.length === 0 ? [] : [...paragraph(ACCOUNT_STATUS.waiting), ...open.flatMap(deletion)]),
-    ];
-}
-//# sourceMappingURL=status_account.js.map
+import{COMMANDS as g,shortDate as I,STATUS as w,URLS as b}from"../copy/index.js";import{ACCOUNT as L,ACCOUNT_STATUS as t,MACHINES as T}from"../copy/account.js";
+import{loadCredential as O}from"../credential.js";import{endDateText as U}from"../credential_meta.js";import{channelCommand as C,signInCommandFor as D}from"../install.js";
+import{erasesIn as R,machinesIn as z}from"../oauth/account.js";import{loadSession as _}from"../oauth/session.js";import{credentialFingerprint as F}from"../post.js";
+import{terminalSafe as p}from"../printable.js";import{readingEndsAtMs as P,RENEW_WITHIN_MS as $}from"../reading_end.js";import{wrap as i}from"../term.js";import{
+requestAccount as y}from"./account_request.js";import{dueText as H}from"./erase.js";import{howSignedIn as W}from"./machines.js";const j=3e3;function on(e){const a=_(
+e.home);const s=O({env:e.env,home:e.home});if(a.kind==="ok"&&s.kind==="ok"&&a.session.uploadCredential===F(s.credential)){const{machineId:d}=a.session;if(d!==void 0)
+return[w.revokeMachineLabel,C(e.env,e.selfPath,g.machinesRevoke(p(d.slice(0,8))))]}return[w.revokeLabel,b.settings]}async function rn(e,a){if(_(e.home).kind!=="\
+ok")return[];const s=n=>C(e.env,e.selfPath,n);const d=D(e.env,e.selfPath);const c=e.now().getTime();const l=n=>["",...i(n,2)];const o=await y(e,{timeoutMs:j,...a},
+"/cli/status");if(o.kind==="refused")return[];if(o.kind==="not-authorized"&&o.authorized.kind==="expired"){const{machineRevoked:n,error:r}=o.authorized;return l(
+n===true?t.revoked:(r==="sign_in_again"?t.signInAgain:t.readingEnded)(d))}const k=o.kind==="ok"?Date.parse(String(o.doc.reading_ends_at)):Number.NaN;const f=Number.
+isFinite(k)?k:P(e.home);const h=f!==null&&f-c<$?U(new Date(f).toISOString()):null;const v=h===null?[]:l(t.readingEnds(h,d));if(o.kind!=="ok")return[...v,...l(t.
+unchecked)];const M=z(o.doc.recent_sign_ins);const N=n=>{const r=`${p(n.label)}${n.current?` (${T.thisMachine})`:""}`;const u=n.atMs===null?"":I(n.atMs,c);const m=t.
+recentLine(r,u,n.revoked?T.revokedOnly:W(n)??"");const E=n.current||n.revoked;return[...i(m,4),...E?[]:i(t.notYours(s(g.machinesRevoke(n.shortId))),6)]};const S=R(
+o.doc.waiting_deletions);const A=n=>{const r=[n.atMs===null?null:I(n.atMs,c),n.agent===null?null:L.agent(n.agent),n.repo].filter(m=>m!==null).map(m=>p(m)).join(
+" ");const u=r===""?n.conversation:r;if(n.status!=="waiting")return i(t.deleting(u),4);return[...i(t.waitingLine(u,H(n)),4),...i(t.toCancel(s(g.eraseCancel(n.conversation))),
+6)]};return[...v,...M.length===0?[]:[...l(t.recent),...M.flatMap(N)],...S.length===0?[]:[...l(t.waiting),...S.flatMap(A)]]}export{rn as accountStatusLines,on as revokeThisMachine};

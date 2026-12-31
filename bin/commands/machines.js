@@ -1,156 +1,26 @@
-/**
- * `vibecommit machines`: what is signed in to this person's account, and `revoke` and `allow` for one of them.
- *
- * Revoking ends a machine's uploads and its reading, and blocks the SSH key it signed in with, so it can't sign itself back in. Allowing
- * lifts that block; it signs nobody in.
- */
-import { COMMANDS, shortDate } from "../copy/index.js";
-import { MACHINES } from "../copy/account.js";
-import { EXIT } from "../exit.js";
-import { channelCommand } from "../install.js";
-import { machinesIn } from "../oauth/account.js";
-import { loadSession } from "../oauth/session.js";
-import { terminalSafe } from "../printable.js";
-import { paint, wrap } from "../term.js";
-import { canAsk } from "../terminal.js";
-import { renderVerbHelp } from "../verb_help.js";
-import { shownToken } from "../args.js";
-import { failAccount, noAnswer, requestAccount, saysYes } from "./account_request.js";
-import { writeLines } from "./context.js";
-export async function machines(ctx, argv, deps) {
-    if (argv.includes("--help") || argv.includes("-h")) {
-        const helpVerb = "machines"; // an identifier, not a literal, at the writer: `copy-inline-literals` follows argument positions
-        writeLines(ctx.stdout, renderVerbHelp(helpVerb));
-        return EXIT.ok;
-    }
-    const [what, name, ...more] = argv.filter((token) => token !== "--no-color");
-    if (what !== undefined && what !== "revoke" && what !== "allow") {
-        return failAccount(ctx, EXIT.usage, "UNRECOGNIZED_ARGUMENT", MACHINES.usageWhat(terminalSafe(shownToken(what))), MACHINES.usageWhy, MACHINES.listFix, [COMMANDS.machines]);
-    }
-    if (what !== undefined && name === undefined)
-        return failAccount(ctx, EXIT.usage, "ARGUMENT_NEEDS_VALUE", MACHINES.needsIdWhat(what), null, MACHINES.listFix, [COMMANDS.machines]);
-    // A label can hold spaces, and a person may not have quoted it.
-    const asked = name === undefined ? null : [name, ...more].join(" ");
-    const answer = await requestAccount(ctx, deps, "/cli/machines");
-    if (answer.kind !== "ok")
-        return noAnswer(ctx, answer, COMMANDS.machines, false);
-    if (!Array.isArray(answer.doc.machines))
-        return noAnswer(ctx, { kind: "failed" }, COMMANDS.machines, false);
-    const all = machinesIn(answer.doc.machines);
-    if (what === undefined || asked === null)
-        return list(ctx, all);
-    const found = namedIn(all, asked);
-    if (found.length === 0) {
-        return failAccount(ctx, EXIT.failure, "MACHINE_NOT_FOUND", MACHINES.notFoundWhat(terminalSafe(shownToken(asked))), MACHINES.notFoundWhy, MACHINES.listFix, [COMMANDS.machines]);
-    }
-    if (found.length > 1) {
-        // Nothing is guessed: revoking the wrong one stops somebody's work.
-        failAccount(ctx, EXIT.usage, "MACHINE_AMBIGUOUS", MACHINES.ambiguousWhat(terminalSafe(shownToken(asked))), MACHINES.ambiguousWhy);
-        writeLines(ctx.stderr, found.flatMap((machine) => [...linesFor(ctx, machine), `      ${machine.id}`]));
-        return EXIT.usage;
-    }
-    return await (what === "revoke" ? revoke : allow)(ctx, deps, found[0]);
-}
-/** By the full ID, which is one machine; else by the short one; else by the name it has. */
-function namedIn(all, asked) {
-    const plain = asked.toLowerCase();
-    for (const of of [(m) => m.id, (m) => m.shortId, (m) => m.label]) {
-        const found = all.filter((machine) => of(machine).toLowerCase() === plain);
-        if (found.length > 0)
-            return found;
-    }
-    return [];
-}
-const nameOf = (machine) => `${terminalSafe(machine.label)} (${machine.shortId})`;
-/** How a machine signed in, as `machines` and `status` say it. */
-export function howSignedIn(machine) {
-    if (machine.key !== null)
-        return MACHINES.withKey(terminalSafe(machine.key));
-    if (machine.via === "browser")
-        return MACHINES.inBrowser;
-    return machine.via === null ? null : MACHINES.onWebsite;
-}
-function linesFor(ctx, machine) {
-    const { canRead, canUpload } = machine;
-    const can = canRead && canUpload ? MACHINES.both : canRead ? MACHINES.reads : canUpload ? MACHINES.uploads : machine.keyBlocked ? MACHINES.revoked : MACHINES.revokedOnly;
-    const when = machine.atMs === null ? null : MACHINES.signedIn(shortDate(machine.atMs, ctx.now().getTime()));
-    const how = howSignedIn(machine);
-    return [
-        "",
-        `    ${paint(ctx.colour, "strong", machine.shortId)}  ${terminalSafe(machine.label)}${machine.current ? paint(ctx.colour, "muted", `  (${MACHINES.thisMachine})`) : ""}`,
-        ...wrap([when, can].filter((part) => part !== null).join(" · "), 14),
-        ...(how === null ? [] : wrap(how, 14)),
-    ];
-}
-function list(ctx, all) {
-    if (all.length === 0) {
-        writeLines(ctx.stdout, wrap(MACHINES.none, 2));
-        return EXIT.ok;
-    }
-    const command = (text) => channelCommand(ctx.env, ctx.selfPath, text);
-    // The list came with this sign-in, whatever account the uploads go to.
-    const session = loadSession(ctx.home);
-    writeLines(ctx.stdout, [
-        ...wrap(MACHINES.heading(session.kind === "ok" ? (session.session.account ?? null) : null), 2),
-        ...all.flatMap((machine) => linesFor(ctx, machine)),
-        "",
-        ...wrap(MACHINES.toRevoke(command(COMMANDS.machinesRevoke(MACHINES.shape))), 2),
-        ...(all.some((machine) => machine.keyBlocked) ? wrap(MACHINES.toAllow(command(COMMANDS.machinesAllow(MACHINES.shape))), 2) : []),
-    ]);
-    return EXIT.ok;
-}
-async function revoke(ctx, deps, machine) {
-    const name = nameOf(machine);
-    const { canRead: read, canUpload: upload } = machine;
-    const blocks = machine.key !== null;
-    if (canAsk(ctx)) {
-        const will = read === upload ? MACHINES.willRevoke : read ? MACHINES.willRevokeReader : MACHINES.willRevokeUploader;
-        writeLines(ctx.stdout, [...wrap([will(name), ...(machine.current ? [MACHINES.isThis] : []), ...(blocks ? [MACHINES.willBlock] : [])].join(" "), 2), ""]);
-        if (!(await saysYes(ctx, MACHINES.revokeQuestion)))
-            return unchanged(ctx);
-    }
-    const done = await change(ctx, deps, "revoke", machine);
-    if (done !== null)
-        return done;
-    writeLines(ctx.stdout, [
-        ...wrap([MACHINES.didRevoke(name), ...(read || upload ? [MACHINES.stopped(read, upload)] : [])].join(" "), 2),
-        ...(blocks ? wrap(MACHINES.blocked(channelCommand(ctx.env, ctx.selfPath, COMMANDS.machinesAllow(machine.shortId))), 2) : []),
-    ]);
-    return EXIT.ok;
-}
-async function allow(ctx, deps, machine) {
-    const name = nameOf(machine);
-    if (!machine.keyBlocked) {
-        writeLines(ctx.stdout, wrap(MACHINES.noBlockedKey(name), 2));
-        return EXIT.ok;
-    }
-    if (canAsk(ctx)) {
-        writeLines(ctx.stdout, [...wrap(MACHINES.willAllow(name), 2), ""]);
-        if (!(await saysYes(ctx, MACHINES.allowQuestion)))
-            return unchanged(ctx);
-    }
-    const done = await change(ctx, deps, "allow", machine);
-    if (done !== null)
-        return done;
-    writeLines(ctx.stdout, [...wrap(MACHINES.didAllow(name), 2), ...wrap(MACHINES.allowNext, 2)]);
-    return EXIT.ok;
-}
-function unchanged(ctx) {
-    writeLines(ctx.stdout, ["", ...wrap(MACHINES.unchanged, 2)]);
-    return EXIT.ok;
-}
-/** Null when the server did it, else the exit of the failure it has printed. */
-async function change(ctx, deps, what, machine) {
-    const rerun = (what === "revoke" ? COMMANDS.machinesRevoke : COMMANDS.machinesAllow)(machine.id);
-    const answer = await requestAccount(ctx, deps, `/cli/machines/${what}`, { id: machine.id });
-    if (answer.kind === "ok")
-        return answer.doc[what === "revoke" ? "revoked" : "allowed"] === true ? null : noAnswer(ctx, { kind: "failed" }, rerun, true);
-    if (answer.kind !== "refused")
-        return noAnswer(ctx, answer, rerun, true);
-    if (answer.error === "machine_revoked")
-        return failAccount(ctx, EXIT.failure, "MACHINE_OWN_KEY", MACHINES.ownKeyWhat, MACHINES.ownKeyWhy);
-    if (answer.error === "not_found")
-        return failAccount(ctx, EXIT.failure, "MACHINE_NOT_FOUND", MACHINES.notFoundWhat(nameOf(machine)), MACHINES.notFoundWhy, MACHINES.listFix, [COMMANDS.machines]);
-    return noAnswer(ctx, answer, rerun, true);
-}
-//# sourceMappingURL=machines.js.map
+import{COMMANDS as a,shortDate as _}from"../copy/index.js";import{MACHINES as o}from"../copy/account.js";import{EXIT as s}from"../exit.js";import{channelCommand as g}from"../install.js";
+import{machinesIn as F}from"../oauth/account.js";import{loadSession as U}from"../oauth/session.js";import{terminalSafe as w}from"../printable.js";import{paint as I,
+wrap as u}from"../term.js";import{canAsk as N}from"../terminal.js";import{renderVerbHelp as C}from"../verb_help.js";import{shownToken as A}from"../args.js";import{
+failAccount as h,noAnswer as c,requestAccount as M,saysYes as E}from"./account_request.js";import{writeLines as f}from"./context.js";async function z(e,i,t){if(i.
+includes("--help")||i.includes("-h")){const m="machines";f(e.stdout,C(m));return s.ok}const[r,n,...l]=i.filter(m=>m!=="--no-color");if(r!==void 0&&r!=="revoke"&&
+r!=="allow"){return h(e,s.usage,"UNRECOGNIZED_ARGUMENT",o.usageWhat(w(A(r))),o.usageWhy,o.listFix,[a.machines])}if(r!==void 0&&n===void 0)return h(e,s.usage,"AR\
+GUMENT_NEEDS_VALUE",o.needsIdWhat(r),null,o.listFix,[a.machines]);const d=n===void 0?null:[n,...l].join(" ");const k=await M(e,t,"/cli/machines");if(k.kind!=="o\
+k")return c(e,k,a.machines,false);if(!Array.isArray(k.doc.machines))return c(e,{kind:"failed"},a.machines,false);const p=F(k.doc.machines);if(r===void 0||d===null)
+return $(e,p);const y=O(p,d);if(y.length===0){return h(e,s.failure,"MACHINE_NOT_FOUND",o.notFoundWhat(w(A(d))),o.notFoundWhy,o.listFix,[a.machines])}if(y.length>
+1){h(e,s.usage,"MACHINE_AMBIGUOUS",o.ambiguousWhat(w(A(d))),o.ambiguousWhy);f(e.stderr,y.flatMap(m=>[...R(e,m),`      ${m.id}`]));return s.usage}return await(r===
+"revoke"?B:S)(e,t,y[0])}function O(e,i){const t=i.toLowerCase();for(const r of[n=>n.id,n=>n.shortId,n=>n.label]){const n=e.filter(l=>r(l).toLowerCase()===t);if(n.
+length>0)return n}return[]}const v=e=>`${w(e.label)} (${e.shortId})`;function T(e){if(e.key!==null)return o.withKey(w(e.key));if(e.via==="browser")return o.inBrowser;
+return e.via===null?null:o.onWebsite}function R(e,i){const{canRead:t,canUpload:r}=i;const n=t&&r?o.both:t?o.reads:r?o.uploads:i.keyBlocked?o.revoked:o.revokedOnly;
+const l=i.atMs===null?null:o.signedIn(_(i.atMs,e.now().getTime()));const d=T(i);return["",`    ${I(e.colour,"strong",i.shortId)}  ${w(i.label)}${i.current?I(e.colour,
+"muted",`  (${o.thisMachine})`):""}`,...u([l,n].filter(k=>k!==null).join(" \xB7 "),14),...d===null?[]:u(d,14)]}function $(e,i){if(i.length===0){f(e.stdout,u(o.none,
+2));return s.ok}const t=n=>g(e.env,e.selfPath,n);const r=U(e.home);f(e.stdout,[...u(o.heading(r.kind==="ok"?r.session.account??null:null),2),...i.flatMap(n=>R(e,
+n)),"",...u(o.toRevoke(t(a.machinesRevoke(o.shape))),2),...i.some(n=>n.keyBlocked)?u(o.toAllow(t(a.machinesAllow(o.shape))),2):[]]);return s.ok}async function B(e,i,t){
+const r=v(t);const{canRead:n,canUpload:l}=t;const d=t.key!==null;if(N(e)){const p=n===l?o.willRevoke:n?o.willRevokeReader:o.willRevokeUploader;f(e.stdout,[...u(
+[p(r),...t.current?[o.isThis]:[],...d?[o.willBlock]:[]].join(" "),2),""]);if(!await E(e,o.revokeQuestion))return W(e)}const k=await b(e,i,"revoke",t);if(k!==null)
+return k;f(e.stdout,[...u([o.didRevoke(r),...n||l?[o.stopped(n,l)]:[]].join(" "),2),...d?u(o.blocked(g(e.env,e.selfPath,a.machinesAllow(t.shortId))),2):[]]);return s.
+ok}async function S(e,i,t){const r=v(t);if(!t.keyBlocked){f(e.stdout,u(o.noBlockedKey(r),2));return s.ok}if(N(e)){f(e.stdout,[...u(o.willAllow(r),2),""]);if(!await E(
+e,o.allowQuestion))return W(e)}const n=await b(e,i,"allow",t);if(n!==null)return n;f(e.stdout,[...u(o.didAllow(r),2),...u(o.allowNext,2)]);return s.ok}function W(e){
+f(e.stdout,["",...u(o.unchanged,2)]);return s.ok}async function b(e,i,t,r){const n=(t==="revoke"?a.machinesRevoke:a.machinesAllow)(r.id);const l=await M(e,i,`/c\
+li/machines/${t}`,{id:r.id});if(l.kind==="ok")return l.doc[t==="revoke"?"revoked":"allowed"]===true?null:c(e,{kind:"failed"},n,true);if(l.kind!=="refused")return c(
+e,l,n,true);if(l.error==="machine_revoked")return h(e,s.failure,"MACHINE_OWN_KEY",o.ownKeyWhat,o.ownKeyWhy);if(l.error==="not_found")return h(e,s.failure,"MACHI\
+NE_NOT_FOUND",o.notFoundWhat(v(r)),o.notFoundWhy,o.listFix,[a.machines]);return c(e,l,n,true)}export{T as howSignedIn,z as machines};

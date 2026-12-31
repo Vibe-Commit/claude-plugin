@@ -1,444 +1,80 @@
-/**
- * `connect --local`, `connect --cloud`, and plain `connect` on a computer in local mode.
- *
- * To local: find the package and hear that it works, before anything changes; switch (`to_local.ts`); then choose what is recorded. No step makes a request.
- * Naming the mode is the decision, so nothing asks whether to go on, and whoever leaves the list without a choice is in local mode with nothing recorded.
- *
- * To the cloud: only when no old copy of this client is left, because one doesn't know which sessions were erased. After that it is the cloud's own `connect`.
- */
-import { readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { isShellSafeToken } from "../args.js";
-import { findOldCopies, lookForOldCopies } from "../client_copies.js";
-import { purgeCloudQueue } from "../commit_outbox.js";
-import { grantProject, grantsUnreadable, isCaptureAllowed, isLocalSlug, readAccountState, readGrants, updateGrants, EMPTY_GRANTS } from "../consent.js";
-import { COMMANDS, SCAN, URLS } from "../copy/index.js";
-import { HISTORY } from "../copy/history.js";
-import { LOCAL } from "../copy/local.js";
-import { UNASKED } from "../copy/sign_in.js";
-import { loadCredential } from "../credential.js";
-import { EXIT } from "../exit.js";
-import { firingSessions, readFirings } from "../firing.js";
-import { excludedFolders, grantedFolders } from "../folder_grants.js";
-import { resolveRepoSlug } from "../git.js";
-import { mergePending } from "../grants_sync.js";
-import { syncForVerb } from "../grants_verb.js";
-import { channelCommand, connectCommandFor, resolveOnPath } from "../install.js";
-import { endPackage, greetPackage } from "../local_package.js";
-import { saveLocalSignIn } from "../local_sign_in.js";
-import { choiceSaved, machineCapture, machineSummary, readPerClone } from "../machine_state.js";
-import { cloudFile, deleteDue, enterMode, isFileAt, machineDir, modeAt, modeNow, personsEnv, readMode, SIGN_IN_FILES, startNothingThatConnects } from "../mode.js";
-import { stayLocal, switchToCloud } from "../mode_switch.js";
-import { switchToLocal } from "../to_local.js";
-import { readingNow } from "../old_sessions.js";
-import { copyToLocal, fireForWaitingCommits, waitingCommits } from "../open_turns.js";
-import { ingestUrl } from "../post.js";
-import { buildModel, isNoChange, NO_CHANGE } from "../picker.js";
-import { terminalSafe } from "../printable.js";
-import { SESSION_LIVE_WINDOW_MS } from "../spool.js";
-import { renderErrorBlock, tildePath, truncatePath, wrap } from "../term.js";
-import { canAsk } from "../terminal.js";
-import { scaledMs } from "../timer_scale.js";
-import { uploadIdentity } from "../upload_account.js";
-import { uploaderView } from "../uploader_view.js";
-import { applyTools, chooseTools, toolsExit, toolsLeftOut, unaskedToolsLines } from "./agent_tools.js";
-import { agentHookBeat, atHome, cancelled, connect, connectRerunOf, grantsUnreadableBlock, HERE, installOneCommitHook, readNames, setupBeatStart, toolsRun } from "./connect.js";
-import { applyChange, choose, installCommitHooksForReport, offAgainLines, onSlugs, pickFromNames, pickUnasked, turnedOnBy } from "./connect_picker.js";
-import { writeLines } from "./context.js";
-import { waitingLines } from "./off_local.js";
-import { leftToRead, startAndSay } from "./read_old_sessions.js";
-import { pickerNotListedLines, sawNoSession, scanMachine } from "./scan.js";
-import { oldCopyBlock } from "./status_local.js";
-import { folderName, startUnasked } from "./unasked.js";
-import { offerHistory } from "./upload_history.js";
-export async function connectInMode(ctx, options, deps) {
-    return options.mode === "cloud" ? await toCloud(ctx, options, deps) : await recordHere(ctx, options, deps);
-}
-const here = (ctx, command) => channelCommand(ctx.env, ctx.selfPath, command);
-function refuse(ctx, code, what, why, fixes) {
-    writeLines(ctx.stderr, renderErrorBlock({ kind: "bad", code, what, why: [...why], fixLabel: LOCAL.fixLabel, fixes: fixes.map((fix) => here(ctx, fix)) }, ctx.colour));
-    return EXIT.failure;
-}
-// ---------------------------------------------------------------------------
-// To the cloud
-// ---------------------------------------------------------------------------
-const WAITS_FOR_QUEUE_MS = 20_000;
-/** What local mode still has to save is saved before the switch. Returns what couldn't be: the next look at the records saves it (`why --local`). */
-async function saveWhatWaits(ctx) {
-    const { home, env } = ctx;
-    const until = Date.now() + scaledMs(WAITS_FOR_QUEUE_MS);
-    const url = ingestUrl(env);
-    if (url !== null && deleteDue(home) === null) {
-        const { findTranscript } = await import("./finalize.js");
-        fireForWaitingCommits(home, { env, identity: uploadIdentity(home, { url, env }), findTranscript: (id) => findTranscript(home, env, id) });
-    }
-    for (;;) {
-        const { behind, commits } = uploaderView(home, env, ctx.now().getTime());
-        const left = { sessions: behind.sessions, commits: commits.waiting };
-        const time = until - Date.now();
-        if (modeAt(home) !== "local" || deleteDue(home) !== null || left.sessions + left.commits === 0 || time <= 0)
-            return left;
-        // Another worker may have it: then it is waited for.
-        const { runUploadWorker } = await import("./upload_worker.js");
-        await runUploadWorker({ home, env, nodeVersion: ctx.nodeVersion, selfPath: ctx.selfPath, totalMs: time }).catch(() => undefined);
-        await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-}
-async function toCloud(ctx, options, deps) {
-    const { mode: _done, ...rest } = options;
-    if (modeAt(ctx.home) !== "cloud") {
-        const old = findOldCopies(ctx);
-        if (old.length > 0) {
-            writeLines(ctx.stderr, oldCopyBlock(ctx, old, LOCAL.notCloudWhat, LOCAL.notCloudWhy, LOCAL.toCloudCommand));
-            return EXIT.failure;
-        }
-        const left = await saveWhatWaits(ctx);
-        endPackage(ctx.home);
-        // ⛔ Before anything can send it. Local mode's worker deletes it by the same rule, but maybe none ran in all that time.
-        purgeCloudQueue(ctx.home, ctx.now().getTime());
-        try {
-            switchToCloud(ctx.home);
-        }
-        catch {
-            return refuse(ctx, "STATE_FOLDER_UNWRITABLE", LOCAL.unwritableWhat, [LOCAL.unwritableWhy], []);
-        }
-        enterMode(ctx.home, ctx.env);
-        writeLines(ctx.stdout, wrap(LOCAL.nowCloud, 2));
-        if (left.sessions + left.commits > 0)
-            writeLines(ctx.stdout, ["", ...wrap(HISTORY.notSaved(left.sessions, left.commits), 2)]);
-    }
-    const code = await connect(ctx, rest, deps);
-    if (loadCredential({ env: ctx.env, home: ctx.home }).kind === "ok")
-        await offerHistory(ctx, options.uploadHistory ?? null, { fetch: globalThis.fetch });
-    else
-        writeLines(ctx.stdout, ["", ...wrap(LOCAL.noSignInYet(channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect), here(ctx, LOCAL.connectCommand)), 2)]);
-    return code;
-}
-// ---------------------------------------------------------------------------
-// To this computer
-// ---------------------------------------------------------------------------
-const PACKAGE = "@vibe-commit/local";
-const realOf = (path) => {
-    try {
-        return path === null ? null : realpathSync(path);
-    }
-    catch {
-        return null;
-    }
-};
-/** The package's program in this folder, when the package is there. */
-function programIn(folder) {
-    try {
-        const { name, main } = JSON.parse(readFileSync(join(folder, "package.json"), "utf8"));
-        if (name !== PACKAGE || typeof main !== "string")
-            return null;
-        const program = join(folder, main);
-        return statSync(program).isFile() ? program : null;
-    }
-    catch {
-        return null;
-    }
-}
-/** Where npm put the package: beside this client, beside the one a person starts, under the Node that runs this, or where it was last time. npm isn't asked. */
-export function findPlace(ctx) {
-    const beside = [ctx.selfPath, resolveOnPath(ctx.env, "vibecommit")].flatMap((path) => {
-        const index = realOf(path);
-        return index === null ? [] : [join(dirname(dirname(dirname(index))), "local")];
-    });
-    const prefix = dirname(dirname(process.execPath));
-    const saved = readMode(ctx.home);
-    const last = saved.kind === "ok" && saved.file.program !== undefined ? [dirname(saved.file.program)] : [];
-    for (const folder of [...beside, join(prefix, "lib", "node_modules", PACKAGE), join(dirname(process.execPath), "node_modules", PACKAGE), ...last]) {
-        const program = programIn(folder);
-        if (program !== null)
-            return { program, node: process.execPath };
-    }
-    return null;
-}
-function cloudLeft(ctx) {
-    const signedIn = [...SIGN_IN_FILES, ...SIGN_IN_FILES.map(cloudFile)].some((name) => isFileAt(join(machineDir(ctx.home), name)));
-    // A damaged mode file: nobody can say which of the two folders was in use.
-    if (modeAt(ctx.home) !== "cloud")
-        return { signedIn, sessions: 0, commits: 0, running: 0, recorded: [], byFolder: [] };
-    const now = ctx.now().getTime();
-    const view = uploaderView(ctx.home, ctx.env, now);
-    const capture = machineCapture(ctx.home);
-    const live = firingSessions(ctx.home).filter((stem) => {
-        const last = readFirings(ctx.home, stem, 0).firings.at(-1)?.firing;
-        return last !== undefined && last.event.toLowerCase() !== "sessionend" && now - last.at < SESSION_LIVE_WINDOW_MS;
-    });
-    return {
-        signedIn,
-        sessions: view.behind.sessions,
-        commits: view.commits.waiting,
-        running: live.length,
-        recorded: capture.kind === "on" ? [...capture.grants.owners.map((owner) => `${owner}/`), ...capture.repoEntries.flatMap(({ slug }) => slug ?? [])] : [],
-        byFolder: capture.kind === "on" ? [...capture.repoEntries.flatMap(({ slug, path }) => (slug === null && path !== null ? [path] : [])), ...capture.folders].map((path) => tildePath(path, ctx.home)) : [],
-    };
-}
-const NAMES_SHOWN = 10;
-function switchedLines(ctx, was, deleted) {
-    const now = machineCapture(ctx.home);
-    const on = new Set(now.kind === "on" ? [...now.grants.owners.map((owner) => `${owner}/`), ...now.repoEntries.map(({ slug }) => slug)] : []);
-    const covered = (name) => on.has(name) || on.has(`${name.split("/")[0]}/`);
-    const byName = was.recorded.filter((name) => !covered(name));
-    const left = [...byName, ...was.byFolder];
-    const names = left.length > NAMES_SHOWN ? [...left.slice(0, NAMES_SHOWN), `and ${left.length - NAMES_SHOWN} more`] : left;
-    return renderErrorBlock({
-        kind: "ok",
-        what: LOCAL.switchedWhat,
-        why: [
-            ...(deleted ? (was.signedIn ? [LOCAL.signInDeleted(URLS.settings)] : []) : [LOCAL.signInLeft]),
-            ...(was.sessions + was.commits > 0 ? [LOCAL.queueLeft(was.sessions, was.commits)] : []),
-            ...(was.running > 0 ? [LOCAL.running(was.running)] : []),
-            ...(left.length > 0 ? [LOCAL.noLonger(names.map((name) => terminalSafe(name)).join(", "))] : []),
-        ],
-        ...(byName.length > 0 ? { fixLabel: LOCAL.recordThem, fixes: [channelCommand(ctx.env, ctx.selfPath, `${COMMANDS.connect} ${byName.filter(isShellSafeToken).join(" ")}`)] } : {}),
-    }, ctx.colour);
-}
-/** What of the cloud's options means nothing here. */
-const needsAccount = (options) => (options.github != null ? "connect --github" : options.device === true ? "connect --device" : options.signIn === true ? "connect --sign-in" : null);
-async function recordHere(ctx, options, deps) {
-    const account = needsAccount(options);
-    if (account !== null) {
-        writeLines(ctx.stderr, wrap(LOCAL.noAccount(account, here(ctx, LOCAL.toCloudCommand)), 2));
-        return EXIT.usage;
-    }
-    startNothingThatConnects();
-    const names = await readNames(ctx, options.names ?? [], options);
-    if (names.kind === "exit")
-        return names.code;
-    const place = findPlace(ctx);
-    if (place === null)
-        return refuse(ctx, "LOCAL_PACKAGE_UNUSABLE", LOCAL.notInstalledWhat, [LOCAL.notInstalledWhy], [LOCAL.updateCommand, LOCAL.connectCommand]);
-    const said = await greetPackage(ctx.home, { place });
-    if (typeof said === "string")
-        return refuse(ctx, "LOCAL_PACKAGE_UNUSABLE", LOCAL.notWorkingWhat, [LOCAL.notWorkingWhy(said)], [LOCAL.updateCommand, LOCAL.connectCommand]);
-    // Asked for while this command waited for the package.
-    const due = deleteDue(ctx.home);
-    if (due !== null) {
-        writeLines(ctx.stderr, waitingLines(ctx, due));
-        return EXIT.failure;
-    }
-    // `connect --cloud` in another window, while this one waited.
-    const stopped = () => {
-        writeLines(ctx.stderr, ["", ...wrap(LOCAL.changedMeanwhile, 2)]);
-        return EXIT.failure;
-    };
-    const was = modeAt(ctx.home) === "local" ? null : cloudLeft(ctx);
-    if (was === null && modeNow(ctx.home) !== "local")
-        return stopped();
-    const lists = was === null ? [] : waitingCommits(ctx.home);
-    let deleted = true;
-    try {
-        const done = was === null ? stayLocal(ctx.home, place) : await switchToLocal(ctx.home, place);
-        if (done === null)
-            return stopped();
-        deleted = done;
-        enterMode(ctx.home, ctx.env);
-        // Two files, and a stop between them leaves one: so both, each time. They are the same words on every computer.
-        saveLocalSignIn(ctx.home);
-    }
-    catch {
-        return refuse(ctx, "STATE_FOLDER_UNWRITABLE", LOCAL.unwritableWhat, [LOCAL.unwritableWhy], [LOCAL.connectCommand]);
-    }
-    const { code, scanned } = await chooseHere(ctx, options, deps, names);
-    if (modeNow(ctx.home) !== "local")
-        return stopped();
-    copyToLocal(ctx.home, lists);
-    if (was === null && !deleted)
-        writeLines(ctx.stdout, ["", ...wrap(LOCAL.signInLeft, 2)]);
-    if (was !== null && (was.signedIn || !deleted || was.sessions + was.commits + was.recorded.length + was.byFolder.length > 0))
-        writeLines(ctx.stdout, ["", ...switchedLines(ctx, was, deleted)]);
-    if (personsEnv(ctx.env).VIBECOMMIT_TOKEN !== undefined)
-        writeLines(ctx.stdout, ["", ...wrap(LOCAL.tokenIgnored, 2)]);
-    // After the hooks: `connect` has just pointed what it could at this copy.
-    const old = lookForOldCopies(ctx);
-    if (old.length === 0) {
-        // Also when an agent's tools couldn't be added: what is recorded is chosen, and the old sessions belong to it.
-        if (scanned !== null)
-            await offerOldSessions(ctx, options, scanned, was !== null);
-        return code;
-    }
-    writeLines(ctx.stdout, ["", ...oldCopyBlock(ctx, old, LOCAL.notLocalYetWhat, LOCAL.notLocalYetWhy)]);
-    if (options.readOldSessions === true)
-        writeLines(ctx.stdout, wrap(LOCAL.oldLater(here(ctx, LOCAL.readOldOption)), 2));
-    return code === EXIT.ok ? EXIT.notConnected : code;
-}
-/**
- * The sessions from before VibeCommit was here. Asked about where somebody can answer; anywhere else nothing is read without the option, and the output names it.
- * Not in every later `connect`: only when the mode was named, or this run is the first in local mode.
- */
-async function offerOldSessions(ctx, options, scanned, first) {
-    const asked = options.readOldSessions === true;
-    if (!asked && (options.noBackfill === true || (options.mode !== "local" && !first)))
-        return;
-    const { count, outside, again, notes, plan } = leftToRead(ctx, () => scanned);
-    const found = LOCAL.oldFound(count - outside, outside);
-    const say = (lines) => writeLines(ctx.stdout, lines.length === 0 ? [] : ["", ...lines.flatMap((line) => wrap(line, 2))]);
-    if (count === 0) {
-        if (asked && again)
-            startAndSay(ctx, 0, plan);
-        else if (asked)
-            say([LOCAL.nothingOld]);
-        return say(notes);
-    }
-    if (asked || readingNow(ctx.home)?.running === true) {
-        startAndSay(ctx, count, plan);
-        return say(notes);
-    }
-    const later = LOCAL.oldLeft(count, here(ctx, LOCAL.readOldOption));
-    if (!canAsk(ctx))
-        return say([`${found} ${later}`, ...notes]);
-    say([found, ...notes]);
-    // Ctrl+C here is a no: the mode is on, and what is recorded is chosen.
-    const answer = await ctx.ask(`  ${LOCAL.oldQuestion(count)}`).catch(() => "n");
-    if (/^\s*(y(es)?)?\s*$/i.test(answer))
-        startAndSay(ctx, count, plan);
-    else
-        say([later]);
-}
-/** The clone this runs in, when it has no name of its own, isn't recorded and wasn't named. */
-function unnamedHere(ctx, options, names) {
-    if (names.kind === "clone" || (options.names ?? []).length > 0 || names.keys === null || atHome(ctx))
-        return null;
-    const slug = resolveRepoSlug(names.keys.worktree);
-    return isLocalSlug(slug) && !isCaptureAllowed(ctx.home, names.keys, () => slug) ? names.keys : null;
-}
-const TAKES_BACK_MS = 5_000;
-/**
- * The repositories that are off only by the package's list. `off` puts one on this client's own list and has the package put it on its list, whose answer is kept and
- * asked by every hook. Whoever chooses it again takes it off the first one, so what is only on the second is what the package hasn't been told.
- */
-function offInPackageOnly(home, { excluded, pending }) {
-    const waiting = pending.filter(({ op, kind }) => op === "exclude" && kind === "repo").map(({ value }) => value);
-    return [...new Set([...(readAccountState(home).account?.excluded ?? []), ...waiting])].filter((slug) => !excluded.includes(slug));
-}
-/** Tell the package which of them are on again. Returns those it hasn't taken back in time: nothing is recorded there. */
-async function turnOnInPackage(ctx, waitsMs = TAKES_BACK_MS) {
-    const off = () => {
-        const read = readGrants(ctx.home);
-        return read.kind === "ok" ? offInPackageOnly(ctx.home, read.grants) : [];
-    };
-    const until = Date.now() + waitsMs;
-    for (;;) {
-        if (off().length === 0)
-            return [];
-        updateGrants(ctx.home, (g) => ({ ...g, pending: mergePending(g.pending, offInPackageOnly(ctx.home, g).map((value) => ({ op: "include", kind: "repo", value })), ctx.now()) }));
-        await syncForVerb(ctx, false, { fetch: globalThis.fetch });
-        const left = off();
-        if (left.length === 0 || Date.now() >= until)
-            return left;
-        // Another process has it.
-        await new Promise((resolve) => setTimeout(resolve, 200));
-    }
-}
-/** The choice, the hooks and the tools, in local mode. */
-async function chooseHere(ctx, options, deps, names) {
-    const rerun = connectRerunOf(ctx, options);
-    if (grantsUnreadable(ctx.home)) {
-        writeLines(ctx.stderr, grantsUnreadableBlock(ctx, rerun));
-        return { code: EXIT.failure, scanned: null };
-    }
-    // The list is lost, and what was off stays off until somebody chooses it: written now, so that the choice below sees it.
-    if (readGrants(ctx.home).kind === "missing" && (readAccountState(ctx.home).account?.excluded ?? []).length > 0)
-        updateGrants(ctx.home, (g) => g);
-    // Before anything is looked at or shown: one that was chosen again earlier, and that the package never heard of, isn't off.
-    await turnOnInPackage(ctx, 0);
-    const setUp = choiceSaved(ctx.home);
-    const tools = toolsRun(ctx, options, deps);
-    const unasked = canAsk(ctx) ? null : startUnasked();
-    const unnamed = unnamedHere(ctx, options, names);
-    // A computer that is set up gains nothing by itself where nobody can say yes.
-    const clone = names.kind === "clone" ? names.keys : canAsk(ctx) || !setUp ? unnamed : null;
-    if (unasked !== null && clone === null && unnamed !== null)
-        unasked.leftOut = { name: folderName(unnamed.worktree, ctx.home), add: HERE, turnedOff: false };
-    const repo = names.kind === "names" ? names.here : null;
-    writeLines(ctx.stdout, ["", `  ${SCAN.beat}   ${SCAN.beatDone}`]);
-    const scanned = (deps.scan ?? scanMachine)(ctx.home, ctx.env);
-    const read = readGrants(ctx.home);
-    const model = buildModel({
-        repos: scanned.repos,
-        grants: read.kind === "ok" ? read.grants : EMPTY_GRANTS,
-        perClone: readPerClone(ctx.home),
-        notListed: pickerNotListedLines(scanned.notListed, connectCommandFor(ctx.env, ctx.selfPath)),
-        sawNothing: sawNoSession(scanned.notListed, ctx.home),
-        here: repo,
-        accountNotHere: [],
-        folders: scanned.folders ?? [],
-        grantedFolders: grantedFolders(ctx.home),
-        excludedFolders: excludedFolders(ctx.home),
-        folderLabel: (path) => truncatePath(tildePath(path, ctx.home), 46),
-        tempRoots: ctx.tempRoots ?? [],
-    });
-    const onlyTools = options.agents != null && (options.names ?? []).length === 0 && setUp;
-    let pick = { kind: "none" };
-    if (clone !== null)
-        grantProject(ctx.home, clone.consent, ctx.now());
-    else if (names.kind === "names" && names.named.length > 0)
-        pick = pickFromNames(ctx, model, names.named);
-    else if (unasked !== null)
-        pick = pickUnasked(ctx, model, repo, names.kind === "names" ? names.keys : null, unasked);
-    else if (!onlyTools)
-        pick = await choose(ctx, options, deps, model, false, { header: false }, true);
-    if (pick.kind === "cancel") {
-        cancelled(ctx);
-        writeLines(ctx.stdout, ["", ...stateLines(ctx)]);
-        return { code: EXIT.failure, scanned: null };
-    }
-    const change = pick.kind === "change" ? pick.change : NO_CHANGE;
-    if (!isNoChange(change))
-        applyChange(ctx, model, change, false);
-    const turnedOn = turnedOnBy(ctx, model, change);
-    const stillOff = await turnOnInPackage(ctx);
-    if (tools !== null && !(await chooseTools(ctx, tools, (options.names ?? []).length > 0 && setUp ? "no" : "yes")))
-        return { code: cancelled(ctx), scanned: null };
-    if (machineCapture(ctx.home).kind === "on") {
-        const on = onSlugs(ctx, model, change);
-        const clones = [...new Set([...scanned.repos.filter(({ slug }) => on(slug.toLowerCase())).flatMap((one) => one.clones.map(({ path }) => path)), ...(repo?.kind === "repo" && on(repo.slug.toLowerCase()) ? [repo.toplevel] : [])])];
-        setupBeatStart(ctx, true);
-        agentHookBeat(ctx, rerun, clone !== null ? installOneCommitHook(ctx, clone.worktree) : clones.length > 0 ? installCommitHooksForReport(ctx, clones, rerun) : null);
-    }
-    await applyTools(ctx, tools);
-    if (stillOff.length > 0)
-        return { code: refuse(ctx, "LOCAL_PACKAGE_UNUSABLE", LOCAL.stillOffWhat(terminalSafe(stillOff.join(", "))), [LOCAL.stillOffWhy], [LOCAL.turnOnCommand(stillOff.filter(isShellSafeToken))]), scanned: null };
-    const stillOn = turnedOnBy(ctx, model, change);
-    const gone = turnedOn.filter((name) => !stillOn.includes(name));
-    if (gone.length > 0)
-        writeLines(ctx.stderr, ["", ...offAgainLines(ctx, gone)]);
-    writeLines(ctx.stdout, ["", ...stateLines(ctx)]);
-    if (unasked !== null)
-        writeLines(ctx.stdout, [...unaskedLines(ctx, unasked), ...(tools === null ? [] : unaskedToolsLines(ctx, tools))]);
-    const without = tools === null || unasked === null ? null : toolsLeftOut(ctx, tools);
-    if (without !== null)
-        writeLines(ctx.stdout, ["", ...wrap(without, 2)]);
-    return { code: toolsExit(gone.length > 0 ? EXIT.failure : EXIT.ok, tools), scanned };
-}
-/** What is recorded now, and what to do next. */
-function stateLines(ctx) {
-    const capture = machineCapture(ctx.home);
-    if (capture.kind !== "on")
-        return renderErrorBlock({ kind: "ok", what: LOCAL.recordsNothingWhat, why: [LOCAL.recordsNothing(channelCommand(ctx.env, ctx.selfPath, COMMANDS.connect))] }, ctx.colour);
-    return [
-        ...renderErrorBlock({ kind: "ok", what: LOCAL.recordsWhat(machineSummary(capture)), why: [LOCAL.recordsWhy] }, ctx.colour),
-        ...wrap(LOCAL.stop(channelCommand(ctx.env, ctx.selfPath, COMMANDS.off)), 2),
-        ...wrap(LOCAL.nextStep(here(ctx, LOCAL.whyCommand)), 2),
-    ];
-}
-const FOUND_SHOWN = 10;
-/** Where nobody could be asked: what this run left out, and how to add it. */
-function unaskedLines(ctx, run) {
-    const add = (what) => channelCommand(ctx.env, ctx.selfPath, `${COMMANDS.connect} ${what}`);
-    if (run.leftOut !== null)
-        return ["", ...wrap((run.leftOut.turnedOff ? UNASKED.staysOff : UNASKED.notAdded)(terminalSafe(run.leftOut.name), add(run.leftOut.add)), 2)];
-    if (run.found.length === 0)
-        return [];
-    return [
-        "",
-        ...wrap(UNASKED.found, 2),
-        ...run.found.slice(0, FOUND_SHOWN).map((slug) => `    ${terminalSafe(slug)}`),
-        ...(run.found.length > FOUND_SHOWN ? wrap(UNASKED.more(run.found.length - FOUND_SHOWN, channelCommand(ctx.env, ctx.selfPath, COMMANDS.scan)), 4) : []),
-        ...wrap(UNASKED.add(add(UNASKED.repository)), 2),
-    ];
-}
-//# sourceMappingURL=connect_local.js.map
+import{readFileSync as de,realpathSync as ue,statSync as me}from"node:fs";import{dirname as L,join as O}from"node:path";import{isShellSafeToken as V}from"../args.js";
+import{findOldCopies as fe,lookForOldCopies as he}from"../client_copies.js";import{purgeCloudQueue as ce}from"../commit_outbox.js";import{grantProject as pe,grantsUnreadable as ge,
+isCaptureAllowed as ke,isLocalSlug as we,readAccountState as Y,readGrants as U,updateGrants as Q,EMPTY_GRANTS as ye}from"../consent.js";import{COMMANDS as A,SCAN as q,
+URLS as Ce}from"../copy/index.js";import{HISTORY as Le}from"../copy/history.js";import{LOCAL as o}from"../copy/local.js";import{UNASKED as N}from"../copy/sign_in.js";
+import{loadCredential as Se}from"../credential.js";import{EXIT as k}from"../exit.js";import{firingSessions as Oe,readFirings as Ae}from"../firing.js";import{excludedFolders as Ne,
+grantedFolders as ve}from"../folder_grants.js";import{resolveRepoSlug as Ee}from"../git.js";import{mergePending as Te}from"../grants_sync.js";import{syncForVerb as Pe}from"../grants_verb.js";
+import{channelCommand as S,connectCommandFor as We,resolveOnPath as be}from"../install.js";import{endPackage as Ie,greetPackage as _e}from"../local_package.js";
+import{saveLocalSignIn as Fe}from"../local_sign_in.js";import{choiceSaved as Me,machineCapture as P,machineSummary as Ue,readPerClone as Re}from"../machine_state.js";
+import{cloudFile as He,deleteDue as R,enterMode as J,isFileAt as $e,machineDir as Be,modeAt as W,modeNow as X,personsEnv as De,readMode as Ge,SIGN_IN_FILES as z,
+startNothingThatConnects as Ke}from"../mode.js";import{stayLocal as je,switchToCloud as Ve}from"../mode_switch.js";import{switchToLocal as Ye}from"../to_local.js";
+import{readingNow as Qe}from"../old_sessions.js";import{copyToLocal as qe,fireForWaitingCommits as Je,waitingCommits as Xe}from"../open_turns.js";import{ingestUrl as ze}from"../post.js";
+import{buildModel as Ze,isNoChange as xe,NO_CHANGE as en}from"../picker.js";import{terminalSafe as b}from"../printable.js";import{SESSION_LIVE_WINDOW_MS as nn}from"../spool.js";
+import{renderErrorBlock as I,tildePath as Z,truncatePath as on,wrap as h}from"../term.js";import{canAsk as H}from"../terminal.js";import{scaledMs as rn}from"../timer_scale.js";
+import{uploadIdentity as tn}from"../upload_account.js";import{uploaderView as x}from"../uploader_view.js";import{applyTools as sn,chooseTools as ln,toolsExit as an,
+toolsLeftOut as dn,unaskedToolsLines as un}from"./agent_tools.js";import{agentHookBeat as mn,atHome as fn,cancelled as ee,connect as hn,connectRerunOf as cn,grantsUnreadableBlock as pn,
+HERE as gn,installOneCommitHook as kn,readNames as wn,setupBeatStart as yn,toolsRun as Cn}from"./connect.js";import{applyChange as Ln,choose as Sn,installCommitHooksForReport as On,
+offAgainLines as An,onSlugs as Nn,pickFromNames as vn,pickUnasked as En,turnedOnBy as ne}from"./connect_picker.js";import{writeLines as u}from"./context.js";import{
+waitingLines as Tn}from"./off_local.js";import{leftToRead as Pn,startAndSay as $}from"./read_old_sessions.js";import{pickerNotListedLines as Wn,sawNoSession as bn,
+scanMachine as In}from"./scan.js";import{oldCopyBlock as oe}from"./status_local.js";import{folderName as _n,startUnasked as Fn}from"./unasked.js";import{offerHistory as Mn}from"./upload_history.js";
+async function Ko(e,n,r){return n.mode==="cloud"?await Hn(e,n,r):await Vn(e,n,r)}const v=(e,n)=>S(e.env,e.selfPath,n);function T(e,n,r,t,i){u(e.stderr,I({kind:"\
+bad",code:n,what:r,why:[...t],fixLabel:o.fixLabel,fixes:i.map(l=>v(e,l))},e.colour));return k.failure}const Un=2e4;async function Rn(e){const{home:n,env:r}=e;const t=Date.
+now()+rn(Un);const i=ze(r);if(i!==null&&R(n)===null){const{findTranscript:l}=await import("./finalize.js");Je(n,{env:r,identity:tn(n,{url:i,env:r}),findTranscript:s=>l(
+n,r,s)})}for(;;){const{behind:l,commits:s}=x(n,r,e.now().getTime());const d={sessions:l.sessions,commits:s.waiting};const f=t-Date.now();if(W(n)!=="local"||R(n)!==
+null||d.sessions+d.commits===0||f<=0)return d;const{runUploadWorker:a}=await import("./upload_worker.js");await a({home:n,env:r,nodeVersion:e.nodeVersion,selfPath:e.
+selfPath,totalMs:f}).catch(()=>void 0);await new Promise(c=>setTimeout(c,100))}}async function Hn(e,n,r){const{mode:t,...i}=n;if(W(e.home)!=="cloud"){const s=fe(
+e);if(s.length>0){u(e.stderr,oe(e,s,o.notCloudWhat,o.notCloudWhy,o.toCloudCommand));return k.failure}const d=await Rn(e);Ie(e.home);ce(e.home,e.now().getTime());
+try{Ve(e.home)}catch{return T(e,"STATE_FOLDER_UNWRITABLE",o.unwritableWhat,[o.unwritableWhy],[])}J(e.home,e.env);u(e.stdout,h(o.nowCloud,2));if(d.sessions+d.commits>
+0)u(e.stdout,["",...h(Le.notSaved(d.sessions,d.commits),2)])}const l=await hn(e,i,r);if(Se({env:e.env,home:e.home}).kind==="ok")await Mn(e,n.uploadHistory??null,
+{fetch:globalThis.fetch});else u(e.stdout,["",...h(o.noSignInYet(S(e.env,e.selfPath,A.connect),v(e,o.connectCommand)),2)]);return l}const B="@vibe-commit/local";
+const $n=e=>{try{return e===null?null:ue(e)}catch{return null}};function Bn(e){try{const{name:n,main:r}=JSON.parse(de(O(e,"package.json"),"utf8"));if(n!==B||typeof r!==
+"string")return null;const t=O(e,r);return me(t).isFile()?t:null}catch{return null}}function Dn(e){const n=[e.selfPath,be(e.env,"vibecommit")].flatMap(l=>{const s=$n(
+l);return s===null?[]:[O(L(L(L(s))),"local")]});const r=L(L(process.execPath));const t=Ge(e.home);const i=t.kind==="ok"&&t.file.program!==void 0?[L(t.file.program)]:
+[];for(const l of[...n,O(r,"lib","node_modules",B),O(L(process.execPath),"node_modules",B),...i]){const s=Bn(l);if(s!==null)return{program:s,node:process.execPath}}
+return null}function Gn(e){const n=[...z,...z.map(He)].some(s=>$e(O(Be(e.home),s)));if(W(e.home)!=="cloud")return{signedIn:n,sessions:0,commits:0,running:0,recorded:[],
+byFolder:[]};const r=e.now().getTime();const t=x(e.home,e.env,r);const i=P(e.home);const l=Oe(e.home).filter(s=>{const d=Ae(e.home,s,0).firings.at(-1)?.firing;return d!==
+void 0&&d.event.toLowerCase()!=="sessionend"&&r-d.at<nn});return{signedIn:n,sessions:t.behind.sessions,commits:t.commits.waiting,running:l.length,recorded:i.kind===
+"on"?[...i.grants.owners.map(s=>`${s}/`),...i.repoEntries.flatMap(({slug:s})=>s??[])]:[],byFolder:i.kind==="on"?[...i.repoEntries.flatMap(({slug:s,path:d})=>s===
+null&&d!==null?[d]:[]),...i.folders].map(s=>Z(s,e.home)):[]}}const D=10;function Kn(e,n,r){const t=P(e.home);const i=new Set(t.kind==="on"?[...t.grants.owners.map(
+a=>`${a}/`),...t.repoEntries.map(({slug:a})=>a)]:[]);const l=a=>i.has(a)||i.has(`${a.split("/")[0]}/`);const s=n.recorded.filter(a=>!l(a));const d=[...s,...n.byFolder];
+const f=d.length>D?[...d.slice(0,D),`and ${d.length-D} more`]:d;return I({kind:"ok",what:o.switchedWhat,why:[...r?n.signedIn?[o.signInDeleted(Ce.settings)]:[]:[
+o.signInLeft],...n.sessions+n.commits>0?[o.queueLeft(n.sessions,n.commits)]:[],...n.running>0?[o.running(n.running)]:[],...d.length>0?[o.noLonger(f.map(a=>b(a)).
+join(", "))]:[]],...s.length>0?{fixLabel:o.recordThem,fixes:[S(e.env,e.selfPath,`${A.connect} ${s.filter(V).join(" ")}`)]}:{}},e.colour)}const jn=e=>e.github!=null?
+"connect --github":e.device===true?"connect --device":e.signIn===true?"connect --sign-in":null;async function Vn(e,n,r){const t=jn(n);if(t!==null){u(e.stderr,h(
+o.noAccount(t,v(e,o.toCloudCommand)),2));return k.usage}Ke();const i=await wn(e,n.names??[],n);if(i.kind==="exit")return i.code;const l=Dn(e);if(l===null)return T(
+e,"LOCAL_PACKAGE_UNUSABLE",o.notInstalledWhat,[o.notInstalledWhy],[o.updateCommand,o.connectCommand]);const s=await _e(e.home,{place:l});if(typeof s==="string")
+return T(e,"LOCAL_PACKAGE_UNUSABLE",o.notWorkingWhat,[o.notWorkingWhy(s)],[o.updateCommand,o.connectCommand]);const d=R(e.home);if(d!==null){u(e.stderr,Tn(e,d));
+return k.failure}const f=()=>{u(e.stderr,["",...h(o.changedMeanwhile,2)]);return k.failure};const a=W(e.home)==="local"?null:Gn(e);if(a===null&&X(e.home)!=="loc\
+al")return f();const c=a===null?[]:Xe(e.home);let m=true;try{const g=a===null?je(e.home,l):await Ye(e.home,l);if(g===null)return f();m=g;J(e.home,e.env);Fe(e.home)}catch{
+return T(e,"STATE_FOLDER_UNWRITABLE",o.unwritableWhat,[o.unwritableWhy],[o.connectCommand])}const{code:w,scanned:p}=await Jn(e,n,r,i);if(X(e.home)!=="local")return f();
+qe(e.home,c);if(a===null&&!m)u(e.stdout,["",...h(o.signInLeft,2)]);if(a!==null&&(a.signedIn||!m||a.sessions+a.commits+a.recorded.length+a.byFolder.length>0))u(e.
+stdout,["",...Kn(e,a,m)]);if(De(e.env).VIBECOMMIT_TOKEN!==void 0)u(e.stdout,["",...h(o.tokenIgnored,2)]);const C=he(e);if(C.length===0){if(p!==null)await Yn(e,n,
+p,a!==null);return w}u(e.stdout,["",...oe(e,C,o.notLocalYetWhat,o.notLocalYetWhy)]);if(n.readOldSessions===true)u(e.stdout,h(o.oldLater(v(e,o.readOldOption)),2));
+return w===k.ok?k.notConnected:w}async function Yn(e,n,r,t){const i=n.readOldSessions===true;if(!i&&(n.noBackfill===true||n.mode!=="local"&&!t))return;const{count:l,
+outside:s,again:d,notes:f,plan:a}=Pn(e,()=>r);const c=o.oldFound(l-s,s);const m=C=>u(e.stdout,C.length===0?[]:["",...C.flatMap(g=>h(g,2))]);if(l===0){if(i&&d)$(
+e,0,a);else if(i)m([o.nothingOld]);return m(f)}if(i||Qe(e.home)?.running===true){$(e,l,a);return m(f)}const w=o.oldLeft(l,v(e,o.readOldOption));if(!H(e))return m(
+[`${c} ${w}`,...f]);m([c,...f]);const p=await e.ask(`  ${o.oldQuestion(l)}`).catch(()=>"n");if(/^\s*(y(es)?)?\s*$/i.test(p))$(e,l,a);else m([w])}function Qn(e,n,r){
+if(r.kind==="clone"||(n.names??[]).length>0||r.keys===null||fn(e))return null;const t=Ee(r.keys.worktree);return we(t)&&!ke(e.home,r.keys,()=>t)?r.keys:null}const qn=5e3;
+function re(e,{excluded:n,pending:r}){const t=r.filter(({op:i,kind:l})=>i==="exclude"&&l==="repo").map(({value:i})=>i);return[...new Set([...Y(e).account?.excluded??
+[],...t])].filter(i=>!n.includes(i))}async function te(e,n=qn){const r=()=>{const i=U(e.home);return i.kind==="ok"?re(e.home,i.grants):[]};const t=Date.now()+n;
+for(;;){if(r().length===0)return[];Q(e.home,l=>({...l,pending:Te(l.pending,re(e.home,l).map(s=>({op:"include",kind:"repo",value:s})),e.now())}));await Pe(e,false,
+{fetch:globalThis.fetch});const i=r();if(i.length===0||Date.now()>=t)return i;await new Promise(l=>setTimeout(l,200))}}async function Jn(e,n,r,t){const i=cn(e,n);
+if(ge(e.home)){u(e.stderr,pn(e,i));return{code:k.failure,scanned:null}}if(U(e.home).kind==="missing"&&(Y(e.home).account?.excluded??[]).length>0)Q(e.home,y=>y);
+await te(e,0);const l=Me(e.home);const s=Cn(e,n,r);const d=H(e)?null:Fn();const f=Qn(e,n,t);const a=t.kind==="clone"?t.keys:H(e)||!l?f:null;if(d!==null&&a===null&&
+f!==null)d.leftOut={name:_n(f.worktree,e.home),add:gn,turnedOff:false};const c=t.kind==="names"?t.here:null;u(e.stdout,["",`  ${q.beat}   ${q.beatDone}`]);const m=(r.
+scan??In)(e.home,e.env);const w=U(e.home);const p=Ze({repos:m.repos,grants:w.kind==="ok"?w.grants:ye,perClone:Re(e.home),notListed:Wn(m.notListed,We(e.env,e.selfPath)),
+sawNothing:bn(m.notListed,e.home),here:c,accountNotHere:[],folders:m.folders??[],grantedFolders:ve(e.home),excludedFolders:Ne(e.home),folderLabel:y=>on(Z(y,e.home),
+46),tempRoots:e.tempRoots??[]});const C=n.agents!=null&&(n.names??[]).length===0&&l;let g={kind:"none"};if(a!==null)pe(e.home,a.consent,e.now());else if(t.kind===
+"names"&&t.named.length>0)g=vn(e,p,t.named);else if(d!==null)g=En(e,p,c,t.kind==="names"?t.keys:null,d);else if(!C)g=await Sn(e,n,r,p,false,{header:false},true);
+if(g.kind==="cancel"){ee(e);u(e.stdout,["",...se(e)]);return{code:k.failure,scanned:null}}const E=g.kind==="change"?g.change:en;if(!xe(E))Ln(e,p,E,false);const ie=ne(
+e,p,E);const _=await te(e);if(s!==null&&!await ln(e,s,(n.names??[]).length>0&&l?"no":"yes"))return{code:ee(e),scanned:null};if(P(e.home).kind==="on"){const y=Nn(
+e,p,E);const j=[...new Set([...m.repos.filter(({slug:M})=>y(M.toLowerCase())).flatMap(M=>M.clones.map(({path:ae})=>ae)),...c?.kind==="repo"&&y(c.slug.toLowerCase())?
+[c.toplevel]:[]])];yn(e,true);mn(e,i,a!==null?kn(e,a.worktree):j.length>0?On(e,j,i):null)}await sn(e,s);if(_.length>0)return{code:T(e,"LOCAL_PACKAGE_UNUSABLE",o.
+stillOffWhat(b(_.join(", "))),[o.stillOffWhy],[o.turnOnCommand(_.filter(V))]),scanned:null};const le=ne(e,p,E);const F=ie.filter(y=>!le.includes(y));if(F.length>
+0)u(e.stderr,["",...An(e,F)]);u(e.stdout,["",...se(e)]);if(d!==null)u(e.stdout,[...Xn(e,d),...s===null?[]:un(e,s)]);const K=s===null||d===null?null:dn(e,s);if(K!==
+null)u(e.stdout,["",...h(K,2)]);return{code:an(F.length>0?k.failure:k.ok,s),scanned:m}}function se(e){const n=P(e.home);if(n.kind!=="on")return I({kind:"ok",what:o.
+recordsNothingWhat,why:[o.recordsNothing(S(e.env,e.selfPath,A.connect))]},e.colour);return[...I({kind:"ok",what:o.recordsWhat(Ue(n)),why:[o.recordsWhy]},e.colour),
+...h(o.stop(S(e.env,e.selfPath,A.off)),2),...h(o.nextStep(v(e,o.whyCommand)),2)]}const G=10;function Xn(e,n){const r=t=>S(e.env,e.selfPath,`${A.connect} ${t}`);
+if(n.leftOut!==null)return["",...h((n.leftOut.turnedOff?N.staysOff:N.notAdded)(b(n.leftOut.name),r(n.leftOut.add)),2)];if(n.found.length===0)return[];return["",
+...h(N.found,2),...n.found.slice(0,G).map(t=>`    ${b(t)}`),...n.found.length>G?h(N.more(n.found.length-G,S(e.env,e.selfPath,A.scan)),4):[],...h(N.add(r(N.repository)),
+2)]}export{Ko as connectInMode,Dn as findPlace};

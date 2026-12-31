@@ -1,63 +1,11 @@
-/**
- * LINKS FOUND BY COMPARING LINES, after a move. They aren't uploaded: the cloud works them out itself from a session's edits and from what it is told of a commit.
- * A commit hook tells it when the commit is made (`commit_observation.ts`), and in local mode it told the package. So the commits of the last 30 days, the
- * cloud's own limit for this, are queued once more as the hook would, and the upload worker sends them.
- */
-import { dirname } from "node:path";
-import { observeCommit } from "./commit_observation.js";
-import { OUTBOX_MAX_RECORDS, observedShas, outboxWaiting } from "./commit_outbox.js";
-import { isCaptureAllowed, normalizeSlug } from "./consent.js";
-import { resolveRepoSlug } from "./git.js";
-import { localClones } from "./hook_clones.js";
-import { changedFiles } from "./hooks/post_commit.js";
-import { refreshAccountGrants } from "./hooks/session_grants.js";
-import { lineKeyFor } from "./line_keys.js";
-import { readPerClone } from "./machine_state.js";
-import { resolveProjectKeys } from "./project.js";
-import { readMoves } from "./repository_facts.js";
-const LINES_COUNT_MS = 30 * 86_400_000;
-/** Room left for the commits that are made meanwhile. */
-const MOST_WAITING = OUTBOX_MAX_RECORDS / 2;
-/** Queue the commits this computer made in the repository, newest first. One made by a rebase isn't told by the hook either. */
-export async function queueCommits(r) {
-    const { home, env, identity, slug, nowMs } = r;
-    // Without the repository's key the cloud can compare nothing.
-    if (lineKeyFor(home, identity, slug) === null)
-        await refreshAccountGrants({ home, env, credential: r.credential, repo: slug });
-    if (lineKeyFor(home, identity, slug) === null)
-        return;
-    const known = observedShas(home, identity, nowMs);
-    for (const { worktree, consent } of clonesOf(home, slug)) {
-        const made = (readMoves(consent) ?? []).filter(({ kind, at_s }) => kind !== "other" && kind !== "rebase" && nowMs - at_s * 1000 <= LINES_COUNT_MS).sort((a, b) => b.at_s - a.at_s);
-        for (const { sha } of made) {
-            if (known.has(sha))
-                continue;
-            known.add(sha);
-            while (outboxWaiting(home, identity) >= MOST_WAITING)
-                if (!(await r.makeRoom()))
-                    return;
-            observeCommit({ home, env, toplevel: worktree, consent, slug: () => slug, nowMs, earlier: sha });
-        }
-    }
-}
-/** The files of each commit that nobody named them for, as git in a clone here knows them. The account finds a session by them. */
-export function withPaths(home, slug, repo, exported) {
-    const isUnknown = (commit) => commit.repo === repo && commit.paths === null;
-    if (!exported.commits.some(isUnknown))
-        return exported;
-    const clones = clonesOf(home, slug);
-    const pathsOf = (sha) => clones.map(({ worktree }) => changedFiles(worktree, undefined, sha)).find((paths) => paths.length > 0) ?? null;
-    return { ...exported, commits: exported.commits.map((commit) => (isUnknown(commit) ? { ...commit, paths: pathsOf(commit.sha) } : commit)) };
-}
-function clonesOf(home, slug) {
-    const clones = new Map();
-    for (const dir of new Set([...localClones(home), ...readPerClone(home).map(({ commonDir }) => commonDir)])) {
-        const keys = resolveProjectKeys(dir) ?? resolveProjectKeys(dirname(dir));
-        if (keys === null || clones.has(keys.consent) || normalizeSlug(resolveRepoSlug(keys.worktree)) !== normalizeSlug(slug))
-            continue;
-        if (isCaptureAllowed(home, keys, () => slug))
-            clones.set(keys.consent, keys);
-    }
-    return [...clones.values()];
-}
-//# sourceMappingURL=history_lines.js.map
+import{dirname as w}from"node:path";import{observeCommit as _}from"./commit_observation.js";import{OUTBOX_MAX_RECORDS as v,observedShas as S,outboxWaiting as C}from"./commit_outbox.js";
+import{isCaptureAllowed as O,normalizeSlug as c}from"./consent.js";import{resolveRepoSlug as g}from"./git.js";import{localClones as M}from"./hook_clones.js";import{
+changedFiles as k}from"./hooks/post_commit.js";import{refreshAccountGrants as y}from"./hooks/session_grants.js";import{lineKeyFor as u}from"./line_keys.js";import{
+readPerClone as b}from"./machine_state.js";import{resolveProjectKeys as p}from"./project.js";import{readMoves as A}from"./repository_facts.js";const R=30*864e5;
+const T=v/2;async function z(r){const{home:e,env:s,identity:n,slug:o,nowMs:l}=r;if(u(e,n,o)===null)await y({home:e,env:s,credential:r.credential,repo:o});if(u(e,
+n,o)===null)return;const f=S(e,n,l);for(const{worktree:t,consent:a}of h(e,o)){const d=(A(a)??[]).filter(({kind:i,at_s:m})=>i!=="other"&&i!=="rebase"&&l-m*1e3<=R).
+sort((i,m)=>m.at_s-i.at_s);for(const{sha:i}of d){if(f.has(i))continue;f.add(i);while(C(e,n)>=T)if(!await r.makeRoom())return;_({home:e,env:s,toplevel:t,consent:a,
+slug:()=>o,nowMs:l,earlier:i})}}}function B(r,e,s,n){const o=t=>t.repo===s&&t.paths===null;if(!n.commits.some(o))return n;const l=h(r,e);const f=t=>l.map(({worktree:a})=>k(
+a,void 0,t)).find(a=>a.length>0)??null;return{...n,commits:n.commits.map(t=>o(t)?{...t,paths:f(t.sha)}:t)}}function h(r,e){const s=new Map;for(const n of new Set(
+[...M(r),...b(r).map(({commonDir:o})=>o)])){const o=p(n)??p(w(n));if(o===null||s.has(o.consent)||c(g(o.worktree))!==c(e))continue;if(O(r,o,()=>e))s.set(o.consent,
+o)}return[...s.values()]}export{z as queueCommits,B as withPaths};

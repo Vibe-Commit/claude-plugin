@@ -1,45 +1,4 @@
-/** Read all of stdin as UTF-8; an error resolves to "" (an ordinary empty answer, never a throw). */
-export function readStdin() {
-    return new Promise((resolve) => {
-        let buf = "";
-        process.stdin.setEncoding("utf8");
-        process.stdin.on("data", (chunk) => {
-            buf += chunk;
-        });
-        process.stdin.on("end", () => resolve(buf));
-        process.stdin.on("error", () => resolve(""));
-    });
-}
-/**
- * What was piped in, for a command that works without it. A file, or a pipe somebody writes to, is read to its end. `/dev/null` and a pipe
- * that stays silent are nothing: agents hold a pipe open for the whole command, and waiting for its end would be waiting for ever.
- */
-export async function readPiped(silenceMs = 5_000) {
-    const { fstatSync } = await import("node:fs");
-    try {
-        if (fstatSync(0).isCharacterDevice())
-            return "";
-    }
-    catch {
-        return "";
-    }
-    return await new Promise((resolve) => {
-        let buf = "";
-        const settle = () => {
-            clearTimeout(silent);
-            process.stdin.pause();
-            // An open pipe must not keep the process alive after the command is done.
-            process.stdin.unref?.();
-            resolve(buf);
-        };
-        const silent = setTimeout(settle, silenceMs);
-        process.stdin.setEncoding("utf8");
-        process.stdin.on("data", (chunk) => {
-            clearTimeout(silent);
-            buf += chunk;
-        });
-        process.stdin.on("end", settle);
-        process.stdin.on("error", settle);
-    });
-}
-//# sourceMappingURL=stdin.js.map
+function c(){return new Promise(t=>{let e="";process.stdin.setEncoding("utf8");process.stdin.on("data",s=>{e+=s});process.stdin.on("end",()=>t(e));process.stdin.
+on("error",()=>t(""))})}async function d(t=5e3){const{fstatSync:e}=await import("node:fs");try{if(e(0).isCharacterDevice())return""}catch{return""}return await new Promise(
+s=>{let r="";const n=()=>{clearTimeout(o);process.stdin.pause();process.stdin.unref?.();s(r)};const o=setTimeout(n,t);process.stdin.setEncoding("utf8");process.
+stdin.on("data",i=>{clearTimeout(o);r+=i});process.stdin.on("end",n);process.stdin.on("error",n)})}export{d as readPiped,c as readStdin};

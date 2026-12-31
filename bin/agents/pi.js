@@ -1,129 +1,18 @@
-/**
- * The `pi` dialect: the coding agent for the terminal from https://github.com/earendil-works/pi. Everything here is from a real run of 1.11.0 (2026-12-24).
- *
- *   - A session is `<store>/--<project folder>--/<time>_<id>.jsonl`. Pi creates it with the first prompt and only adds to it. A file of an old version is
- *     rewritten once, when Pi opens it again.
- *   - Pi has no hooks. A small add-on of ours (`pi_addon.ts`) runs in it and sends the message Claude Code's hooks send.
- *   - Pi works on nothing by itself once it is idle, so an idle Pi ends the turn, and so does leaving it: both arrive as `SessionEnd`.
- */
-import { readFileSync } from "node:fs";
-import { basename, join } from "node:path";
-import { isPiTranscript, piAddonPath, piAgentDir, piFlatSessions, piFolder, piSessionOf, piTranscriptRoot } from "../paths.js";
-import { envValue } from "./evidence.js";
-import { PI_ADDON_WAIT_MS } from "./pi_addon.js";
-import { readPiSession } from "./pi_file.js";
-import { goesUnrecorded, recordedPiFile } from "./pi_held.js";
-import { readEntries, sessionFile, subdirectories } from "./session_listing.js";
-import { SEAL_GROWTH_MAX_BYTES, topLevelTimestampMs } from "./types.js";
-const BUDGET = { registeredTimeoutMs: PI_ADDON_WAIT_MS, clientBudgetMs: 2_200 };
-/** What Pi writes after a turn that is nobody's words and nobody's work. */
-const AFTERTHOUGHTS = new Set(["session_info", "label", "usage", "model_change", "thinking_level_change", "custom"]);
-function growthAllowsSeal(growth) {
-    if (growth.length === 0)
-        return true;
-    if (growth.length > SEAL_GROWTH_MAX_BYTES || growth.at(-1) !== 0x0a)
-        return false;
-    try {
-        return growth
-            .toString("utf8", 0, growth.length - 1)
-            .split("\n")
-            .every((line) => AFTERTHOUGHTS.has(JSON.parse(line)?.type));
-    }
-    catch {
-        return false;
-    }
-}
-/** How Pi names a project's folder, without the `--` it puts on both sides. */
-export function encodePiFolder(path) {
-    return path.replace(/^\//, "").replace(/[/\\:]/g, "-");
-}
-function sessionsIn(dir) {
-    return (readEntries(dir) ?? []).flatMap((entry) => {
-        const session = piSessionOf(entry.name) === null ? null : sessionFile(`${dir}/${entry.name}`);
-        return session === null ? [] : [session];
-    });
-}
-/** A project's folder in Pi's store. */
-const PROJECT = /^--.*--$/;
-function sessionSource(home, env) {
-    try {
-        const flat = piFlatSessions(home, env);
-        if (flat !== null) {
-            // The files of every project lie side by side there, so only their first lines tell which folder is whose.
-            const rows = sessionsIn(flat).flatMap((session) => {
-                const said = readPiSession(session.path);
-                return said === null ? [] : [{ cwd: said.cwd, origin: null, session: { ...session, startedMs: said.startedMs } }];
-            });
-            return { kind: "rows", rows, unindexed: 0 };
-        }
-        const folders = subdirectories(piTranscriptRoot(home, env)).flatMap(({ name, path }) => {
-            const sessions = PROJECT.test(name) ? sessionsIn(path) : [];
-            return sessions.length === 0 ? [] : [{ name: name.slice(2, -2), sessions }];
-        });
-        return { kind: "folders", folders, encode: encodePiFolder, isHashed: () => false, recorded: [] };
-    }
-    catch {
-        return { kind: "unreadable", reason: "unreadable" };
-    }
-}
-/** What `list` finds, and nothing where a folder or a note can't be read: that must not end the search for a session, which may be another agent's. */
-const readable = (list) => {
-    try {
-        return list();
-    }
-    catch {
-        return [];
-    }
-};
-/** The file of session `id`. Where two have the id, the recorded one; null when none of them is. */
-export function findPiSession(home, env, id) {
-    const root = piTranscriptRoot(home, env);
-    const folders = piFlatSessions(home, env) === null ? readable(() => subdirectories(root)).flatMap(({ name, path }) => (PROJECT.test(name) ? [path] : [])) : [root];
-    const files = folders.flatMap((folder) => readable(() => sessionsIn(folder))).filter((session) => piSessionOf(session.path) === id);
-    const only = files.length > 1 ? readable(() => files.filter((session) => basename(session.path) === recordedPiFile(home, id)))[0] : files[0];
-    return only?.path ?? null;
-}
-/**
- * The folder that Pi's own settings move its sessions to, when that is one we don't read, else null. Pi's environment variable counts before the setting, and
- * that one we follow. Only for `status` to say: the setting is a thing of Pi's that can differ from project to project.
- */
-export function piSessionsElsewhere(home, env) {
-    if (piFlatSessions(home, env) !== null)
-        return null;
-    try {
-        const { sessionDir } = JSON.parse(readFileSync(join(piAgentDir(home, env), "settings.json"), "utf8"));
-        return typeof sessionDir === "string" && sessionDir !== "" && piFolder(home, sessionDir) !== piTranscriptRoot(home, env) ? sessionDir : null;
-    }
-    catch {
-        return null;
-    }
-}
-export const PI = {
-    id: "pi",
-    transport: "ndjson",
-    transcriptRoot: piTranscriptRoot,
-    admitsFile: isPiTranscript,
-    eventNames: { Stop: null, PreCompact: null, SessionEnd: "SessionEnd", SessionStart: "SessionStart" },
-    hookConfig: { path: piAddonPath, shape: "pi" },
-    events: { Stop: BUDGET, PreCompact: BUDGET, SessionEnd: BUDGET, SessionStart: BUDGET },
-    delegatedTranscripts: "announce",
-    redaction: "pi",
-    cwdKeys: [{ path: ["cwd"], types: ["session"] }],
-    isolatesContentRecords: true,
-    growthAllowsSeal,
-    replyRunning: ({ type, message }) => {
-        const { role, stopReason } = (type === "message" && typeof message === "object" && message !== null ? message : {});
-        return role === "assistant" ? stopReason === "toolUse" : role === "user" || role === "toolResult" ? true : null;
-    },
-    recordTimeMs: topLevelTimestampMs,
-    // Pi gives the id to its model's shell. A command typed with `!` has it from our add-on, and without that only the marker.
-    sessionIdFromEnv: (env) => envValue(env, "PI_SESSION_ID"),
-    markedInEnv: (env) => env.PI_CODING_AGENT === "true",
-    commitNeedsId: true,
-    // Pi names the file too. Two sessions can have one id, and this is the one the commit was made in.
-    refusesCommits: (home, env, id) => goesUnrecorded(home, id, envValue(env, "PI_SESSION_FILE") ?? findPiSession(home, env, id)),
-    // `pi-rpc`: started by another program
-    claimsProcess: (name) => name === "pi" || name === "pi-rpc",
-    sessionSource,
-};
-//# sourceMappingURL=pi.js.map
+import{readFileSync as E}from"node:fs";import{basename as I,join as P}from"node:path";import{isPiTranscript as T,piAddonPath as h,piAgentDir as M,piFlatSessions as u,
+piFolder as y,piSessionOf as f,piTranscriptRoot as a}from"../paths.js";import{envValue as S}from"./evidence.js";import{PI_ADDON_WAIT_MS as F}from"./pi_addon.js";
+import{readPiSession as O}from"./pi_file.js";import{goesUnrecorded as A,recordedPiFile as N}from"./pi_held.js";import{readEntries as R,sessionFile as b,subdirectories as m}from"./session_listing.js";
+import{SEAL_GROWTH_MAX_BYTES as C,topLevelTimestampMs as D}from"./types.js";const c={registeredTimeoutMs:F,clientBudgetMs:2200};const k=new Set(["session_info",
+"label","usage","model_change","thinking_level_change","custom"]);function w(e){if(e.length===0)return true;if(e.length>C||e.at(-1)!==10)return false;try{return e.
+toString("utf8",0,e.length-1).split("\n").every(t=>k.has(JSON.parse(t)?.type))}catch{return false}}function x(e){return e.replace(/^\//,"").replace(/[/\\:]/g,"-")}
+function p(e){return(R(e)??[]).flatMap(t=>{const n=f(t.name)===null?null:b(`${e}/${t.name}`);return n===null?[]:[n]})}const g=/^--.*--$/;function G(e,t){try{const n=u(
+e,t);if(n!==null){const l=p(n).flatMap(s=>{const r=O(s.path);return r===null?[]:[{cwd:r.cwd,origin:null,session:{...s,startedMs:r.startedMs}}]});return{kind:"ro\
+ws",rows:l,unindexed:0}}const i=m(a(e,t)).flatMap(({name:l,path:s})=>{const r=g.test(l)?p(s):[];return r.length===0?[]:[{name:l.slice(2,-2),sessions:r}]});return{
+kind:"folders",folders:i,encode:x,isHashed:()=>false,recorded:[]}}catch{return{kind:"unreadable",reason:"unreadable"}}}const d=e=>{try{return e()}catch{return[]}};
+function j(e,t,n){const i=a(e,t);const l=u(e,t)===null?d(()=>m(i)).flatMap(({name:o,path:_})=>g.test(o)?[_]:[]):[i];const s=l.flatMap(o=>d(()=>p(o))).filter(o=>f(
+o.path)===n);const r=s.length>1?d(()=>s.filter(o=>I(o.path)===N(e,n)))[0]:s[0];return r?.path??null}function V(e,t){if(u(e,t)!==null)return null;try{const{sessionDir:n}=JSON.
+parse(E(P(M(e,t),"settings.json"),"utf8"));return typeof n==="string"&&n!==""&&y(e,n)!==a(e,t)?n:null}catch{return null}}const X={id:"pi",transport:"ndjson",transcriptRoot:a,
+admitsFile:T,eventNames:{Stop:null,PreCompact:null,SessionEnd:"SessionEnd",SessionStart:"SessionStart"},hookConfig:{path:h,shape:"pi"},events:{Stop:c,PreCompact:c,
+SessionEnd:c,SessionStart:c},delegatedTranscripts:"announce",redaction:"pi",cwdKeys:[{path:["cwd"],types:["session"]}],isolatesContentRecords:true,growthAllowsSeal:w,
+replyRunning:({type:e,message:t})=>{const{role:n,stopReason:i}=e==="message"&&typeof t==="object"&&t!==null?t:{};return n==="assistant"?i==="toolUse":n==="user"||
+n==="toolResult"?true:null},recordTimeMs:D,sessionIdFromEnv:e=>S(e,"PI_SESSION_ID"),markedInEnv:e=>e.PI_CODING_AGENT==="true",commitNeedsId:true,refusesCommits:(e,t,n)=>A(
+e,n,S(t,"PI_SESSION_FILE")??j(e,t,n)),claimsProcess:e=>e==="pi"||e==="pi-rpc",sessionSource:G};export{X as PI,x as encodePiFolder,j as findPiSession,V as piSessionsElsewhere};

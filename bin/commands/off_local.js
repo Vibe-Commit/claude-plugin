@@ -1,97 +1,17 @@
-/**
- * `off --local --delete`: everything recorded on this computer, and the hooks. Who runs it decides when, as for `erase`: at once after a yes from a person alone
- * at a terminal; a day later, and to be cancelled until then, for anybody else.
- */
-import { existsSync } from "node:fs";
-import { runningAgent } from "../agents/registry.js";
-import { inPlugin } from "../client_copies.js";
-import { LOCAL } from "../copy/local.js";
-import { behindLinks, deleteLocalRecord, hasLocalRecord, hasSessions, markForDelete } from "../delete_local.js";
-import { deletedPath, erasedPath } from "../erased_list.js";
-import { EXIT } from "../exit.js";
-import { noteHookClones } from "../hook_clones.js";
-import { channelCommand } from "../install.js";
-import { endPackage } from "../local_package.js";
-import { deleteDue, modeAt } from "../mode.js";
-import { terminalSafe } from "../printable.js";
-import { loadFoldersBehindLink } from "../resume/load.js";
-import { wrap } from "../term.js";
-import { canAsk } from "../terminal.js";
-import { saysYes } from "./account_request.js";
-import { writeLines } from "./context.js";
-import { atText } from "./erase.js";
-import { scanMachine } from "./scan.js";
-const DAY_MS = 86_400_000;
-const say = (ctx, ...sentences) => {
-    writeLines(ctx.stdout, sentences.flatMap((sentence, i) => [...(i === 0 ? [] : [""]), ...wrap(sentence, 2)]));
-    return EXIT.ok;
-};
-function linkLines(ctx) {
-    const resumed = loadFoldersBehindLink(ctx.home).map((path) => terminalSafe(path));
-    return [...behindLinks(ctx.home).map((path) => LOCAL.deleteLink(terminalSafe(path))), ...(resumed.length === 0 ? [] : [LOCAL.deleteLinkedResume(resumed.join(", "))])].flatMap((text) => ["", ...wrap(text, 2)]);
-}
-/** What `status` and every stopped command say while it waits, or when it was due and something is still there. */
-export const waitingLines = (ctx, dueMs) => [
-    ...wrap(dueMs > ctx.now().getTime() ? (modeAt(ctx.home) === "local" ? LOCAL.deleteWaits : LOCAL.deleteWaitsInCloud)(atText(dueMs)) : LOCAL.deleteStuck, 2),
-    ...linkLines(ctx),
-    "",
-    ...wrap(LOCAL.deleteCancel(channelCommand(ctx.env, ctx.selfPath, LOCAL.cancelDeleteCommand)), 2),
-];
-/** The lists of IDs that are there after the delete. */
-function keptLists(home) {
-    const [erased, deleted] = [existsSync(erasedPath(home)), existsSync(deletedPath(home)) || hasSessions(home)];
-    return erased || deleted ? [erased && deleted ? LOCAL.deleteKeepsBoth : erased ? LOCAL.deleteKeepsErased : LOCAL.deleteKeepsDeleted] : [];
-}
-export async function offLocalDelete(ctx, argv, deps) {
-    if (!argv.includes("--local") || !argv.includes("--delete") || argv.some((arg) => !arg.startsWith("-"))) {
-        writeLines(ctx.stderr, wrap(LOCAL.deleteUsage(channelCommand(ctx.env, ctx.selfPath, LOCAL.deleteCommand)), 2));
-        return EXIT.usage;
-    }
-    const due = deleteDue(ctx.home);
-    if (argv.includes("--cancel")) {
-        if (due === null)
-            return say(ctx, LOCAL.deleteNone);
-        markForDelete(ctx.home, null);
-        return say(ctx, LOCAL.deleteCancelled);
-    }
-    if (!hasLocalRecord(ctx.home))
-        return say(ctx, LOCAL.deleteNothing);
-    const atOnce = canAsk(ctx) && runningAgent(ctx.env, deps.ancestry) === null;
-    if (due !== null && !atOnce) {
-        writeLines(ctx.stdout, waitingLines(ctx, due));
-        return EXIT.ok;
-    }
-    const here = modeAt(ctx.home) === "local";
-    if (canAsk(ctx)) {
-        say(ctx, LOCAL.deleteWhat(here), atOnce ? LOCAL.deleteAtOnce : LOCAL.deleteLater);
-        writeLines(ctx.stdout, [""]);
-        if (!(await saysYes(ctx, LOCAL.deleteQuestion)))
-            return say(ctx, LOCAL.deleteDeclined);
-        writeLines(ctx.stdout, [""]);
-    }
-    endPackage(ctx.home);
-    // Hooks from the time in the cloud are in clones that local mode never saw. Looked for now: a hook that does the deleting has no time for it.
-    if (here)
-        noteHookClones(ctx.home, scanMachine(ctx.home, ctx.env).repos.flatMap(({ clones }) => clones.map(({ path }) => path)));
-    const now = ctx.now().getTime();
-    markForDelete(ctx.home, atOnce ? now : now + DAY_MS);
-    const stays = [
-        ...keptLists(ctx.home),
-        ...(here ? inPlugin(ctx).map(({ id }) => LOCAL.deleteKeepsPlugin(`claude plugin uninstall ${id}`)) : []),
-    ];
-    if (!atOnce) {
-        say(ctx, ...(canAsk(ctx) ? [] : [LOCAL.deleteWhat(here)]), ...stays, "");
-        writeLines(ctx.stdout, waitingLines(ctx, now + DAY_MS));
-        return EXIT.ok;
-    }
-    const hooksLeft = [];
-    const isDone = await deleteLocalRecord(ctx.home, ctx.env, hooksLeft);
-    if (hooksLeft.length > 0)
-        stays.push(LOCAL.deleteKeepsHooks([...new Set(hooksLeft)].map((path) => terminalSafe(path)).join(", ")));
-    if (!isDone) {
-        writeLines(ctx.stderr, [...wrap(LOCAL.deleteStuck, 2), ...linkLines(ctx)]);
-        return EXIT.failure;
-    }
-    return say(ctx, LOCAL.deleteDone, ...stays, ...(here ? [LOCAL.deleteNext(channelCommand(ctx.env, ctx.selfPath, LOCAL.connectCommand), channelCommand(ctx.env, ctx.selfPath, LOCAL.toCloudCommand))] : []));
-}
-//# sourceMappingURL=off_local.js.map
+import{existsSync as C}from"node:fs";import{runningAgent as W}from"../agents/registry.js";import{inPlugin as v}from"../client_copies.js";import{LOCAL as o}from"../copy/local.js";
+import{behindLinks as M,deleteLocalRecord as T,hasLocalRecord as c,hasSessions as N,markForDelete as w}from"../delete_local.js";import{deletedPath as O,erasedPath as R}from"../erased_list.js";
+import{EXIT as d}from"../exit.js";import{noteHookClones as _}from"../hook_clones.js";import{channelCommand as u}from"../install.js";import{endPackage as j}from"../local_package.js";
+import{deleteDue as B,modeAt as D}from"../mode.js";import{terminalSafe as L}from"../printable.js";import{loadFoldersBehindLink as E}from"../resume/load.js";import{
+wrap as s}from"../term.js";import{canAsk as g}from"../terminal.js";import{saysYes as F}from"./account_request.js";import{writeLines as r}from"./context.js";import{
+atText as H}from"./erase.js";import{scanMachine as I}from"./scan.js";const P=864e5;const i=(e,...n)=>{r(e.stdout,n.flatMap((t,m)=>[...m===0?[]:[""],...s(t,2)]));
+return d.ok};function S(e){const n=E(e.home).map(t=>L(t));return[...M(e.home).map(t=>o.deleteLink(L(t))),...n.length===0?[]:[o.deleteLinkedResume(n.join(", "))]].
+flatMap(t=>["",...s(t,2)])}const y=(e,n)=>[...s(n>e.now().getTime()?(D(e.home)==="local"?o.deleteWaits:o.deleteWaitsInCloud)(H(n)):o.deleteStuck,2),...S(e),"",...s(
+o.deleteCancel(u(e.env,e.selfPath,o.cancelDeleteCommand)),2)];function Y(e){const[n,t]=[C(R(e)),C(O(e))||N(e)];return n||t?[n&&t?o.deleteKeepsBoth:n?o.deleteKeepsErased:
+o.deleteKeepsDeleted]:[]}async function se(e,n,t){if(!n.includes("--local")||!n.includes("--delete")||n.some(l=>!l.startsWith("-"))){r(e.stderr,s(o.deleteUsage(
+u(e.env,e.selfPath,o.deleteCommand)),2));return d.usage}const m=B(e.home);if(n.includes("--cancel")){if(m===null)return i(e,o.deleteNone);w(e.home,null);return i(
+e,o.deleteCancelled)}if(!c(e.home))return i(e,o.deleteNothing);const f=g(e)&&W(e.env,t.ancestry)===null;if(m!==null&&!f){r(e.stdout,y(e,m));return d.ok}const a=D(
+e.home)==="local";if(g(e)){i(e,o.deleteWhat(a),f?o.deleteAtOnce:o.deleteLater);r(e.stdout,[""]);if(!await F(e,o.deleteQuestion))return i(e,o.deleteDeclined);r(e.
+stdout,[""])}j(e.home);if(a)_(e.home,I(e.home,e.env).repos.flatMap(({clones:l})=>l.map(({path:K})=>K)));const p=e.now().getTime();w(e.home,f?p:p+P);const h=[...Y(
+e.home),...a?v(e).map(({id:l})=>o.deleteKeepsPlugin(`claude plugin uninstall ${l}`)):[]];if(!f){i(e,...g(e)?[]:[o.deleteWhat(a)],...h,"");r(e.stdout,y(e,p+P));return d.
+ok}const k=[];const A=await T(e.home,e.env,k);if(k.length>0)h.push(o.deleteKeepsHooks([...new Set(k)].map(l=>L(l)).join(", ")));if(!A){r(e.stderr,[...s(o.deleteStuck,
+2),...S(e)]);return d.failure}return i(e,o.deleteDone,...h,...a?[o.deleteNext(u(e.env,e.selfPath,o.connectCommand),u(e.env,e.selfPath,o.toCloudCommand))]:[])}export{se as offLocalDelete,y as waitingLines};

@@ -1,235 +1,42 @@
-/**
- * `vibecommit erase <conversation>`: a whole session, its text and its title, and `--cancel` for one that is still waiting.
- *
- * ⛔ WHO RUNS IT DECIDES WHEN IT IS DELETED. A person alone at a terminal who says yes deletes it at once. Anywhere else, which is how agents
- * run commands, and at a terminal that an agent opened or that can't be told from one, the session is hidden at once and deleted a day later,
- * so an erase nobody wanted can be taken back.
- */
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
-import { runningAgent } from "../agents/registry.js";
-import { COMMANDS, shortDate } from "../copy/index.js";
-import { ACCOUNT, ERASE, ERASE_HERE } from "../copy/account.js";
-import { HISTORY } from "../copy/history.js";
-import { LOCAL } from "../copy/local.js";
-import { changeErased, isErased } from "../erased_list.js";
-import { EXIT } from "../exit.js";
-import { endPairs, isSettled, readDone, movedAs } from "../history_state.js";
-import { channelCommand } from "../install.js";
-import { looksAtLocal, machineDir, modeAt, readMode } from "../mode.js";
-import { eraseIn } from "../oauth/account.js";
-import { clearLeftUnpacked } from "../packed_sessions.js";
-import { sessionFileStem } from "../paths.js";
-import { readStateAt } from "../state.js";
-import { HTTP_TIMEOUT_MS } from "../oauth/signin.js";
-import { terminalSafe } from "../printable.js";
-import { WRAP_COLUMNS, wrap } from "../term.js";
-import { canAsk } from "../terminal.js";
-import { renderVerbHelp } from "../verb_help.js";
-import { eraseLocalCopy, keepLocalCopy, localCopyOf } from "./erase_copy.js";
-import { failAccount, noAnswer, requestAccount, saysYes } from "./account_request.js";
-import { writeLines } from "./context.js";
-/** How long the command waits for a delete it started. A long session takes the server some minutes. */
-const WAIT_MS = 30_000;
-const LOOK_EVERY_MS = 2_000;
-/** The local package deletes before it answers, and may have to wait for another process first. */
-const HERE_TIMEOUT_MS = 60_000;
-/** The words for the mode this computer is in. */
-const wordsFor = (ctx) => (modeAt(ctx.home) === "local" ? ERASE_HERE : ERASE);
-/** Was this session uploaded from this computer, before it switched or with its history? Only the cloud's own folder knows. Null: it was never used. */
-function uploadedBefore(home, sessionId) {
-    const moved = movedAs(home, sessionId);
-    if (moved !== undefined && isSettled(moved))
-        return "yes";
-    const sessions = join(machineDir(home), "state", "sessions");
-    try {
-        const folders = readdirSync(sessions);
-        const name = `${sessionFileStem(sessionId)}.json`;
-        return folders.some((folder) => Object.values(readStateAt(join(sessions, folder, name)).files).some(({ sentOffset }) => sentOffset > 0)) ? "yes" : "maybe";
-    }
-    catch {
-        return null;
-    }
-}
-/** What an ID can be made of, and so what a printed command can repeat. The server says whether there is such a session. */
-const ID = /^[A-Za-z0-9-]{1,64}$/;
-export async function erase(ctx, argv, deps) {
-    const words = wordsFor(ctx);
-    if (argv.includes("--help") || argv.includes("-h")) {
-        const helpVerb = "erase"; // an identifier, not a literal, at the writer: `copy-inline-literals` follows argument positions
-        writeLines(ctx.stdout, renderVerbHelp(helpVerb));
-        return EXIT.ok;
-    }
-    const [id, ...more] = argv.filter((token) => !token.startsWith("-"));
-    if (id === undefined || more.length > 0 || !ID.test(id)) {
-        return failAccount(ctx, EXIT.usage, "ERASE_NEEDS_CONVERSATION", words.usageWhat, words.usageWhy, words.usageFix, [COMMANDS.eraseShape]);
-    }
-    const here = modeAt(ctx.home) === "local";
-    if (here)
-        deps = { ...deps, timeoutMs: deps.timeoutMs ?? HERE_TIMEOUT_MS };
-    if (argv.includes("--cancel"))
-        return await cancel(ctx, deps, id);
-    const rerun = asTyped(ctx, COMMANDS.erase(id));
-    const looked = await ask(ctx, deps, "/erasure/session/preview", { conversation_id: id }, rerun, false);
-    if (typeof looked === "number")
-        return looked;
-    if (looked.status === "done")
-        return say(ctx, words.alreadyErased);
-    if (looked.status === "deleting")
-        return say(ctx, words.started);
-    const alsoHere = here || readMode(ctx.home).kind !== "ok" ? null : await localCopyOf(ctx.home, id);
-    const asks = canAsk(ctx);
-    const atOnce = asks && runningAgent(ctx.env, deps.ancestry) === null;
-    const waiting = looked.status === "waiting";
-    // Asked again by an agent, it would only get the answer it got: hidden, and due when it was.
-    if (waiting && !atOnce) {
-        // ⛔ Asked for here on its own. A cancel in the account takes back only what the erase there had started.
-        if (here)
-            endPairs(ctx.home, id);
-        return say(ctx, words.alreadyWaiting(dueText(looked)), cancelLine(ctx, id));
-    }
-    if (asks) {
-        const about = waiting ? words.alreadyWaiting(dueText(looked)) : words.heading;
-        const then = waiting ? [] : ["", ...wrap(atOnce ? words.atOnce : words.afterADay, 2)];
-        writeLines(ctx.stdout, [...wrap(about, 2), ...details(ctx, looked, alsoHere !== null), ...then, ""]);
-        if (!(await saysYes(ctx, waiting ? words.nowQuestion : words.question))) {
-            writeLines(ctx.stdout, ["", ...wrap(words.declined, 2)]);
-            return EXIT.ok;
-        }
-        writeLines(ctx.stdout, [""]);
-    }
-    if (here)
-        endPairs(ctx.home, id);
-    // A reading that was killed can have left a readable copy of a session.
-    if (here)
-        clearLeftUnpacked(ctx.home);
-    // ⛔ The list first: once the session is deleted, only the list keeps it from being recorded again.
-    if (here && (looked.session === null || !changeErased(ctx.home, { add: [looked.session] })))
-        return failAccount(ctx, EXIT.failure, "STATE_FOLDER_UNWRITABLE", ERASE_HERE.listWhat, ERASE_HERE.listWhy);
-    const asked = await ask(ctx, deps, "/erasure/session", { conversation_id: id, when: atOnce ? "now" : "later" }, rerun, true);
-    // Whether it was asked for or not: a greeting of the package can have taken it off meanwhile, when an earlier erase of it was cancelled.
-    if (here)
-        changeErased(ctx.home, { add: [looked.session] });
-    if (typeof asked === "number")
-        return asked;
-    const copy = here ? uploadedBefore(ctx.home, looked.session) : null;
-    const toCloud = channelCommand(ctx.env, ctx.selfPath, LOCAL.toCloudCommand);
-    const inAccount = (is) => {
-        if (!looksAtLocal(ctx.home))
-            return (is === "yes" ? ERASE_HERE.cloudCopy : ERASE_HERE.cloudMaybe)(toCloud);
-        const there = movedAs(ctx.home, looked.session)?.conversation;
-        return (is === "yes" ? HISTORY.inAccount : HISTORY.maybeInAccount)(channelCommand(ctx.env, ctx.selfPath, there === undefined ? COMMANDS.eraseShape : COMMANDS.erase(there)));
-    };
-    const eraseHere = async () => {
-        if (alsoHere !== null && alsoHere !== "unreadable" && (await eraseLocalCopy(ctx.home, id, alsoHere, atOnce ? "now" : "later")))
-            return atOnce ? HISTORY.erasedHere : HISTORY.hiddenHere;
-        return HISTORY.notErasedHere(channelCommand(ctx.env, ctx.selfPath, HISTORY.eraseHereCommand(readDone(ctx.home).find(({ conversation }) => conversation === id.toLowerCase())?.local ?? id)));
-    };
-    const elsewhere = alsoHere !== null ? [await eraseHere()] : copy === null ? [] : [inAccount(copy)];
-    // With its copy here it is on this computer's list, whatever the package answered: then nothing more of it goes to the account either.
-    const isListed = alsoHere !== null && alsoHere !== "unreadable" && isErased(ctx.home, alsoHere.session);
-    const open = (isListed ? ERASE_HERE : words).stillOpen(channelCommand(ctx.env, ctx.selfPath, COMMANDS.off));
-    if (atOnce)
-        return say(ctx, asked.status === "done" || (!here && (await isDeleted(ctx, deps, id))) ? words.erased : words.finishing, open, ...elsewhere);
-    // With nobody to ask, what was erased has not been on screen yet.
-    if (!asks)
-        writeLines(ctx.stdout, [...details(ctx, { ...looked, turns: asked.turns, alsoIn: asked.alsoIn }, alsoHere !== null), ""]);
-    // Somebody else asked for it at once in the meantime.
-    if (asked.status === "done")
-        return say(ctx, words.alreadyErased);
-    if (asked.status === "deleting")
-        return say(ctx, words.started, open);
-    return say(ctx, words.hidden(dueText(asked)), ...(asks ? [] : [words.whatStays]), open, ...elsewhere, cancelLine(ctx, id));
-}
-async function cancel(ctx, deps, id) {
-    const words = wordsFor(ctx);
-    const answer = await requestAccount(ctx, deps, "/erasure/session/cancel", { conversation_id: id });
-    if (answer.kind !== "ok")
-        return refused(ctx, answer, asTyped(ctx, COMMANDS.eraseCancel(id)), true);
-    if (answer.doc.status === "cancelled" && modeAt(ctx.home) === "local")
-        endPairs(ctx.home, id);
-    // Off the list only now: until the cancel is saved, the session must not be recorded.
-    if (answer.doc.status === "cancelled") {
-        // The package has saved the cancel, and takes the ID off the list with its next start.
-        const isOff = modeAt(ctx.home) !== "local" || typeof answer.doc.session_id !== "string" || changeErased(ctx.home, { remove: [answer.doc.session_id] });
-        if (!isOff)
-            return failAccount(ctx, EXIT.failure, "STATE_FOLDER_UNWRITABLE", ERASE_HERE.stillListedWhat, ERASE_HERE.stillListedWhy);
-        const copy = modeAt(ctx.home) === "cloud" ? await keepLocalCopy(ctx.home, id) : null;
-        const notes = copy?.kind === "hidden" ? [HISTORY.stillHiddenHere(channelCommand(ctx.env, ctx.selfPath, HISTORY.cancelHereCommand(copy.id)))] : copy?.kind === "listed" ? [`${ERASE_HERE.stillListedWhat} ${ERASE_HERE.stillListedWhy}`] : [];
-        say(ctx, words.cancelled, ...notes);
-        return notes.length === 0 ? EXIT.ok : EXIT.failure;
-    }
-    if (answer.doc.status === "none")
-        return say(ctx, words.nothingWaiting);
-    // It did not do what was asked, so a script can tell.
-    say(ctx, words.started);
-    return EXIT.failure;
-}
-/** The session and its state, or the exit of the failure that was printed. */
-async function ask(ctx, deps, route, body, rerun, changes) {
-    const answer = await requestAccount(ctx, deps, route, body);
-    if (answer.kind !== "ok")
-        return refused(ctx, answer, rerun, changes);
-    return eraseIn(answer.doc) ?? noAnswer(ctx, { kind: "failed" }, rerun, changes);
-}
-function refused(ctx, answer, rerun, changes) {
-    const words = wordsFor(ctx);
-    if (answer.kind !== "refused")
-        return noAnswer(ctx, answer, rerun, changes);
-    if (answer.error === "not_found")
-        return failAccount(ctx, EXIT.failure, "ERASE_NOT_FOUND", words.notFoundWhat, words.notFoundWhy);
-    if (answer.error !== "not_allowed")
-        return noAnswer(ctx, answer, rerun, changes);
-    const org = answer.doc.org_name;
-    return failAccount(ctx, EXIT.failure, "ERASE_NOT_ALLOWED", words.notAllowedWhat(typeof org === "string" ? terminalSafe(org) : null), words.notAllowedWhy);
-}
-/** Wait for the delete this run started, by the clock: one look can take seconds. Not "done" in time means the server is still at it. */
-async function isDeleted(ctx, deps, id) {
-    const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-    const endsAt = ctx.now().getTime() + WAIT_MS;
-    for (;;) {
-        await sleep(LOOK_EVERY_MS);
-        const left = endsAt - ctx.now().getTime();
-        if (left <= 0)
-            return false;
-        const timeoutMs = Math.min(left, deps.timeoutMs ?? HTTP_TIMEOUT_MS);
-        const answer = await requestAccount(ctx, { ...deps, timeoutMs }, "/erasure/session/preview", { conversation_id: id });
-        if (answer.kind === "ok" && eraseIn(answer.doc)?.status === "done")
-            return true;
-        // The sign-in has ended, so no later look gets an answer.
-        if (answer.kind === "not-authorized" && ["expired", "no-session"].includes(answer.authorized.kind))
-            return false;
-    }
-}
-function say(ctx, ...sentences) {
-    writeLines(ctx.stdout, sentences.flatMap((sentence, i) => [...(i === 0 ? [] : [""]), ...wrap(sentence, 2)]));
-    return EXIT.ok;
-}
-const cancelLine = (ctx, id) => wordsFor(ctx).toCancel(channelCommand(ctx.env, ctx.selfPath, asTyped(ctx, COMMANDS.eraseCancel(id))));
-/** From the cloud's mode only `--local` reaches the copy on this computer. */
-const asTyped = (ctx, command) => (looksAtLocal(ctx.home) ? command.replace(/^vibecommit erase\b/, "$& --local") : command);
-/** Enough of the session to recognize it by, then what else the erase touches and what it doesn't. */
-function details(ctx, session, both) {
-    const words = wordsFor(ctx);
-    const rows = [
-        [words.date, session.atMs === null ? null : shortDate(session.atMs, ctx.now().getTime())],
-        [words.agent, session.agent === null ? null : ACCOUNT.agent(session.agent)],
-        [words.repository, session.repo],
-        [words.firstPrompt, session.firstPrompt],
-        [words.turns, session.turns === 0 ? null : String(session.turns)],
-    ];
-    const room = WRAP_COLUMNS - 18;
-    const row = ([label, value]) => {
-        if (value === null)
-            return [];
-        const line = terminalSafe(value).replace(/\s+/g, " ").trim();
-        return [`    ${label.padEnd(14)}${line.length > room ? `${line.slice(0, room - 1)}…` : line}`];
-    };
-    const { alsoIn, teamCopy } = session;
-    const notes = [...(alsoIn > 0 ? [words.alsoIn(alsoIn)] : []), ...(teamCopy === null ? [] : [words.teamCopy(teamCopy.name === null ? null : terminalSafe(teamCopy.name))]), both ? HISTORY.eraseBoth : words.localCopy];
-    return ["", ...rows.flatMap(row), "", ...notes.flatMap((note) => wrap(note, 2))];
-}
-/** `13 Dec, 20:31 UTC`: in a day's wait the hour matters. UTC, as every other time the CLI prints. */
-export const dueText = (session) => (session.dueMs === null ? "—" : atText(session.dueMs));
-export const atText = (ms) => `${shortDate(ms, ms)}, ${new Date(ms).toISOString().slice(11, 16)} UTC`;
-//# sourceMappingURL=erase.js.map
+import{readdirSync as Z}from"node:fs";import{join as N}from"node:path";import{runningAgent as G}from"../agents/registry.js";import{COMMANDS as A,shortDate as $}from"../copy/index.js";
+import{ACCOUNT as J,ERASE as x,ERASE_HERE as m}from"../copy/account.js";import{HISTORY as p}from"../copy/history.js";import{LOCAL as ee}from"../copy/local.js";import{
+changeErased as L,isErased as ne}from"../erased_list.js";import{EXIT as d}from"../exit.js";import{endPairs as W,isSettled as oe,readDone as te,movedAs as U}from"../history_state.js";
+import{channelCommand as _}from"../install.js";import{looksAtLocal as F,machineDir as re,modeAt as S,readMode as se}from"../mode.js";import{eraseIn as B}from"../oauth/account.js";
+import{clearLeftUnpacked as ae}from"../packed_sessions.js";import{sessionFileStem as ie}from"../paths.js";import{readStateAt as le}from"../state.js";import{HTTP_TIMEOUT_MS as ue}from"../oauth/signin.js";
+import{terminalSafe as v}from"../printable.js";import{WRAP_COLUMNS as de,wrap as T}from"../term.js";import{canAsk as fe}from"../terminal.js";import{renderVerbHelp as me}from"../verb_help.js";
+import{eraseLocalCopy as ce,keepLocalCopy as he,localCopyOf as pe}from"./erase_copy.js";import{failAccount as k,noAnswer as I,requestAccount as R,saysYes as ye}from"./account_request.js";
+import{writeLines as g}from"./context.js";const we=3e4;const Ee=2e3;const Ae=6e4;const C=e=>S(e.home)==="local"?m:x;function _e(e,o){const r=U(e,o);if(r!==void 0&&
+oe(r))return"yes";const n=N(re(e),"state","sessions");try{const t=Z(n);const a=`${ie(o)}.json`;return t.some(s=>Object.values(le(N(n,s,a)).files).some(({sentOffset:l})=>l>
+0))?"yes":"maybe"}catch{return null}}const ge=/^[A-Za-z0-9-]{1,64}$/;async function Xe(e,o,r){const n=C(e);if(o.includes("--help")||o.includes("-h")){const f="e\
+rase";g(e.stdout,me(f));return d.ok}const[t,...a]=o.filter(f=>!f.startsWith("-"));if(t===void 0||a.length>0||!ge.test(t)){return k(e,d.usage,"ERASE_NEEDS_CONVER\
+SATION",n.usageWhat,n.usageWhy,n.usageFix,[A.eraseShape])}const s=S(e.home)==="local";if(s)r={...r,timeoutMs:r.timeoutMs??Ae};if(o.includes("--cancel"))return await Se(
+e,r,t);const l=H(e,A.erase(t));const i=await V(e,r,"/erasure/session/preview",{conversation_id:t},l,false);if(typeof i==="number")return i;if(i.status==="done")
+return c(e,n.alreadyErased);if(i.status==="deleting")return c(e,n.started);const u=s||se(e.home).kind!=="ok"?null:await pe(e.home,t);const y=fe(e);const h=y&&G(
+e.env,r.ancestry)===null;const w=i.status==="waiting";if(w&&!h){if(s)W(e.home,t);return c(e,n.alreadyWaiting(b(i)),z(e,t))}if(y){const f=w?n.alreadyWaiting(b(i)):
+n.heading;const O=w?[]:["",...T(h?n.atOnce:n.afterADay,2)];g(e.stdout,[...T(f,2),...Y(e,i,u!==null),...O,""]);if(!await ye(e,w?n.nowQuestion:n.question)){g(e.stdout,
+["",...T(n.declined,2)]);return d.ok}g(e.stdout,[""])}if(s)W(e.home,t);if(s)ae(e.home);if(s&&(i.session===null||!L(e.home,{add:[i.session]})))return k(e,d.failure,
+"STATE_FOLDER_UNWRITABLE",m.listWhat,m.listWhy);const E=await V(e,r,"/erasure/session",{conversation_id:t,when:h?"now":"later"},l,true);if(s)L(e.home,{add:[i.session]});
+if(typeof E==="number")return E;const D=s?_e(e.home,i.session):null;const q=_(e.env,e.selfPath,ee.toCloudCommand);const K=f=>{if(!F(e.home))return(f==="yes"?m.cloudCopy:
+m.cloudMaybe)(q);const O=U(e.home,i.session)?.conversation;return(f==="yes"?p.inAccount:p.maybeInAccount)(_(e.env,e.selfPath,O===void 0?A.eraseShape:A.erase(O)))};
+const Q=async()=>{if(u!==null&&u!=="unreadable"&&await ce(e.home,t,u,h?"now":"later"))return h?p.erasedHere:p.hiddenHere;return p.notErasedHere(_(e.env,e.selfPath,
+p.eraseHereCommand(te(e.home).find(({conversation:f})=>f===t.toLowerCase())?.local??t)))};const P=u!==null?[await Q()]:D===null?[]:[K(D)];const X=u!==null&&u!==
+"unreadable"&&ne(e.home,u.session);const M=(X?m:n).stillOpen(_(e.env,e.selfPath,A.off));if(h)return c(e,E.status==="done"||!s&&await Te(e,r,t)?n.erased:n.finishing,
+M,...P);if(!y)g(e.stdout,[...Y(e,{...i,turns:E.turns,alsoIn:E.alsoIn},u!==null),""]);if(E.status==="done")return c(e,n.alreadyErased);if(E.status==="deleting")return c(
+e,n.started,M);return c(e,n.hidden(b(E)),...y?[]:[n.whatStays],M,...P,z(e,t))}async function Se(e,o,r){const n=C(e);const t=await R(e,o,"/erasure/session/cancel",
+{conversation_id:r});if(t.kind!=="ok")return j(e,t,H(e,A.eraseCancel(r)),true);if(t.doc.status==="cancelled"&&S(e.home)==="local")W(e.home,r);if(t.doc.status===
+"cancelled"){const a=S(e.home)!=="local"||typeof t.doc.session_id!=="string"||L(e.home,{remove:[t.doc.session_id]});if(!a)return k(e,d.failure,"STATE_FOLDER_UNW\
+RITABLE",m.stillListedWhat,m.stillListedWhy);const s=S(e.home)==="cloud"?await he(e.home,r):null;const l=s?.kind==="hidden"?[p.stillHiddenHere(_(e.env,e.selfPath,
+p.cancelHereCommand(s.id)))]:s?.kind==="listed"?[`${m.stillListedWhat} ${m.stillListedWhy}`]:[];c(e,n.cancelled,...l);return l.length===0?d.ok:d.failure}if(t.doc.
+status==="none")return c(e,n.nothingWaiting);c(e,n.started);return d.failure}async function V(e,o,r,n,t,a){const s=await R(e,o,r,n);if(s.kind!=="ok")return j(e,
+s,t,a);return B(s.doc)??I(e,{kind:"failed"},t,a)}function j(e,o,r,n){const t=C(e);if(o.kind!=="refused")return I(e,o,r,n);if(o.error==="not_found")return k(e,d.
+failure,"ERASE_NOT_FOUND",t.notFoundWhat,t.notFoundWhy);if(o.error!=="not_allowed")return I(e,o,r,n);const a=o.doc.org_name;return k(e,d.failure,"ERASE_NOT_ALLO\
+WED",t.notAllowedWhat(typeof a==="string"?v(a):null),t.notAllowedWhy)}async function Te(e,o,r){const n=o.sleep??(a=>new Promise(s=>setTimeout(s,a)));const t=e.now().
+getTime()+we;for(;;){await n(Ee);const a=t-e.now().getTime();if(a<=0)return false;const s=Math.min(a,o.timeoutMs??ue);const l=await R(e,{...o,timeoutMs:s},"/era\
+sure/session/preview",{conversation_id:r});if(l.kind==="ok"&&B(l.doc)?.status==="done")return true;if(l.kind==="not-authorized"&&["expired","no-session"].includes(
+l.authorized.kind))return false}}function c(e,...o){g(e.stdout,o.flatMap((r,n)=>[...n===0?[]:[""],...T(r,2)]));return d.ok}const z=(e,o)=>C(e).toCancel(_(e.env,
+e.selfPath,H(e,A.eraseCancel(o))));const H=(e,o)=>F(e.home)?o.replace(/^vibecommit erase\b/,"$& --local"):o;function Y(e,o,r){const n=C(e);const t=[[n.date,o.atMs===
+null?null:$(o.atMs,e.now().getTime())],[n.agent,o.agent===null?null:J.agent(o.agent)],[n.repository,o.repo],[n.firstPrompt,o.firstPrompt],[n.turns,o.turns===0?null:
+String(o.turns)]];const a=de-18;const s=([y,h])=>{if(h===null)return[];const w=v(h).replace(/\s+/g," ").trim();return[`    ${y.padEnd(14)}${w.length>a?`${w.slice(
+0,a-1)}\u2026`:w}`]};const{alsoIn:l,teamCopy:i}=o;const u=[...l>0?[n.alsoIn(l)]:[],...i===null?[]:[n.teamCopy(i.name===null?null:v(i.name))],r?p.eraseBoth:n.localCopy];
+return["",...t.flatMap(s),"",...u.flatMap(y=>T(y,2))]}const b=e=>e.dueMs===null?"\u2014":ke(e.dueMs);const ke=e=>`${$(e,e)}, ${new Date(e).toISOString().slice(11,
+16)} UTC`;export{ke as atText,b as dueText,Xe as erase};

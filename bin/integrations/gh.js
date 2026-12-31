@@ -1,330 +1,56 @@
-/**
- * The GitHub half of `vibecommit integrations`, done through the person's own `gh`: the Agents secret, the Copilot configuration read, and the
- * pull request that adds or removes the review skill.
- *
- * ⛔ The VibeCommit token is handed to `gh` on STANDARD INPUT and nowhere else: never an argument, never the environment, never printed. A GitHub
- *   token (`GH_TOKEN`) is in the environment of one `gh` run, so a second signed-in account is used for one command and the active account is
- *   never switched (`gh auth switch` is never run).
- * ⛔ `gh` is given a session of its own with no terminal, so it can't prompt in an agent's window, and `GH_PROMPT_DISABLED` is set.
- * ⛔ Every answer is a value. A missing or failing `gh` is `null` or a named kind, never an exception, and never a reason to hang.
- */
-import { runProgram } from "../run_program.js";
-import { terminalSafe } from "../printable.js";
-const GH_TIMEOUT_MS = 30_000;
-export function ghRunner(env) {
-    return (args, options = {}) => runProgram("gh", args, {
-        // GH_HOST: the token and the secret go to github.com and nowhere else, whatever host the person's own `gh` is set to use.
-        env: { ...env, GH_PROMPT_DISABLED: "1", NO_COLOR: "1", GH_HOST: "github.com", ...(options.auth === undefined ? {} : { GH_TOKEN: options.auth.token }) },
-        timeoutMs: GH_TIMEOUT_MS,
-        noTerminal: true,
-        ...(options.input === undefined ? {} : { input: options.input }),
-    });
-}
-/** Can this `gh` write an Agents secret? It is asked, not assumed from a version number: the help names `agents` for `--app`. */
-export async function ghSupport(gh) {
-    const version = await gh(["--version"]);
-    if (version === null || version.code !== 0)
-        return { kind: "missing" };
-    const shown = /gh version (\d+\.\d+\.\d+)/.exec(version.stdout)?.[1] ?? null;
-    const help = await gh(["secret", "set", "--help"]);
-    return help !== null && help.code === 0 && /\bagents\b/.test(help.stdout) ? { kind: "ok" } : { kind: "old", version: shown };
-}
-/** The GitHub accounts `gh` is signed in to on github.com, in the order it lists them, and which one is the active account. */
-export async function ghAccounts(gh) {
-    const run = await gh(["auth", "status"]);
-    if (run === null)
-        return [];
-    const found = [];
-    // The account the last `Logged in to <host> account <login>` line named, when that host is github.com: an `Active account: true` line belongs to it,
-    // and one under an account of another host (GitHub Enterprise) belongs to nobody here.
-    let current = null;
-    for (const row of `${run.stdout}\n${run.stderr}`.split("\n")) {
-        const logged = /Logged in to (\S+) account (\S+)/.exec(row);
-        if (logged !== null) {
-            if (logged[1] !== "github.com") {
-                current = null;
-                continue;
-            }
-            current = found.find((f) => f.login === logged[2]) ?? null;
-            if (current === null) {
-                current = { login: logged[2], active: false };
-                found.push(current);
-            }
-            continue;
-        }
-        if (current !== null && /Active account:\s*true/.test(row))
-            current.active = true;
-    }
-    return found;
-}
-async function api(gh, auth, method, path, body) {
-    const run = await gh(["api", "-X", method, path, ...(body === undefined ? [] : ["--input", "-"])], { auth, ...(body === undefined ? {} : { input: JSON.stringify(body) }) });
-    if (run === null)
-        return { kind: "failed" };
-    if (run.code !== 0)
-        return /HTTP 404/.test(run.stderr) ? { kind: "not-found" } : { kind: "failed" };
-    if (run.stdout.trim() === "")
-        return { kind: "ok", value: null };
-    try {
-        return { kind: "ok", value: JSON.parse(run.stdout) };
-    }
-    catch {
-        return { kind: "failed" };
-    }
-}
-const obj = (v) => (v !== null && typeof v === "object" && !Array.isArray(v) ? v : {});
-/** The first signed-in account that is an admin of the repository, or null. ⛔ Never switches the active account. */
-export async function adminAccount(gh, repo) {
-    for (const { login: account, active } of await ghAccounts(gh)) {
-        const t = await gh(["auth", "token", "--hostname", "github.com", "--user", account]);
-        let token = t !== null && t.code === 0 ? t.stdout.trim() : "";
-        if (token === "" && active) {
-            // The active account's token comes from the environment (`GH_TOKEN`, `GITHUB_TOKEN`), which `--user` doesn't see: `gh auth status` lists the
-            // login, and `gh auth token --user <login>` says "no oauth token found". Plain `gh auth token` answers for the active account, which is that one.
-            const plain = await gh(["auth", "token", "--hostname", "github.com"]);
-            token = plain !== null && plain.code === 0 ? plain.stdout.trim() : "";
-        }
-        if (token === "")
-            continue;
-        const auth = { account, token };
-        const answer = await api(gh, auth, "GET", `repos/${repo}`);
-        if (answer.kind === "ok" && obj(obj(answer.value).permissions).admin === true)
-            return auth;
-    }
-    return null;
-}
-// ---------------------------------------------------------------------------------------------------------------------------------------------
-// The Agents secret
-// ---------------------------------------------------------------------------------------------------------------------------------------------
-/** The value is the whole header (`Bearer <token>`), on standard input. */
-export async function setSecret(gh, auth, repo, name, value) {
-    const run = await gh(["secret", "set", name, "--app", "agents", "-R", repo], { auth, input: value });
-    return run !== null && run.code === 0;
-}
-export async function deleteSecret(gh, auth, repo, name) {
-    const run = await gh(["secret", "delete", name, "--app", "agents", "-R", repo], { auth });
-    return run !== null && run.code === 0;
-}
-/** True or false, or null when `gh` couldn't say. */
-export async function secretPresent(gh, auth, repo, name) {
-    const run = await gh(["secret", "list", "--app", "agents", "-R", repo], { auth });
-    if (run === null || run.code !== 0)
-        return null;
-    return run.stdout.split("\n").some((line) => line.split(/\s+/)[0] === name);
-}
-/** GitHub's Copilot configuration for the repository: its MCP configuration object, null for none, or "unknown". */
-export async function copilotMcpConfiguration(gh, auth, repo) {
-    const answer = await api(gh, auth, "GET", `repos/${repo}/copilot/cloud-agent/configuration`);
-    if (answer.kind !== "ok")
-        return "unknown";
-    const mcp = obj(answer.value).mcp_configuration;
-    return mcp === null || mcp === undefined ? null : typeof mcp === "object" ? mcp : "unknown";
-}
-const BRANCH = "vibecommit/review-skill";
-const sectionOf = (skill) => `${skill.sectionBegin}\n${skill.body}\n${skill.sectionEnd}\n`;
-const wholeFile = (skill) => `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n${sectionOf(skill)}`;
-const countOf = (text, needle) => (needle === "" ? 0 : text.split(needle).length - 1);
-/** Where each marker is, counting only a marker that is a WHOLE LINE (spaces at either end allowed). */
-function markerLines(text, skill) {
-    const begins = [];
-    const ends = [];
-    let offset = 0;
-    for (const line of text.split("\n")) {
-        const t = line.trim();
-        if (t === skill.sectionBegin)
-            begins.push({ start: offset, end: offset + line.length });
-        if (t === skill.sectionEnd)
-            ends.push({ start: offset, end: offset + line.length });
-        offset += line.length + 1;
-    }
-    return { begins, ends };
-}
-/**
- * The markers in a file: none, exactly one begin line followed by one end line, or anything else (`odd`: nothing is changed in such a file). A marker
- * that sits inside other text (an example in a sentence) is not a section's edge, and a file holding one is `odd`, so what is around it is never taken.
- */
-export function markersIn(text, skill) {
-    const { begins, ends } = markerLines(text, skill);
-    if (countOf(text, skill.sectionBegin) !== begins.length || countOf(text, skill.sectionEnd) !== ends.length)
-        return "odd";
-    if (begins.length === 0 && ends.length === 0)
-        return "none";
-    return begins.length === 1 && ends.length === 1 && begins[0].start < ends[0].start ? "one" : "odd";
-}
-const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
-/**
- * The text of a file from GitHub's contents API, or null when it can't be read EXACTLY: not base64 (GitHub sends `encoding: "none"` for a large file),
- * or bytes that aren't UTF-8 (a replacement character would be written back over the person's file). One decoder, for reading and for writing.
- */
-export function decodeFile(doc) {
-    if (typeof doc.content !== "string" || (doc.encoding !== undefined && doc.encoding !== "base64"))
-        return null;
-    const compact = doc.content.replace(/\s+/g, "");
-    if (compact.length % 4 !== 0 || !BASE64.test(compact))
-        return null;
-    const bytes = Buffer.from(compact, "base64");
-    try {
-        const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-        return Buffer.from(text, "utf8").equals(bytes) ? text : null;
-    }
-    catch {
-        return null;
-    }
-}
-export const encodeFile = (text) => Buffer.from(text, "utf8").toString("base64");
-/** The file after adding the marked section: a new file, a new section at the end, or the section replaced. Anything else in it is left alone. Only for a file whose markers are `none` or `one`. */
-export function withSection(existing, skill) {
-    if (existing === null)
-        return wholeFile(skill);
-    if (markersIn(existing, skill) === "one") {
-        const { begins, ends } = markerLines(existing, skill);
-        return existing.slice(0, begins[0].start) + sectionOf(skill) + existing.slice(ends[0].end).replace(/^\r?\n/, "");
-    }
-    return `${existing}${existing.endsWith("\n") ? "" : "\n"}\n${sectionOf(skill)}`;
-}
-/** The file after taking the section out: `null` to delete a file that was only ours, the same text when there was no section. */
-export function withoutSection(existing, skill) {
-    if (existing === wholeFile(skill))
-        return null;
-    if (markersIn(existing, skill) !== "one")
-        return existing;
-    const { begins, ends } = markerLines(existing, skill);
-    const before = existing.slice(0, begins[0].start).replace(/(\r?\n)+$/, "");
-    const after = existing.slice(ends[0].end).replace(/^(\r?\n)+/, "");
-    const eol = existing.includes("\r\n") ? "\r\n" : "\n";
-    // Text on both sides keeps one blank line between it, so the team's paragraphs aren't joined; text on one side ends the file with one line break.
-    if (before === "")
-        return after;
-    return after === "" ? `${before}${eol}` : `${before}${eol}${eol}${after}`;
-}
-/** True when the review skill on the default branch holds our marked section; null when `gh` couldn't say. */
-export async function skillInstalled(gh, auth, repo, skill) {
-    const meta = await api(gh, auth, "GET", `repos/${repo}`);
-    const base = meta.kind === "ok" ? obj(meta.value).default_branch : null;
-    if (typeof base !== "string" || base === "")
-        return null;
-    const file = await api(gh, auth, "GET", `repos/${repo}/contents/${skill.path}?ref=${encodeURIComponent(base)}`);
-    if (file.kind === "not-found")
-        return false;
-    // A file that can't be read exactly is unknown, never "missing". It counts only as a complete section: one begin line followed by one end line.
-    const text = file.kind === "ok" ? decodeFile(obj(file.value)) : null;
-    return text === null ? null : markersIn(text, skill) === "one";
-}
-/** The branch the skill's pull requests come from. */
-export const SKILL_BRANCH = BRANCH;
-const TITLES = { add: "Add the VibeCommit review skill", remove: "Remove the VibeCommit review skill section" };
-const httpUrl = (v) => (typeof v === "string" && /^https:\/\/github\.com\/[^\s]+$/.test(v) ? terminalSafe(v) : null);
-/**
- * The open pull request from our branch, null when there is none, "unknown" when GitHub couldn't say. One into a branch other than the default is
- * reported first, with `sameBase: false`.
- */
-export async function openSkillPullRequest(gh, auth, repo, defaultBranch) {
-    let base = defaultBranch;
-    if (base === undefined) {
-        const meta = await api(gh, auth, "GET", `repos/${repo}`);
-        const name = meta.kind === "ok" ? obj(meta.value).default_branch : null;
-        if (typeof name !== "string" || name === "")
-            return "unknown";
-        base = name;
-    }
-    const owner = repo.split("/")[0];
-    const open = await api(gh, auth, "GET", `repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${BRANCH}`)}`);
-    if (open.kind !== "ok" || !Array.isArray(open.value))
-        return open.kind === "not-found" ? null : "unknown";
-    let found = null;
-    for (const one of open.value) {
-        const pull = obj(one);
-        const url = httpUrl(pull.html_url);
-        if (url === null)
-            continue;
-        // An open pull request from our branch into any other branch makes the branch occupied: it is reported first and nothing may be written to it.
-        if (obj(pull.base).ref !== base)
-            return { url, way: "other", sameBase: false };
-        const title = typeof pull.title === "string" ? pull.title : "";
-        found ??= { url, way: title === TITLES.add ? "add" : title === TITLES.remove ? "remove" : "other", sameBase: true };
-    }
-    return found;
-}
-/**
- * Open a pull request that adds (`add`) or removes (`remove`) the review skill's marked section, through the API: no checkout is needed.
- * ⛔ A file that already exists keeps everything outside the marked section. A file whose markers are odd, or that can't be read, is not touched.
- * ⛔ Our branch is put back on the base only when everything it changes against the base is the skill file.
- */
-export async function changeSkill(gh, auth, repo, skill, mode) {
-    const meta = await api(gh, auth, "GET", `repos/${repo}`);
-    const base = meta.kind === "ok" ? obj(meta.value).default_branch : null;
-    if (typeof base !== "string" || base === "")
-        return { kind: "failed" };
-    // Our branch can't be the default branch: every write below would go straight to it.
-    if (base === BRANCH)
-        return { kind: "branch-busy" };
-    const file = await api(gh, auth, "GET", `repos/${repo}/contents/${skill.path}?ref=${encodeURIComponent(base)}`);
-    if (file.kind === "failed")
-        return { kind: "failed" };
-    const fileDoc = file.kind === "ok" ? obj(file.value) : null;
-    // A file that is there but can't be read exactly (too large, not base64, not UTF-8) can't be told from a missing one, and is never written over.
-    const existing = fileDoc === null ? null : decodeFile(fileDoc);
-    if (fileDoc !== null && existing === null)
-        return { kind: "markers" };
-    const blob = fileDoc !== null && typeof fileDoc.sha === "string" ? fileDoc.sha : null;
-    if (existing !== null && markersIn(existing, skill) === "odd")
-        return { kind: "markers" };
-    let next;
-    if (mode === "add") {
-        next = withSection(existing, skill);
-        if (next === existing) {
-            // The skill is on the default branch, but a pull request that removes it may still be open: merging it would take it out again.
-            const pending = await openSkillPullRequest(gh, auth, repo, base);
-            return pending !== null && pending !== "unknown" && pending.way !== "add" ? { kind: "open-other-way", url: pending.url } : { kind: "unchanged" };
-        }
-    }
-    else {
-        if (existing === null)
-            return { kind: "unchanged" };
-        next = withoutSection(existing, skill);
-        if (next === existing)
-            return { kind: "unchanged" };
-    }
-    const open = await openSkillPullRequest(gh, auth, repo, base);
-    if (open === "unknown")
-        return { kind: "failed" };
-    if (open !== null && !open.sameBase)
-        return { kind: "branch-busy" };
-    if (open !== null)
-        return open.way === mode ? { kind: "open", url: open.url } : { kind: "open-other-way", url: open.url };
-    const ref = await api(gh, auth, "GET", `repos/${repo}/git/ref/heads/${base}`);
-    const sha = ref.kind === "ok" ? obj(obj(ref.value).object).sha : null;
-    if (typeof sha !== "string")
-        return { kind: "failed" };
-    // No pull request is open from our branch. One left over from an earlier, closed pull request still holds that run's file, and writing to it
-    // without that file's sha fails for good: so it is put back on the base, but only when all it changes is the skill file.
-    const made = await api(gh, auth, "POST", `repos/${repo}/git/refs`, { ref: `refs/heads/${BRANCH}`, sha });
-    if (made.kind !== "ok") {
-        const compared = await api(gh, auth, "GET", `repos/${repo}/compare/${encodeURIComponent(base)}...${BRANCH}`);
-        if (compared.kind !== "ok")
-            return { kind: "failed" };
-        const files = obj(compared.value).files;
-        if (!Array.isArray(files))
-            return { kind: "failed" };
-        // Every file it changes is the skill file, by both names: a rename from another path counts as another file.
-        if (files.some((f) => obj(f).filename !== skill.path || (obj(f).previous_filename !== undefined && obj(f).previous_filename !== skill.path)))
-            return { kind: "branch-busy" };
-        if ((await api(gh, auth, "PATCH", `repos/${repo}/git/refs/heads/${BRANCH}`, { sha, force: true })).kind !== "ok")
-            return { kind: "failed" };
-    }
-    const message = TITLES[mode];
-    const write = next === null
-        ? await api(gh, auth, "DELETE", `repos/${repo}/contents/${skill.path}`, { message, branch: BRANCH, sha: blob })
-        : await api(gh, auth, "PUT", `repos/${repo}/contents/${skill.path}`, { message, branch: BRANCH, content: encodeFile(next), ...(blob === null ? {} : { sha: blob }) });
-    if (write.kind !== "ok")
-        return { kind: "failed" };
-    const pr = await api(gh, auth, "POST", `repos/${repo}/pulls`, {
-        title: message,
-        head: BRANCH,
-        base,
-        body: mode === "add" ? "Adds the review skill that tells a connected review bot how to read the VibeCommit record. Nothing in it is a secret." : "Takes the VibeCommit section out of the review skill.",
-    });
-    const url = pr.kind === "ok" ? httpUrl(obj(pr.value).html_url) : null;
-    return url === null ? { kind: "failed" } : { kind: "opened", url };
-}
-//# sourceMappingURL=gh.js.map
+import{runProgram as P}from"../run_program.js";import{terminalSafe as H}from"../printable.js";const L=3e4;function q(n){return(e,t={})=>P("gh",e,{env:{...n,GH_PROMPT_DISABLED:"\
+1",NO_COLOR:"1",GH_HOST:"github.com",...t.auth===void 0?{}:{GH_TOKEN:t.auth.token}},timeoutMs:L,noTerminal:true,...t.input===void 0?{}:{input:t.input}})}async function J(n){
+const e=await n(["--version"]);if(e===null||e.code!==0)return{kind:"missing"};const t=/gh version (\d+\.\d+\.\d+)/.exec(e.stdout)?.[1]??null;const o=await n(["s\
+ecret","set","--help"]);return o!==null&&o.code===0&&/\bagents\b/.test(o.stdout)?{kind:"ok"}:{kind:"old",version:t}}async function N(n){const e=await n(["auth",
+"status"]);if(e===null)return[];const t=[];let o=null;for(const r of`${e.stdout}
+${e.stderr}`.split("\n")){const i=/Logged in to (\S+) account (\S+)/.exec(r);if(i!==null){if(i[1]!=="github.com"){o=null;continue}o=t.find(u=>u.login===i[2])??null;
+if(o===null){o={login:i[2],active:false};t.push(o)}continue}if(o!==null&&/Active account:\s*true/.test(r))o.active=true}return t}async function l(n,e,t,o,r){const i=await n(
+["api","-X",t,o,...r===void 0?[]:["--input","-"]],{auth:e,...r===void 0?{}:{input:JSON.stringify(r)}});if(i===null)return{kind:"failed"};if(i.code!==0)return/HTTP 404/.
+test(i.stderr)?{kind:"not-found"}:{kind:"failed"};if(i.stdout.trim()==="")return{kind:"ok",value:null};try{return{kind:"ok",value:JSON.parse(i.stdout)}}catch{return{
+kind:"failed"}}}const a=n=>n!==null&&typeof n==="object"&&!Array.isArray(n)?n:{};async function K(n,e){for(const{login:t,active:o}of await N(n)){const r=await n(
+["auth","token","--hostname","github.com","--user",t]);let i=r!==null&&r.code===0?r.stdout.trim():"";if(i===""&&o){const c=await n(["auth","token","--hostname",
+"github.com"]);i=c!==null&&c.code===0?c.stdout.trim():""}if(i==="")continue;const u={account:t,token:i};const d=await l(n,u,"GET",`repos/${e}`);if(d.kind==="ok"&&
+a(a(d.value).permissions).admin===true)return u}return null}async function z(n,e,t,o,r){const i=await n(["secret","set",o,"--app","agents","-R",t],{auth:e,input:r});
+return i!==null&&i.code===0}async function W(n,e,t,o){const r=await n(["secret","delete",o,"--app","agents","-R",t],{auth:e});return r!==null&&r.code===0}async function X(n,e,t,o){
+const r=await n(["secret","list","--app","agents","-R",t],{auth:e});if(r===null||r.code!==0)return null;return r.stdout.split("\n").some(i=>i.split(/\s+/)[0]===
+o)}async function Z(n,e,t){const o=await l(n,e,"GET",`repos/${t}/copilot/cloud-agent/configuration`);if(o.kind!=="ok")return"unknown";const r=a(o.value).mcp_configuration;
+return r===null||r===void 0?null:typeof r==="object"?r:"unknown"}const p="vibecommit/review-skill";const y=n=>`${n.sectionBegin}
+${n.body}
+${n.sectionEnd}
+`;const G=n=>`---
+name: ${n.name}
+description: ${n.description}
+---
+${y(n)}`;const R=(n,e)=>e===""?0:n.split(e).length-1;function v(n,e){const t=[];const o=[];let r=0;for(const i of n.split("\n")){const u=i.trim();if(u===e.sectionBegin)
+t.push({start:r,end:r+i.length});if(u===e.sectionEnd)o.push({start:r,end:r+i.length});r+=i.length+1}return{begins:t,ends:o}}function w(n,e){const{begins:t,ends:o}=v(
+n,e);if(R(n,e.sectionBegin)!==t.length||R(n,e.sectionEnd)!==o.length)return"odd";if(t.length===0&&o.length===0)return"none";return t.length===1&&o.length===1&&t[0].
+start<o[0].start?"one":"odd"}const U=/^[A-Za-z0-9+/]*={0,2}$/;function B(n){if(typeof n.content!=="string"||n.encoding!==void 0&&n.encoding!=="base64")return null;
+const e=n.content.replace(/\s+/g,"");if(e.length%4!==0||!U.test(e))return null;const t=Buffer.from(e,"base64");try{const o=new TextDecoder("utf-8",{fatal:true}).
+decode(t);return Buffer.from(o,"utf8").equals(t)?o:null}catch{return null}}const D=n=>Buffer.from(n,"utf8").toString("base64");function M(n,e){if(n===null)return G(
+e);if(w(n,e)==="one"){const{begins:t,ends:o}=v(n,e);return n.slice(0,t[0].start)+y(e)+n.slice(o[0].end).replace(/^\r?\n/,"")}return`${n}${n.endsWith("\n")?"":"\n"}\
+
+${y(e)}`}function j(n,e){if(n===G(e))return null;if(w(n,e)!=="one")return n;const{begins:t,ends:o}=v(n,e);const r=n.slice(0,t[0].start).replace(/(\r?\n)+$/,"");
+const i=n.slice(o[0].end).replace(/^(\r?\n)+/,"");const u=n.includes("\r\n")?"\r\n":"\n";if(r==="")return i;return i===""?`${r}${u}`:`${r}${u}${u}${i}`}async function Q(n,e,t,o){
+const r=await l(n,e,"GET",`repos/${t}`);const i=r.kind==="ok"?a(r.value).default_branch:null;if(typeof i!=="string"||i==="")return null;const u=await l(n,e,"GET",
+`repos/${t}/contents/${o.path}?ref=${encodeURIComponent(i)}`);if(u.kind==="not-found")return false;const d=u.kind==="ok"?B(a(u.value)):null;return d===null?null:
+w(d,o)==="one"}const Y=p;const T={add:"Add the VibeCommit review skill",remove:"Remove the VibeCommit review skill section"};const C=n=>typeof n==="string"&&/^https:\/\/github\.com\/[^\s]+$/.
+test(n)?H(n):null;async function O(n,e,t,o){let r=o;if(r===void 0){const c=await l(n,e,"GET",`repos/${t}`);const s=c.kind==="ok"?a(c.value).default_branch:null;
+if(typeof s!=="string"||s==="")return"unknown";r=s}const i=t.split("/")[0];const u=await l(n,e,"GET",`repos/${t}/pulls?state=open&head=${encodeURIComponent(`${i}\
+:${p}`)}`);if(u.kind!=="ok"||!Array.isArray(u.value))return u.kind==="not-found"?null:"unknown";let d=null;for(const c of u.value){const s=a(c);const m=C(s.html_url);
+if(m===null)continue;if(a(s.base).ref!==r)return{url:m,way:"other",sameBase:false};const f=typeof s.title==="string"?s.title:"";d??={url:m,way:f===T.add?"add":f===
+T.remove?"remove":"other",sameBase:true}}return d}async function nn(n,e,t,o,r){const i=await l(n,e,"GET",`repos/${t}`);const u=i.kind==="ok"?a(i.value).default_branch:
+null;if(typeof u!=="string"||u==="")return{kind:"failed"};if(u===p)return{kind:"branch-busy"};const d=await l(n,e,"GET",`repos/${t}/contents/${o.path}?ref=${encodeURIComponent(
+u)}`);if(d.kind==="failed")return{kind:"failed"};const c=d.kind==="ok"?a(d.value):null;const s=c===null?null:B(c);if(c!==null&&s===null)return{kind:"markers"};const m=c!==
+null&&typeof c.sha==="string"?c.sha:null;if(s!==null&&w(s,o)==="odd")return{kind:"markers"};let f;if(r==="add"){f=M(s,o);if(f===s){const h=await O(n,e,t,u);return h!==
+null&&h!=="unknown"&&h.way!=="add"?{kind:"open-other-way",url:h.url}:{kind:"unchanged"}}}else{if(s===null)return{kind:"unchanged"};f=j(s,o);if(f===s)return{kind:"\
+unchanged"}}const k=await O(n,e,t,u);if(k==="unknown")return{kind:"failed"};if(k!==null&&!k.sameBase)return{kind:"branch-busy"};if(k!==null)return k.way===r?{kind:"\
+open",url:k.url}:{kind:"open-other-way",url:k.url};const E=await l(n,e,"GET",`repos/${t}/git/ref/heads/${u}`);const $=E.kind==="ok"?a(a(E.value).object).sha:null;
+if(typeof $!=="string")return{kind:"failed"};const x=await l(n,e,"POST",`repos/${t}/git/refs`,{ref:`refs/heads/${p}`,sha:$});if(x.kind!=="ok"){const h=await l(n,
+e,"GET",`repos/${t}/compare/${encodeURIComponent(u)}...${p}`);if(h.kind!=="ok")return{kind:"failed"};const _=a(h.value).files;if(!Array.isArray(_))return{kind:"\
+failed"};if(_.some(g=>a(g).filename!==o.path||a(g).previous_filename!==void 0&&a(g).previous_filename!==o.path))return{kind:"branch-busy"};if((await l(n,e,"PATC\
+H",`repos/${t}/git/refs/heads/${p}`,{sha:$,force:true})).kind!=="ok")return{kind:"failed"}}const b=T[r];const I=f===null?await l(n,e,"DELETE",`repos/${t}/conten\
+ts/${o.path}`,{message:b,branch:p,sha:m}):await l(n,e,"PUT",`repos/${t}/contents/${o.path}`,{message:b,branch:p,content:D(f),...m===null?{}:{sha:m}});if(I.kind!==
+"ok")return{kind:"failed"};const S=await l(n,e,"POST",`repos/${t}/pulls`,{title:b,head:p,base:u,body:r==="add"?"Adds the review skill that tells a connected rev\
+iew bot how to read the VibeCommit record. Nothing in it is a secret.":"Takes the VibeCommit section out of the review skill."});const A=S.kind==="ok"?C(a(S.value).
+html_url):null;return A===null?{kind:"failed"}:{kind:"opened",url:A}}export{Y as SKILL_BRANCH,K as adminAccount,nn as changeSkill,Z as copilotMcpConfiguration,B as decodeFile,W as deleteSecret,D as encodeFile,N as ghAccounts,q as ghRunner,
+J as ghSupport,w as markersIn,O as openSkillPullRequest,X as secretPresent,z as setSecret,Q as skillInstalled,M as withSection,j as withoutSection};

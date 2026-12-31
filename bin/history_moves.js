@@ -1,74 +1,14 @@
-/** What the two ways of Local's history to an account share: the move somebody said yes to (`commands/upload_history.ts`), and a session that goes on (`history_first.ts`). */
-import { isLocalSlug, normalizeSlug } from "./consent.js";
-import { parseRemoteSlug, unnamedSlugsOf } from "./git.js";
-import { isSettled, isUpto, noteDone, noteTrouble, readDone } from "./history_state.js";
-import { askPackage, packagePatience } from "./local_package.js";
-import { readPerClone } from "./machine_state.js";
-import { slugConsent } from "./slug_consent.js";
-import { boundAccount } from "./upload_account.js";
-const EXPORT = "/local/v1/upload-export";
-/** Local's own copy, asked from the cloud's mode: a program on this computer, and no request. */
-export const asker = (home) => async (body) => {
-    const answer = await askPackage(home, { method: "POST", path: EXPORT, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify(body)) }, packagePatience());
-    if (answer.status === 200)
-        noteTrouble(home, false);
-    return answer;
-};
-const docOf = ({ status, body }) => {
-    try {
-        return status === 200 ? JSON.parse(Buffer.from(body).toString("utf8")) : null;
-    }
-    catch {
-        return null;
-    }
-};
-/** Every session that isn't erased, a page at a time. Null: the package gave no answer. */
-export async function listSessions(ask) {
-    const sessions = [];
-    let unreadable = 0;
-    for (let after = null;;) {
-        const page = docOf(await ask({ schema: 1, after }));
-        if (page === null)
-            return null;
-        sessions.push(...page.sessions);
-        unreadable += page.unreadable ?? 0;
-        if (page.next === null)
-            return { sessions, unreadable };
-        after = page.next;
-    }
-}
-/** Where Local's copy of the main file ends. */
-export const endOf = ({ files }) => files.find(({ file }) => file === "main")?.spans.at(-1)?.[1] ?? 0;
-/** The same for its sub-agents' files. */
-export const agentEnds = ({ files }) => Object.fromEntries(files.flatMap(({ file, spans }) => (file === "main" ? [] : [[file, spans.at(-1)?.[1] ?? 0]])));
-/** `none`: Local doesn't have it, or it was erased. */
-export async function localExport(home, sessionId) {
-    const ask = asker(home);
-    const answer = await ask({ schema: 1, session_id: sessionId });
-    if (answer.status === 404)
-        return { kind: "none" };
-    const exported = docOf(answer);
-    return exported === null ? { kind: answer.status === 503 ? "busy" : "unreadable" } : { kind: "ok", exported, ask };
-}
-/** A repository's name in the cloud. Behind an ssh alias local mode couldn't ask what the alias stands for; now the client can. */
-export function cloudName(repo) {
-    const [, alias, owner, name] = /^local:([^/]+)\/([^/]+)\/([^/]+)$/.exec(repo) ?? [];
-    return alias === undefined ? repo : (parseRemoteSlug(`git@${alias}:${owner}/${name}.git`) ?? repo);
-}
-/** Whose account this credential's uploads go to. */
-export const historyAccount = (home, url, env, credential) => boundAccount(home, { url, env }, credential);
-/** May this repository's sessions go to the cloud, as things are now? One with no name of its own is named by its folder, and chosen by its clone. */
-export function isChosen(home, slug) {
-    if (slugConsent(home)(slug))
-        return true;
-    return isLocalSlug(slug) && readPerClone(home).some(({ commonDir, slug: remote }) => remote === null && unnamedSlugsOf(commonDir).some((name) => normalizeSlug(name) === normalizeSlug(slug)));
-}
-/** Write down that this session is in the account now, for this repository, or only which one it is there. */
-export function saveMoved(home, { account, id, repo, result, local, upto, agreedMs }) {
-    if (readDone(home).some((one) => one.account === account && one.id === id && one.repo === repo && (isSettled(one) || (one.kind === result.kind && one.conversation === result.conversation)) && isUpto(one, upto)))
-        return;
-    const without = result.without ?? 0;
-    const skipped = result.kind !== "known" && (result.skipped === true || readDone(home).some((one) => one.account === account && one.id === id && one.repo === repo && one.skipped === true));
-    noteDone(home, { account, id, repo, kind: result.kind, ...(result.conversation === undefined ? {} : { conversation: result.conversation }), ...(local === undefined ? {} : { local }), ...(without > 0 ? { without } : {}), ...(result.partly === true || skipped ? { partly: true } : {}), ...(skipped ? { skipped: true } : {}), upto, ...(agreedMs === undefined ? {} : { agreedMs }) });
-}
-//# sourceMappingURL=history_moves.js.map
+import{isLocalSlug as m,normalizeSlug as p}from"./consent.js";import{parseRemoteSlug as k,unnamedSlugsOf as x}from"./git.js";import{isSettled as g,isUpto as y,noteDone as S,
+noteTrouble as w,readDone as f}from"./history_state.js";import{askPackage as b,packagePatience as v}from"./local_package.js";import{readPerClone as O}from"./machine_state.js";
+import{slugConsent as h}from"./slug_consent.js";import{boundAccount as P}from"./upload_account.js";const E="/local/v1/upload-export";const $=t=>async n=>{const e=await b(
+t,{method:"POST",path:E,headers:{"content-type":"application/json"},body:Buffer.from(JSON.stringify(n))},v());if(e.status===200)w(t,false);return e};const l=({status:t,
+body:n})=>{try{return t===200?JSON.parse(Buffer.from(n).toString("utf8")):null}catch{return null}};async function J(t){const n=[];let e=0;for(let r=null;;){const o=l(
+await t({schema:1,after:r}));if(o===null)return null;n.push(...o.sessions);e+=o.unreadable??0;if(o.next===null)return{sessions:n,unreadable:e};r=o.next}}const R=({
+files:t})=>t.find(({file:n})=>n==="main")?.spans.at(-1)?.[1]??0;const z=({files:t})=>Object.fromEntries(t.flatMap(({file:n,spans:e})=>n==="main"?[]:[[n,e.at(-1)?.[1]??
+0]]));async function L(t,n){const e=$(t);const r=await e({schema:1,session_id:n});if(r.status===404)return{kind:"none"};const o=l(r);return o===null?{kind:r.status===
+503?"busy":"unreadable"}:{kind:"ok",exported:o,ask:e}}function M(t){const[,n,e,r]=/^local:([^/]+)\/([^/]+)\/([^/]+)$/.exec(t)??[];return n===void 0?t:k(`git@${n}\
+:${e}/${r}.git`)??t}const U=(t,n,e,r)=>P(t,{url:n,env:e},r);function X(t,n){if(h(t)(n))return true;return m(n)&&O(t).some(({commonDir:e,slug:r})=>r===null&&x(e).
+some(o=>p(o)===p(n)))}function _(t,{account:n,id:e,repo:r,result:o,local:i,upto:a,agreedMs:u}){if(f(t).some(s=>s.account===n&&s.id===e&&s.repo===r&&(g(s)||s.kind===
+o.kind&&s.conversation===o.conversation)&&y(s,a)))return;const c=o.without??0;const d=o.kind!=="known"&&(o.skipped===true||f(t).some(s=>s.account===n&&s.id===e&&
+s.repo===r&&s.skipped===true));S(t,{account:n,id:e,repo:r,kind:o.kind,...o.conversation===void 0?{}:{conversation:o.conversation},...i===void 0?{}:{local:i},...c>
+0?{without:c}:{},...o.partly===true||d?{partly:true}:{},...d?{skipped:true}:{},upto:a,...u===void 0?{}:{agreedMs:u}})}export{z as agentEnds,$ as asker,M as cloudName,R as endOf,U as historyAccount,X as isChosen,J as listSessions,L as localExport,_ as saveMoved};

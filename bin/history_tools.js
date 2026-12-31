@@ -1,289 +1,43 @@
-/**
- * VibeCommit's history tools in the agents on this machine: an entry named `vibecommit` in each agent's own MCP setup, which starts
- * `vibecommit mcp`. Claude Code, Codex and Antigravity are changed through their own commands, and Cursor and Pi through their file. Cursor has no command for it.
- * Pi has `pi mcp add` since 0.99, and an older Pi would take those words as a prompt and send them to its model.
- *
- * The entry names Node and this package by their full paths: an agent opened from the desktop does not have the PATH of the person's shell.
- * So it is only written from a copy that stays where it is. npx's copy is deleted when npm likes, and the plugin's folder changes with
- * each update; from either, the npm package comes first.
- */
-import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
-import { agentPresent } from "./agent_install.js";
-import { readAgentConfig } from "./agent_hooks.js";
-import { dialectFor } from "./agents/registry.js";
-import { writeFileAtomic } from "./atomic_write.js";
-import { installChannel, resolveOnPath } from "./install.js";
-import { modeAt } from "./mode.js";
-import { claudeConfigPath, piAgentDir } from "./paths.js";
-import { runProgram } from "./run_program.js";
-/** The entry's name in every agent's setup, and the plugin's own name. */
-const NAME = "vibecommit";
-/** `claude`, `codex` and `agy` start in well under a second. One that hangs must not hang `connect`. */
-const PROGRAM_TIMEOUT_MS = 20_000;
-// ---------------------------------------------------------------------------
-// What is there
-// ---------------------------------------------------------------------------
-export function readTools(m, agentId) {
-    const present = agentPresent(dialectFor(agentId), m.home, m.env);
-    if (agentId === "claude-code" && pluginBringsTools(m))
-        return { agentId, present, state: "plugin", entry: claudeEntry(m) };
-    const found = agentId === "claude-code" ? claudeEntry(m) : agentId === "codex-cli" ? codexEntry(m) : jsonEntry(readJson(agentId === "antigravity" ? antigravityFile(m) : serversFile(m, agentId)));
-    if (agentId === "pi" && found !== null && shownInPi(m).enabled === false)
-        return { agentId, present, state: "off", entry: found };
-    const works = found !== null && startsMcp(found) && (agentId !== "pi" || shownInPi(m).exposure !== undefined);
-    return { agentId, present, state: found === null ? "none" : works ? "added" : "old", entry: found };
-}
-/** It starts `vibecommit mcp`, so the agent has the tools, also where the entry is out of date in some other way. */
-export const startsMcp = (entry) => entry.args.includes("mcp");
-/** `connect` wrote it: the flag is the last argument, and no setup page prints it. */
-export const writtenByConnect = (entry) => entry !== null && entry.args.at(-2) === "mcp" && entry.args.at(-1)?.startsWith("--agent=") === true;
-/** It names a Node or a package that is gone, so the agent can't start it. */
-export const entryIsDead = (entry) => [entry.command, entry.args[0] ?? ""].some((path) => path.startsWith("/") && !existsSync(path));
-/** An entry under our name. Any shape that does not start a program is an empty command: it is there, and it is not `vibecommit mcp`. */
-function jsonEntry(document) {
-    const servers = isRecord(document) ? document.mcpServers : undefined;
-    const entry = isRecord(servers) ? servers[NAME] : undefined;
-    if (entry === undefined)
-        return null;
-    const { command, args } = isRecord(entry) ? entry : {};
-    return { command: typeof command === "string" ? command : "", args: Array.isArray(args) ? args.filter((arg) => typeof arg === "string") : [] };
-}
-const isByFile = (agentId) => agentId === "cursor" || agentId === "pi";
-const serversFile = (m, agentId) => join(agentId === "cursor" ? join(m.home, ".cursor") : piAgentDir(m.home, m.env), "mcp.json");
-/**
- * How Pi shows our tools. By itself it keeps every MCP tool behind a script the model has to write, and a model rarely looks there. `commit_conversation`
- * can't read Pi's sessions, and they are recorded anyway.
- */
-const SHOWN_IN_PI = { exposure: "direct", toolExposure: { commit_conversation: "hidden" } };
-/** What the entry in Pi says about that now, and whether it is off. The person can change both in Pi (`/mcp`), and they stay as they left them. */
-function shownInPi(m) {
-    const document = readJson(serversFile(m, "pi"));
-    const servers = isRecord(document) ? document.mcpServers : undefined;
-    const entry = isRecord(servers) ? servers[NAME] : undefined;
-    if (!isRecord(entry))
-        return {};
-    const kept = (key) => (entry[key] === undefined ? {} : { [key]: entry[key] });
-    return { ...kept("enabled"), ...kept("exposure"), ...kept("toolExposure") };
-}
-/** The whole entry for an agent's file. `asked`: the person asked for the tools now, so one that is off goes on. */
-function fileEntry(m, agentId, entry, asked) {
-    if (agentId === "cursor")
-        return { ...entry };
-    const { enabled, ...shown } = shownInPi(m);
-    return { ...entry, ...(asked || enabled === undefined ? {} : { enabled }), ...(shown.exposure === undefined ? SHOWN_IN_PI : {}), ...shown };
-}
-const claudeEntry = (m) => jsonEntry(readJson(claudeConfigPath(m.home, m.env)));
-/** The folders where Claude Code has an entry of our name for that folder alone. There it wins over the one for every folder. */
-function claudeFolders(m) {
-    const document = readJson(claudeConfigPath(m.home, m.env));
-    const projects = isRecord(document) && isRecord(document.projects) ? document.projects : {};
-    return Object.keys(projects).filter((folder) => jsonEntry(projects[folder]) !== null && existsSync(folder));
-}
-/** Is our plugin installed for every folder, and on? One installed for a single folder brings the tools to that folder only. */
-function pluginBringsTools(m) {
-    const folder = claudeFolder(m);
-    const installed = readJson(join(folder, "plugins", "installed_plugins.json"));
-    const plugins = isRecord(installed) && isRecord(installed.plugins) ? installed.plugins : {};
-    const settings = readJson(join(folder, "settings.json"));
-    const enabled = isRecord(settings) && isRecord(settings.enabledPlugins) ? settings.enabledPlugins : {};
-    return Object.entries(plugins).some(([id, installs]) => id.startsWith(`${NAME}@`) && enabled[id] !== false && Array.isArray(installs) && installs.some((one) => isRecord(one) && one.scope === "user"));
-}
-const claudeFolder = (m) => dirname(dialectFor("claude-code").hookConfig.path(m.home, m.env));
-/** Where `agy mcp add` writes. */
-const antigravityFile = (m) => join(dirname(dialectFor("antigravity").hookConfig.path(m.home, m.env)), "mcp_config.json");
-const codexFile = (m) => join(dirname(dialectFor("codex-cli").hookConfig.path(m.home, m.env)), "config.toml");
-/** Every file where an agent keeps the programs that bring it tools. */
-export const toolFiles = (m) => [claudeConfigPath(m.home, m.env), codexFile(m), antigravityFile(m), serversFile(m, "cursor"), serversFile(m, "pi")];
-/**
- * Codex's entry, as `codex mcp add` writes it: a `[mcp_servers.vibecommit]` table. Read by hand, because this package has no TOML reader.
- * An entry written in another form reads as none, and `codex mcp add` then replaces it all the same.
- */
-function codexEntry(m) {
-    const lines = readText(codexFile(m))?.split(/\r?\n/) ?? [];
-    const start = lines.findIndex((line) => [`[mcp_servers.${NAME}]`, `[mcp_servers."${NAME}"]`].includes(line.trim()));
-    if (start < 0)
-        return null;
-    const rest = lines.slice(start + 1);
-    const end = rest.findIndex((line) => line.startsWith("["));
-    const table = (end < 0 ? rest : rest.slice(0, end)).join("\n");
-    const STRING = /"(?:[^"\\\n]|\\.)*"|'[^'\n]*'/g;
-    const strings = (text) => (text?.match(STRING) ?? []).map(tomlString);
-    const command = strings(/^command\s*=(.*)$/m.exec(table)?.[1])[0] ?? "";
-    // The array may run over lines, and a path in it may hold a `]`, so it ends at the first `]` outside a string.
-    const args = /^args\s*=\s*\[((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^"'\]])*)\]/m.exec(table)?.[1];
-    return { command, args: strings(args) };
-}
-function tomlString(quoted) {
-    if (quoted.startsWith("'"))
-        return quoted.slice(1, -1);
-    try {
-        return JSON.parse(quoted);
-    }
-    catch {
-        return quoted.slice(1, -1);
-    }
-}
-function readText(path) {
-    try {
-        return readFileSync(path, "utf8");
-    }
-    catch {
-        return null;
-    }
-}
-function readJson(path) {
-    try {
-        return JSON.parse(readFileSync(path, "utf8"));
-    }
-    catch {
-        // ⛔ Never the parser's message: it can quote the file, and an agent's setup can hold secrets.
-        return null;
-    }
-}
-function isRecord(value) {
-    return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-// ---------------------------------------------------------------------------
-// What to write
-// ---------------------------------------------------------------------------
-/** Does this copy of the program stay where it is? */
-export function staysPut(m) {
-    return installChannel(m.env, m.selfPath).kind !== "plugin" && !real(m.selfPath).split(sep).includes("_npx");
-}
-export function wantedEntry(m, agentId) {
-    return { command: nodePath(m.env), args: [real(m.selfPath), "mcp", `--agent=${agentId}`] };
-}
-/**
- * This Node, by a path that stays. Homebrew's real path has the version in it and is gone after an upgrade, while the link on the PATH
- * stays. Other installers keep old versions, and some put a link on the PATH that lasts only as long as the shell.
- */
-function nodePath(env) {
-    const self = process.execPath;
-    const linked = self.includes(`${sep}Cellar${sep}`) ? resolveOnPath({ PATH: fullPaths(env) }, "node") : null;
-    return linked !== null && real(linked) === real(self) ? linked : self;
-}
-/** The PATH without its relative entries, which mean another folder in every folder. */
-const fullPaths = (env) => (env.PATH ?? "").split(delimiter).filter(isAbsolute).join(delimiter);
-function real(path) {
-    try {
-        return realpathSync(path);
-    }
-    catch {
-        return path;
-    }
-}
-export const sameEntry = (a, b) => a !== null && a.command === b.command && a.args.length === b.args.length && a.args.every((arg, i) => arg === b.args[i]);
-// ---------------------------------------------------------------------------
-// Changing it
-// ---------------------------------------------------------------------------
-/** `asked` false: the entry is only put right, and one that the person turned off stays off. */
-export async function addTools(m, agentId, asked = true) {
-    const now = readTools(m, agentId);
-    if (now.state === "plugin")
-        return { kind: "plugin" };
-    if (!staysPut(m))
-        return { kind: "needs-package" };
-    const entry = wantedEntry(m, agentId);
-    if (isByFile(agentId)) {
-        if (!now.present)
-            return { kind: "absent" };
-        if (now.state === "added" && sameEntry(now.entry, entry))
-            return { kind: "already" };
-        const file = serversFile(m, agentId);
-        const ours = fileEntry(m, agentId, entry, asked);
-        return changeServers(file, ours) ? { kind: "added" } : { kind: "failed", byHand: JSON.stringify({ mcpServers: { [NAME]: ours } }), file };
-    }
-    const add = addCommand(agentId, entry);
-    const failed = { kind: "failed", byHand: add.map(quoted).join(" "), file: null };
-    // An agent's own program may use the network, so local mode leaves starting it to the person.
-    if (modeAt(m.home) !== "cloud") {
-        if (sameEntry(now.entry, entry))
-            return { kind: "already" };
-        const first = agentId === "claude-code" && now.entry !== null ? [removeCommand(agentId)] : [];
-        return { kind: "by-hand", byHand: [...first, add].map((command) => command.map(quoted).join(" ")).join(" && ") };
-    }
-    if (agentId === "codex-cli" || agentId === "antigravity") {
-        if (sameEntry(now.entry, entry))
-            return { kind: "already" };
-        // It replaces an entry of the same name.
-        return (await run(m, add)) ? { kind: "added" } : failed;
-    }
-    const inFolder = removeCommand("claude-code", "local");
-    for (const folder of claudeFolders(m))
-        await run(m, inFolder, folder);
-    const same = sameEntry(now.entry, entry);
-    // `claude mcp add` refuses a name that is taken.
-    if (!same && now.entry !== null)
-        await run(m, removeCommand("claude-code"));
-    if (!same && !(await run(m, add)))
-        return failed;
-    const left = claudeFolders(m).map((folder) => ({ folder, byHand: `cd ${quoted(folder)} && ${inFolder.join(" ")}` }));
-    return left.length > 0 ? { kind: "folders-left", left } : { kind: same ? "already" : "added" };
-}
-export async function removeTools(m, agentId) {
-    if (isByFile(agentId)) {
-        const file = serversFile(m, agentId);
-        return changeServers(file, null) ? { kind: "removed" } : { kind: "failed", byHand: JSON.stringify(NAME), file };
-    }
-    const remove = removeCommand(agentId);
-    if (modeAt(m.home) !== "cloud")
-        return { kind: "by-hand", byHand: remove.map(quoted).join(" ") };
-    return (await run(m, remove)) ? { kind: "removed" } : { kind: "failed", byHand: remove.map(quoted).join(" "), file: null };
-}
-/** What takes the tools out again: a command, or for Cursor and Pi the file to take the entry out of. */
-export function undoTools(m, agentId) {
-    return isByFile(agentId) ? { file: serversFile(m, agentId) } : { command: removeCommand(agentId).join(" ") };
-}
-/** The command each of these agents is started with. */
-const PROGRAM = { "claude-code": "claude", "codex-cli": "codex", antigravity: "agy" };
-const addCommand = (agentId, entry) => agentId === "claude-code"
-    ? [PROGRAM[agentId], "mcp", "add", "--scope", "user", NAME, "--", entry.command, ...entry.args]
-    : [PROGRAM[agentId], "mcp", "add", NAME, "--", entry.command, ...entry.args];
-const removeCommand = (agentId, scope = "user") => agentId === "claude-code" ? [PROGRAM[agentId], "mcp", "remove", "--scope", scope, NAME] : [PROGRAM[agentId], "mcp", "remove", NAME];
-const quoted = (arg) => (/^[A-Za-z0-9._/:=@+,-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`);
-/**
- * ⛔ By its full path, and with only full paths in its PATH: this starts it in the person's project folders, where a relative entry (`.`,
- * `node_modules/.bin`) would find a program of that repository, this one or the `node` that runs it.
- * ⛔ HOME is the home this command was given, whatever the environment says: the agent's program changes the setup it finds there.
- */
-async function run(m, [name, ...args], cwd) {
-    const PATH = fullPaths(m.env);
-    const program = resolveOnPath({ PATH }, name ?? "");
-    if (program === null)
-        return false;
-    const result = await runProgram(program, args, { env: { ...m.env, PATH, HOME: m.home }, timeoutMs: PROGRAM_TIMEOUT_MS, noTerminal: true, ...(cwd === undefined ? {} : { cwd }) });
-    return result?.code === 0;
-}
-/** Put our entry in an agent's file, or take it out (`null`), and leave everything else in it as it is. False when that can't be done. */
-function changeServers(file, entry) {
-    const read = readAgentConfig(file);
-    if (read.kind === "refused")
-        return false;
-    if (read.kind === "absent" && entry === null)
-        return true;
-    let document = {};
-    try {
-        if (read.kind === "ok" && read.raw.trim() !== "")
-            document = JSON.parse(read.raw);
-    }
-    catch {
-        return false;
-    }
-    if (!isRecord(document) || (document.mcpServers !== undefined && !isRecord(document.mcpServers)))
-        return false;
-    const { [NAME]: _ours, ...servers } = document.mcpServers ?? {};
-    const text = JSON.stringify({ ...document, mcpServers: entry === null ? servers : { ...servers, [NAME]: entry } }, null, 2);
-    try {
-        // It is replaced, not written into, which would get past a file the person has made read-only.
-        if (read.kind === "ok")
-            accessSync(read.target, constants.W_OK);
-        // Through a link, to the file it points at, with the mode it has: other entries in it can hold secrets.
-        writeFileAtomic(read.target, `${text}\n`, read.kind === "ok" ? statSync(read.target).mode & 0o777 : 0o600);
-        return true;
-    }
-    catch {
-        return false;
-    }
-}
-//# sourceMappingURL=history_tools.js.map
+import{accessSync as G,constants as D,existsSync as H,readFileSync as $,realpathSync as z,statSync as K}from"node:fs";import{delimiter as E,dirname as P,isAbsolute as U,
+join as p,sep as A}from"node:path";import{agentPresent as Z}from"./agent_install.js";import{readAgentConfig as L}from"./agent_hooks.js";import{dialectFor as x}from"./agents/registry.js";
+import{writeFileAtomic as Q}from"./atomic_write.js";import{installChannel as V,resolveOnPath as F}from"./install.js";import{modeAt as C}from"./mode.js";import{claudeConfigPath as O,
+piAgentDir as X}from"./paths.js";import{runProgram as Y}from"./run_program.js";const l="vibecommit";const q=2e4;function I(n,e){const t=Z(x(e),n.home,n.env);if(e===
+"claude-code"&&tn(n))return{agentId:e,present:t,state:"plugin",entry:N(n)};const r=e==="claude-code"?N(n):e==="codex-cli"?sn(n):w(m(e==="antigravity"?J(n):f(n,e)));
+if(e==="pi"&&r!==null&&T(n).enabled===false)return{agentId:e,present:t,state:"off",entry:r};const o=r!==null&&nn(r)&&(e!=="pi"||T(n).exposure!==void 0);return{agentId:e,
+present:t,state:r===null?"none":o?"added":"old",entry:r}}const nn=n=>n.args.includes("mcp");const jn=n=>n!==null&&n.args.at(-2)==="mcp"&&n.args.at(-1)?.startsWith(
+"--agent=")===true;const Pn=n=>[n.command,n.args[0]??""].some(e=>e.startsWith("/")&&!H(e));function w(n){const e=c(n)?n.mcpServers:void 0;const t=c(e)?e[l]:void 0;
+if(t===void 0)return null;const{command:r,args:o}=c(t)?t:{};return{command:typeof r==="string"?r:"",args:Array.isArray(o)?o.filter(s=>typeof s==="string"):[]}}const _=n=>n===
+"cursor"||n==="pi";const f=(n,e)=>p(e==="cursor"?p(n.home,".cursor"):X(n.home,n.env),"mcp.json");const en={exposure:"direct",toolExposure:{commit_conversation:"\
+hidden"}};function T(n){const e=m(f(n,"pi"));const t=c(e)?e.mcpServers:void 0;const r=c(t)?t[l]:void 0;if(!c(r))return{};const o=s=>r[s]===void 0?{}:{[s]:r[s]};
+return{...o("enabled"),...o("exposure"),...o("toolExposure")}}function rn(n,e,t,r){if(e==="cursor")return{...t};const{enabled:o,...s}=T(n);return{...t,...r||o===
+void 0?{}:{enabled:o},...s.exposure===void 0?en:{},...s}}const N=n=>w(m(O(n.home,n.env)));function M(n){const e=m(O(n.home,n.env));const t=c(e)&&c(e.projects)?e.
+projects:{};return Object.keys(t).filter(r=>w(t[r])!==null&&H(r))}function tn(n){const e=on(n);const t=m(p(e,"plugins","installed_plugins.json"));const r=c(t)&&
+c(t.plugins)?t.plugins:{};const o=m(p(e,"settings.json"));const s=c(o)&&c(o.enabledPlugins)?o.enabledPlugins:{};return Object.entries(r).some(([a,u])=>a.startsWith(
+`${l}@`)&&s[a]!==false&&Array.isArray(u)&&u.some(d=>c(d)&&d.scope==="user"))}const on=n=>P(x("claude-code").hookConfig.path(n.home,n.env));const J=n=>p(P(x("ant\
+igravity").hookConfig.path(n.home,n.env)),"mcp_config.json");const W=n=>p(P(x("codex-cli").hookConfig.path(n.home,n.env)),"config.toml");const An=n=>[O(n.home,n.
+env),W(n),J(n),f(n,"cursor"),f(n,"pi")];function sn(n){const e=ln(W(n))?.split(/\r?\n/)??[];const t=e.findIndex(i=>[`[mcp_servers.${l}]`,`[mcp_servers."${l}"]`].
+includes(i.trim()));if(t<0)return null;const r=e.slice(t+1);const o=r.findIndex(i=>i.startsWith("["));const s=(o<0?r:r.slice(0,o)).join("\n");const a=/"(?:[^"\\\n]|\\.)*"|'[^'\n]*'/g;
+const u=i=>(i?.match(a)??[]).map(cn);const d=u(/^command\s*=(.*)$/m.exec(s)?.[1])[0]??"";const g=/^args\s*=\s*\[((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^"'\]])*)\]/m.
+exec(s)?.[1];return{command:d,args:u(g)}}function cn(n){if(n.startsWith("'"))return n.slice(1,-1);try{return JSON.parse(n)}catch{return n.slice(1,-1)}}function ln(n){
+try{return $(n,"utf8")}catch{return null}}function m(n){try{return JSON.parse($(n,"utf8"))}catch{return null}}function c(n){return n!==null&&typeof n==="object"&&
+!Array.isArray(n)}function an(n){return V(n.env,n.selfPath).kind!=="plugin"&&!S(n.selfPath).split(A).includes("_npx")}function un(n,e){return{command:dn(n.env),
+args:[S(n.selfPath),"mcp",`--agent=${e}`]}}function dn(n){const e=process.execPath;const t=e.includes(`${A}Cellar${A}`)?F({PATH:R(n)},"node"):null;return t!==null&&
+S(t)===S(e)?t:e}const R=n=>(n.PATH??"").split(E).filter(U).join(E);function S(n){try{return z(n)}catch{return n}}const b=(n,e)=>n!==null&&n.command===e.command&&
+n.args.length===e.args.length&&n.args.every((t,r)=>t===e.args[r]);async function On(n,e,t=true){const r=I(n,e);if(r.state==="plugin")return{kind:"plugin"};if(!an(
+n))return{kind:"needs-package"};const o=un(n,e);if(_(e)){if(!r.present)return{kind:"absent"};if(r.state==="added"&&b(r.entry,o))return{kind:"already"};const i=f(
+n,e);const k=rn(n,e,o,t);return B(i,k)?{kind:"added"}:{kind:"failed",byHand:JSON.stringify({mcpServers:{[l]:k}}),file:i}}const s=fn(e,o);const a={kind:"failed",
+byHand:s.map(h).join(" "),file:null};if(C(n.home)!=="cloud"){if(b(r.entry,o))return{kind:"already"};const i=e==="claude-code"&&r.entry!==null?[y(e)]:[];return{kind:"\
+by-hand",byHand:[...i,s].map(k=>k.map(h).join(" ")).join(" && ")}}if(e==="codex-cli"||e==="antigravity"){if(b(r.entry,o))return{kind:"already"};return await v(n,
+s)?{kind:"added"}:a}const u=y("claude-code","local");for(const i of M(n))await v(n,u,i);const d=b(r.entry,o);if(!d&&r.entry!==null)await v(n,y("claude-code"));if(!d&&
+!await v(n,s))return a;const g=M(n).map(i=>({folder:i,byHand:`cd ${h(i)} && ${u.join(" ")}`}));return g.length>0?{kind:"folders-left",left:g}:{kind:d?"already":
+"added"}}async function wn(n,e){if(_(e)){const r=f(n,e);return B(r,null)?{kind:"removed"}:{kind:"failed",byHand:JSON.stringify(l),file:r}}const t=y(e);if(C(n.home)!==
+"cloud")return{kind:"by-hand",byHand:t.map(h).join(" ")};return await v(n,t)?{kind:"removed"}:{kind:"failed",byHand:t.map(h).join(" "),file:null}}function _n(n,e){
+return _(e)?{file:f(n,e)}:{command:y(e).join(" ")}}const j={"claude-code":"claude","codex-cli":"codex",antigravity:"agy"};const fn=(n,e)=>n==="claude-code"?[j[n],
+"mcp","add","--scope","user",l,"--",e.command,...e.args]:[j[n],"mcp","add",l,"--",e.command,...e.args];const y=(n,e="user")=>n==="claude-code"?[j[n],"mcp","remo\
+ve","--scope",e,l]:[j[n],"mcp","remove",l];const h=n=>/^[A-Za-z0-9._/:=@+,-]+$/.test(n)?n:`'${n.replace(/'/g,"'\\''")}'`;async function v(n,[e,...t],r){const o=R(
+n.env);const s=F({PATH:o},e??"");if(s===null)return false;const a=await Y(s,t,{env:{...n.env,PATH:o,HOME:n.home},timeoutMs:q,noTerminal:true,...r===void 0?{}:{cwd:r}});
+return a?.code===0}function B(n,e){const t=L(n);if(t.kind==="refused")return false;if(t.kind==="absent"&&e===null)return true;let r={};try{if(t.kind==="ok"&&t.raw.
+trim()!=="")r=JSON.parse(t.raw)}catch{return false}if(!c(r)||r.mcpServers!==void 0&&!c(r.mcpServers))return false;const{[l]:o,...s}=r.mcpServers??{};const a=JSON.
+stringify({...r,mcpServers:e===null?s:{...s,[l]:e}},null,2);try{if(t.kind==="ok")G(t.target,D.W_OK);Q(t.target,`${a}
+`,t.kind==="ok"?K(t.target).mode&511:384);return true}catch{return false}}export{On as addTools,Pn as entryIsDead,I as readTools,wn as removeTools,b as sameEntry,nn as startsMcp,an as staysPut,An as toolFiles,_n as undoTools,un as wantedEntry,
+jn as writtenByConnect};
