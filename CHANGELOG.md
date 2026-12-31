@@ -2,6 +2,25 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.32]
+
+### Changed
+
+- **The bundled client is capture 0.33.0. What you do in a repository while it's off is no longer uploaded after you turn it on again.** It stays on
+  your computer: everything from `vibecommit off` up to the first prompt you type after `vibecommit connect`. If an answer is still running then,
+  it's up to the first prompt after that answer. The same holds for a whole owner. In local mode that part isn't saved.
+- **It holds on your other computers too, so what 1.1.29 said has changed:** if you turn the owner on again, what was written there in the meantime
+  isn't uploaded by itself any more. What was already waiting before this update still is.
+- **Some of it can still be uploaded.** For example, a computer that's offline the whole time never hears that you turned the repository off, and
+  uploads what was written there once it's on again. And if a session also worked in a repository that was on, that repository's copy has the part.
+  More on this: [What you do while a repo is off](https://www.vibecommit.ai/docs#while-off).
+- **If you turned something off by mistake,** run `vibecommit connect <name>` in a terminal before you go on with your sessions. It asks whether to
+  upload that part too. In local mode it can't be taken back.
+- `~/.vibecommit/choice-times.jsonl` notes when you turned something on or off. It isn't sent. Keep the file: without it, what you did while a
+  repository was off would be uploaded.
+- An older copy of VibeCommit still uploads that part. If the npm package is installed on the same computer, update it too, and restart your coding
+  agents. Update your other computers as well.
+
 ## [1.1.31]
 
 ### Changed
