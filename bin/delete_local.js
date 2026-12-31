@@ -1,17 +1,21 @@
-import{existsSync as f,lstatSync as k,readdirSync as c,readFileSync as w,realpathSync as L,rmSync as R,statSync as x}from"node:fs";import{join as o}from"node:path";
-import{removeAgentHooks as D}from"./agent_install.js";import{readAllowList as h}from"./consent.js";import{changeErased as F,deletedPath as m,readErased as b}from"./erased_list.js";
-import{raiseLines as y}from"./firing.js";import{hookClones as A}from"./hook_clones.js";import{removeCaptureHooks as j}from"./install.js";import{isAllInCloud as v}from"./locals_first.js";
-import{deleteDue as I,looksAtLocal as M,machineDir as C,modeAt as S}from"./mode.js";import{changeMode as O}from"./mode_switch.js";import{endWorkers as T}from"./our_workers.js";
-import{targetsDirIn as $}from"./paths.js";import{clearResumeFolder as P,loadFoldersBehindLink as W}from"./resume/load.js";import{listTargetRecords as E}from"./session_targets.js";
-const u=".firings.jsonl";const H=".firings.cursor";const a=t=>o(C(t),"local");const N=t=>f(a(t));function z(t){const e=a(t);const n=s=>{try{return[L(s)]}catch{return[]}};
-try{if(k(e).isSymbolicLink())return n(e);return[...new Set(c(e,{recursive:true,withFileTypes:true}).flatMap(s=>s.isSymbolicLink()?n(o(s.parentPath,s.name)):[]))]}catch{
-return[]}}function B(t,e){O(t,s=>{const{deleteDueMs:l,...i}=s??{mode:"cloud"};return e===null?i:{...i,deleteDueMs:e}});if(e===null)return;let n="unreadable";try{
-n=new Set(p(t))}catch{}y(t,n)}function G(t){const e=E(t).flatMap(({record:n})=>n.targets.flatMap(({worktrees:s,ledgerKey:l,kind:i})=>i==="repo"?[l,...s]:[]));return[
-...new Set([...A(t),...e,...Object.keys(h(t))])]}function J(t,e){try{const{offset:n}=JSON.parse(w(o(t,`${e}${H}`),"utf8"));return typeof n==="number"&&n>=x(o(t,
-`${e}${u}`)).size}catch{return false}}function p(t){const e=o(a(t),"state");const[n,s]=[o(e,"sessions"),$(e)];const l=f(n)?c(n,{withFileTypes:true}).filter(r=>r.
-isDirectory()).map(({name:r})=>r):[];const i=new Set(l.flatMap(r=>c(o(n,r))).filter(r=>r.endsWith(".json")).map(r=>r.slice(0,-".json".length)));const g=(f(s)?c(
-s):[]).filter(r=>r.endsWith(u)).map(r=>r.slice(0,-u.length));const d=g.filter(r=>!J(s,r));return[...[...i].filter(r=>d.includes(r)||!v(t,r)),...d.filter(r=>!i.has(
-r))]}function at(t){try{return p(t).length>0}catch{return true}}async function U(t,e,n=[]){await T(o(a(t),"state"));if(S(t)==="local"&&!M(t)){n.push(...D(t,e));
-for(const s of G(t))n.push(...j(s))}if(z(t).length+W(t).length>0)return false;try{if(!F(t,{add:p(t)},m(t)))return false;y(t,b(t,m(t)));R(a(t),{recursive:true,force:true,
-maxRetries:3});P(t);if(N(t))return false;B(t,null);return true}catch{return false}}async function lt(t,e,n){const s=I(t);if(s!==null&&s<=n)await U(t,e);return S(
-t)==="local"}export{z as behindLinks,U as deleteLocalRecord,N as hasLocalRecord,at as hasSessions,lt as keepDeletePromise,B as markForDelete};
+import{existsSync as p,lstatSync as v,readdirSync as f,readFileSync as y,realpathSync as x,rmSync as R}from"node:fs";import{join as i}from"node:path";import{removeAgentHooks as b}from"./agent_install.js";
+import{normalizeSlug as S,readAllowList as F}from"./consent.js";import{changeErased as I,deletedPath as g,readErased as h}from"./erased_list.js";import{isSizeLine as j,
+raiseLines as w}from"./firing.js";import{hookClones as A}from"./hook_clones.js";import{removeCaptureHooks as C}from"./install.js";import{isAllInCloud as O}from"./locals_first.js";
+import{deleteDue as T,looksAtLocal as $,machineDir as z,modeAt as k}from"./mode.js";import{changeMode as P}from"./mode_switch.js";import{forgetLocalChoices as W,
+noteDeleted as E}from"./off_times.js";import{endWorkers as H}from"./our_workers.js";import{sessionFileStem as N,targetsDirIn as L}from"./paths.js";import{clearResumeFolder as B,
+loadFoldersBehindLink as G}from"./resume/load.js";import{listTargetRecords as D}from"./session_targets.js";const d=".firings.jsonl";const J=".firings.cursor";const c=t=>i(
+z(t),"local");const U=t=>p(c(t));function _(t){const r=c(t);const n=e=>{try{return[x(e)]}catch{return[]}};try{if(v(r).isSymbolicLink())return n(r);return[...new Set(
+f(r,{recursive:true,withFileTypes:true}).flatMap(e=>e.isSymbolicLink()?n(i(e.parentPath,e.name)):[]))]}catch{return[]}}function q(t,r){P(t,e=>{const{deleteDueMs:o,
+...s}=e??{mode:"cloud"};return r===null?s:{...s,deleteDueMs:r}});if(r===null)return;let n="unreadable";try{n=new Set(m(t))}catch{}w(t,n)}function K(t){const r=D(
+t).flatMap(({record:n})=>n.targets.flatMap(({worktrees:e,ledgerKey:o,kind:s})=>s==="repo"?[o,...e]:[]));return[...new Set([...A(t),...r,...Object.keys(F(t))])]}
+function Q(t,r){try{const{offset:n}=JSON.parse(y(i(t,`${r}${J}`),"utf8"));return typeof n==="number"&&n>=0&&y(i(t,`${r}${d}`)).subarray(n).toString("utf8").split(
+"\n").every(e=>e===""||j(e))}catch{return false}}function M(t){const r=i(c(t),"state","sessions");const n=p(r)?f(r,{withFileTypes:true}).filter(e=>e.isDirectory()).
+map(({name:e})=>e):[];return new Set(n.flatMap(e=>f(i(r,e))).filter(e=>e.endsWith(".json")).map(e=>e.slice(0,-".json".length)))}function mt(t){try{return M(t).size>
+0}catch{return true}}function m(t){const r=L(i(c(t),"state"));const n=M(t);const e=(p(r)?f(r):[]).filter(s=>s.endsWith(d)).map(s=>s.slice(0,-d.length));const o=e.
+filter(s=>!Q(r,s));return[...[...n].filter(s=>o.includes(s)||!O(t,s)),...o.filter(s=>!n.has(s))]}function V(t){return new Map(D(t,L(i(c(t),"state"))).flatMap(({
+record:{sessionId:r,targets:n,roots:e}})=>{const o=new Map;for(const{slug:a,commonDir:u}of[...n.filter(({kind:l})=>l==="repo"),...Object.values(e).flatMap(l=>l.
+state==="repo"?[l]:[])]){const l=o.get(S(a))??new Set;o.set(S(a),u===null?l:l.add(u))}const s=[...[...o].map(([a,u])=>({slug:a,clones:[...u]})),...n.flatMap(({folder:a})=>a===
+void 0?[]:[{folder:a}])];return s.length===0?[]:[[N(r),s]]}))}function yt(t){try{return m(t).length>0}catch{return true}}async function X(t,r,n=[]){await H(i(c(
+t),"state"));if(k(t)==="local"&&!$(t)){n.push(...b(t,r));for(const e of K(t))n.push(...C(e))}if(_(t).length+G(t).length>0)return false;try{const e=m(t);if(!I(t,
+{add:e},g(t)))return false;const o=V(t);E(t,e.map(s=>({session:s,places:o.get(s)??null})));w(t,h(t,g(t)));R(c(t),{recursive:true,force:true,maxRetries:3});W(t);
+B(t);if(U(t))return false;q(t,null);return true}catch{return false}}async function St(t,r,n){const e=T(t);if(e!==null&&e<=n)await X(t,r);return k(t)==="local"}export{_ as behindLinks,X as deleteLocalRecord,U as hasLocalRecord,mt as hasSaved,yt as hasSessions,St as keepDeletePromise,q as markForDelete};

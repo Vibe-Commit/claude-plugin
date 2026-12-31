@@ -1,146 +1,150 @@
-import{closeSync as x,existsSync as Ee,openSync as ee,readSync as z,statSync as ne,writeSync as Te}from"node:fs";import{basename as te,dirname as Fe,isAbsolute as De}from"node:path";
-import{zstdCompressSync as Ne}from"node:zlib";import{grantsUnreadable as Re,hasAnyConsent as H,isCaptureAllowed as Be,isLocalSlug as re,normalizeSlug as ze}from"../consent.js";
-import{endingSoon as He,metaFor as Ue}from"../credential_meta.js";import{envCredentialToken as Le,loadCredential as oe}from"../credential.js";import{cliChatOf as je,
-signMainChat as Ge}from"../cursor_calls.js";import{EXIT as We}from"../exit.js";import{headRef as Xe,onceRepoSlug as qe}from"../git.js";import{elsewhereLine as Ve,
-rememberElsewhere as Je}from"../elsewhere_line.js";import{redactSpan as Ye,rulesForTranscript as $e}from"../redact.js";import{carriedOver as Qe}from"../resume/carried_over.js";
-import{readPiSession as Ze}from"../agents/pi_file.js";import{isAnotherPiFile as xe,keepFromPi as en}from"../agents/pi_held.js";import{overwriteSecretsInSpan as nn}from"../secrets/overwrite.js";
-import{authCommandFor as tn,connectCommandFor as rn,signInCommandFor as on}from"../install.js";import{installForWorkerTarget as sn,installOnce as an,sessionStartPayload as dn}from"./session_start.js";
-import{modeAt as ln,modeFileUnusable as U}from"../mode.js";import{onDisk as j}from"../packed_sessions.js";import{credentialFingerprint as G,deliver as ie,ingestUrl as un,
-isWaiting as W,stickyBudget as fn}from"../post.js";import{BACKOFF_MAX_MS as se,FOLDER_REPOSITORY_FORBIDDEN as X,REPOSITORY_EXCLUDED as cn,backoffMs as mn,markSkipped as ae,
-replayDecision as pn}from"../policy.js";import{capOf as hn,dialectIsolates as de,evidenceSpecFor as gn,findSubagentTranscripts as yn,findSubagentTranscriptsChecked as wn,
-isolationOf as kn,loadTargetRecord as q,pastCursorOf as Sn,redactionScopeFor as vn,stopTarget as bn}from"../session_targets.js";import{readSpoolUnion as le}from"../spool_union.js";
-import{fileState as N,loadSessionState as D,saveSessionState as V,textWaits as In,withFileState as ue}from"../state.js";import{admitsTranscript as J,agentForTranscript as L,
-canonicalHookEvent as Mn,dialectFor as Y}from"../agents/registry.js";import{antigravityHookInput as _n}from"../agents/antigravity.js";import{UNKNOWN_AGENT_ID as On}from"../agents/types.js";
-import{MAX_FIRING_SUB_FILES as Kn,capRoots as Cn,recordFiring as An,liveAtOf as fe,liveStampKeys as Pn,stampLive as En}from"../firing.js";import{uploadIdentity as ce}from"../upload_account.js";
-import{readUploaderStatus as Tn}from"../uploader_status.js";import{uploaderAlive as Fn}from"./fire_lock.js";import{spawnUploader as Dn}from"../uploader_wake.js";
-import{checkoutKeyHeaderFor as Nn}from"../line_keys.js";import{announcedSubagentFileKey as Rn,planFolders as Bn,sessionLivePath as me,sessionStatePath as zn,subagentFileKey as Hn,
-piSessionOf as Un}from"../paths.js";import{gitToplevel as pe,resolveProjectKeys as Ln}from"../project.js";import{confinementRoots as Er}from"../project.js";import{
-startSpawnBudget as jn}from"../spawn_budget.js";import{turnStart as Gn}from"../pending_bound.js";import{recordInferredSkipped as Wn}from"../inferred_tally.js";import{
-pruneOrphanPending as Xn}from"../pending_prune.js";import{SESSION_LIVE_WINDOW_MS as qn,pendingModeFor as he,promotePending as Vn,pruneExpiredInferred as Jn,readPending as Yn}from"../spool.js";
-import{meetsNodeFloor as $n}from"../runtime.js";import{renderNotice as Qn}from"../system_message.js";import{scaledMs as ge}from"../timer_scale.js";const br=5e3;
-const Zn=.6;const xn=50;function ye(e,n){const t=Math.max(0,e-n);return Math.max(xn,Math.floor(t*Zn))}function we(e){return new Promise(n=>setTimeout(n,e))}const et=400;
-const nt=8;const tt=16;const rt=4096;function ot(e){let n;try{n=JSON.parse(e)}catch{return null}if(n===null||typeof n!=="object"||Array.isArray(n))return null;const t=n;
-if(t.conversationId!==void 0&&t.session_id===void 0)return _n(t);const o=t.session_id;const i=t.transcript_path;const r=t.cwd;const a=t.hook_event_name;if(typeof o!==
-"string"||o==="")return null;if(typeof i!=="string"||i==="")return null;const u=t.agent_transcript_path;const f=t.workspace_roots;const s=Array.isArray(f)&&f.length<=
-tt?f.filter(m=>typeof m==="string"&&m!==""&&m.length<=rt&&De(m)):[];return{sessionId:o,transcriptPath:i,cwd:typeof r==="string"&&r!==""?r:process.cwd(),eventName:typeof a===
-"string"?a:"",...typeof u==="string"&&u!==""?{agentTranscriptPath:u}:{},...s.length===0?{}:{workspaceRoots:s},...Number.isSafeInteger(t.transcript_size)&&t.transcript_size>=
-0?{transcriptSize:t.transcript_size}:{}}}const ke=e=>e==="cursor"||e==="antigravity";function it(e,n){const t=n.workspaceRoots;if(t===void 0||t.length===0)return n.
-cwd;const o=L(e.home,e.env,n.transcriptPath);if(!ke(o))return n.cwd;const i=pe(n.cwd);if(o==="antigravity"&&i!==null)return n.cwd;let r=null;for(const a of t){const u=pe(
-a);if(u===null)continue;if(i!==null&&u===i)return n.cwd;r??=a}return r??n.cwd}function st(){const e=(n,t,o)=>{const i=typeof t==="function"?t:o;if(typeof i==="f\
-unction")i();return true};process.stderr.write=e}function R(e){if(e!==null){try{Te(1,`${e}
-`)}catch{}}process.exit(We.ok)}async function Ir(e){st();const n=at(e.env,e.agentId);const t=Date.now();const o=setTimeout(()=>R(null),n);o.unref();jn(n);process.
-on("uncaughtException",()=>R(null));process.on("unhandledRejection",()=>R(null));for(const r of["SIGINT","SIGTERM","SIGHUP"]){process.on(r,()=>R(null))}let i=null;
-try{i=await lt(e,n,t)}catch{i=null}R(i)}function at(e,n){const t=e.VIBECOMMIT_HOOK_TIMEOUT_MS;if(t===void 0)return Se(n);const o=Number(t);return Number.isFinite(
-o)&&o>0?o:Se(n)}function Se(e){const n=Object.values(Y(e).events).map(t=>t.clientBudgetMs);return Math.min(...n)}function dt(e,n){try{const t=JSON.parse(n);if(t.
-hook_event_name!=="sessionStart"&&t.hook_event_name!=="sessionEnd")return;const o=je(t);if(o!==null&&H(e))Ge(e,o,Date.now())}catch{}}async function lt(e,n,t){const o=await e.
-readStdin();if(e.agentId==="cursor")dt(e.home,o);const i=ot(o);if(i===null)return null;let r={...i,cwd:it(e,i)};const a=(l,I,y,g,k)=>e.agentId==="antigravity"?null:
-Qn({home:e.home,sessionId:r.sessionId,nodeVersion:e.nodeVersion,...g===void 0?{}:{cloneKey:g},...l==="not_connected"?{connectCommand:rn(e.env,e.selfPath??""),...mt(
-e)?{envWrongClass:true}:{}}:{},...l==="reading_ending"?{signInCommand:on(e.env,e.selfPath??"")}:{},...k===void 0?{}:{accountEpoch:k.epoch,unnamedOwners:k.owners,
-unnamedRepos:k.repos},now:()=>new Date,...I===void 0?{}:{authCommand:tn(e.env,e.selfPath??""),credentialSource:I.source,fingerprint:G(I)},...y===void 0?{}:{endsAt:y}},
-l);if(!$n(e.nodeVersion))return a("unsupported_runtime");const u=async()=>{if(U(e.home))return a("mode_file");if(ln(e.home)!=="local")return null;return(await import("../local_package.js")).
-packageFault(e.home)===null?null:a("local_waiting")};const f=Mn(Y(e.agentId),r.eventName);if(e.agentId==="pi"){const l=ut(e,r,f==="SessionStart");if(f!=="Sessio\
-nStart"){if(l===null)return null;r={...r,cwd:l}}}if(f==="SessionStart"){if(U(e.home))return await u();const l=await dn({agentId:e.agentId,env:e.env,home:e.home,
-selfPath:e.selfPath??"",cwd:r.cwd,notice:a,budgetLeftMs:()=>n-(Date.now()-t)});return l??(H(e.home)?await u():null)}const s=Ln(r.cwd);const m=s===null?null:qe(s.
-worktree);if(!H(e.home))return U(e.home)?await u():null;const p=s!==null&&m!==null&&Be(e.home,s,m);if(!p&&s!==null&&m!==null&&Re(e.home)&&!re(m())){return a("gr\
-ants_unreadable")}const S=e.agentId==="cursor"&&f==="Stop"&&p&&s!==null?an({env:e.env,home:e.home,selfPath:e.selfPath??""},s):null;if(!J(e.home,e.env,r.transcriptPath))
-return null;const v=un(e.env);if(v===null)return null;const c=oe({env:e.env,home:e.home});if(c.kind!=="ok"){if(U(e.home))return await u();const l=p||(q(e.home,r.
-sessionId)?.targets.length??0)>0;return l?a("not_connected"):null}const h=Ke(r.transcriptPath);if(h===null)return null;const O=ce(e.home,{url:v,env:e.env});const A=q(
-e.home,r.sessionId);const w=Pn({isolates:de(e.home,e.env,r.transcriptPath),turnEnd:p&&s!==null?s.worktree:null,recordLedgerKeys:A===null?[]:A.targets.map(l=>l.ledgerKey)});
-const P={};for(const l of w){const I=ct(e.home,{repoKey:l,sessionId:r.sessionId});if(I!==void 0)P[l]=I}const M=Date.now();const _=s!==null&&m!==null?m():null;const T={
-at:M,sid:r.sessionId,event:r.eventName,eof:h,transcript:r.transcriptPath,cwd:r.cwd,...s===null?{}:{keys:{worktree:s.worktree,consent:s.consent}},..._===null||re(
-_)?{}:{slug:_},agent:e.agentId,id:O,prior:P,...r.agentTranscriptPath===void 0?{}:{announced:r.agentTranscriptPath},...ft(e,r),...s===null&&r.workspaceRoots!==void 0&&
-ke(L(e.home,e.env,r.transcriptPath))?{roots:Cn(r.workspaceRoots)}:{}};An(e.home,r.sessionId,T);const b=L(e.home,e.env,r.transcriptPath);for(const l of w)En(e.home,
-{repoKey:l,sessionId:r.sessionId},M,b===On?void 0:b);const d=Tn(e.home,O);if(!Fn(e.home,O))pt(e);const K=await u();const C=(()=>{if(K!==null)return K;if(d?.rejected!==
-void 0&&d.rejected.fingerprint===G(c.credential)){return a("credential_revoked",c.credential)}const l=He(Ue(e.home,G(c.credential)),M);if(l!==null){const I=a("c\
-redential_ending",c.credential,l);if(I!==null)return I}if(S?.state!=null){const I=a(S.state,void 0,void 0,S.cloneKey);if(I!==null)return I}return null})();return C}
-function ut(e,n,t){if(!H(e.home)||!J(e.home,e.env,n.transcriptPath)||Un(n.transcriptPath)!==n.sessionId)return null;try{if(xe(e.home,n.transcriptPath))return null;
-en(e.home,n.transcriptPath,{opened:t?n.transcriptSize??null:null,cwd:n.cwd,nowMs:Date.now()});return Ze(n.transcriptPath)?.cwd??null}catch{return null}}function ft(e,n){
-try{const t={};const o=wn(e.home,e.env,n.transcriptPath,"firing-cap");if(o.listFailed)return{};for(const i of[...o.found,...Oe(e,n)])t[i.fileKey]=i.size;return Object.
-keys(t).length>Kn?{}:{sub:t}}catch{return{}}}function ct(e,n){const t=zn(e,n);if(t===null)return void 0;const o=fe(null,me(e,n));if(!Ee(t))return o??void 0;return fe(
-D(e,n).liveAt,me(e,n))}function mt(e){if(Le(e.env)===null)return false;const n=oe({env:e.env,home:e.home});return n.kind==="wrong-class"&&n.source==="env"}function pt(e){
-Dn(e.selfPath,e.home,e.env)}function ve(e,n,t,o){if(o)return{kind:"held",why:"folder-forbidden"};switch(e.kind){case"stopped":return{kind:"held",why:"stopped"};case"\
-no-repo":return{kind:"never"};case"nothing-to-send":if(e.why==="lock-lost")return{kind:"lock-lost"};if(e.why==="subagents-first")return{kind:"waits"};if(e.why===
-"read-failed"||e.why==="unwritable")return{kind:"not-progressed",why:e.why};if(e.why==="unterminated")return{kind:"held",why:"unterminated"};return n>=t?{kind:"\
-caught-up"}:{kind:"not-progressed",why:"read-failed"};case"attempted":switch(e.disposition){case"fatal":return{kind:"fatal"};case"never":return{kind:"never"};case"\
-later":return W(e)?{kind:"held",why:"capture-not-approved"}:{kind:"later"};case"ok":return n>=t?{kind:"caught-up"}:{kind:"more-owed"}}}}async function Mr(e){const{
-ctx:n,input:t,resolution:o,pace:i}=e;const r=e.mayContinue===void 0?void 0:fn(e.mayContinue);const a=yt(n.home,t.sessionId,o.targets);const u=a.length===1&&a[0].
-kind==="repo"&&o.turnEndSlug===ze(a[0].slug);const f=i.kind==="hook"?i.settleStart+i.sendBudget:Infinity;const s=[];for(const m of a){if(r!==void 0&&!r())break;
-const p=await kt({ctx:n,input:t,url:e.url,credential:e.credential,target:m,eof:e.eof,event:e.event,isSessionEnd:e.isSessionEnd,pace:i.kind==="hook"?{...i,consumedMs:s.
-length===0?i.consumedMs:Date.now()-i.settleStart}:i,skipSend:s.length>0&&Date.now()>=f,owedAtSessionEnd:!u,scanned:It(o.record.scan),record:o.record,...e.asOf===
-void 0?{}:{asOf:e.asOf},...e.keepEndMark===true?{keepEndMark:true}:{},...e.heartbeat===void 0?{}:{heartbeat:e.heartbeat},...r===void 0?{}:{mayContinue:r},...e.pin===
-void 0?{}:{pin:e.pin},...e.holdAllows===void 0?{}:{holdAllows:e.holdAllows},...e.eofIsCeiling===true?{eofIsCeiling:true}:{},...e.subCap===void 0?{}:{subCap:e.subCap}});
-s.push(p);if(p.reason.kind==="lock-lost")break}return s}function ht(e,n,t,o){const i=e.endHold?.eof[n]??0;if(i<=t)return t;return n==="main"&&o!==void 0&&!o(i)?
-t:i}function gt(e,n){if(n?.endHold==null)return e;const t={...e};for(const[o,i]of Object.entries(n.endHold.eof))if(o!=="main")t[o]=Math.max(t[o]??0,i);return t}
-function yt(e,n,t){const o=i=>{const r=D(e,{repoKey:i.ledgerKey,sessionId:n});return Math.max(0,...Object.values(r.files).map(a=>a.lastSentAt))};return t.map((i,r)=>({
-target:i,index:r,at:o(i)})).sort((i,r)=>i.at-r.at||i.index-r.index).map(i=>i.target)}function wt(e,n,t){const o=t.prior[n.repoKey];if(o===null)return"stale-own";
-if(o!==void 0)return t.at-o<=qn?"first-turn":"stale-own";return he(e,n,t.at)}const be=({ledgerKey:e,worktrees:n})=>[e,...n.filter(t=>t!==e)];function Ie(e,n,t,o){
-const i=o!==void 0?wt(e,n,o):he(e,n);const r=Et(e,n,t,Date.now());Vn(e,n,"this-session-is-running",r,i,o?.at)}function _r(e,{sessionId:n,transcriptPath:t},o,i){
-for(const r of be(o))Ie(e,{repoKey:r,sessionId:n},t,i)}async function kt(e){const{ctx:n,input:t,url:o,credential:i,target:r,event:a,isSessionEnd:u,pace:f,asOf:s,
-heartbeat:m}=e;const p=(y={files:[],held:false,deliveries:[],asked:[]})=>m===void 0||m()?null:{target:r,delivery:{kind:"nothing-to-send",why:"lock-lost"},subagents:y,
-stopped:false,reason:{kind:"lock-lost"}};const S=p();if(S!==null)return S;sn({env:n.env,home:n.home,selfPath:n.selfPath??""},r,m);const v=p();if(v!==null)return v;
-const c=f.kind==="hook"?f:null;const h=c===null?void 0:c.settleStart+c.sendBudget;const O=c===null?f.timeoutMs:ye(c.sendBudget,c.consumedMs);const A=r.kind==="f\
-older"?e.scanned??{}:void 0;let w=A===void 0?e.eof:Math.min(e.eof,A.main??0);const P=e.eofIsCeiling===true?D(n.home,{repoKey:r.ledgerKey,sessionId:t.sessionId}):
-null;if(P!==null)w=ht(P,"main",w,e.holdAllows);let M=false;if(s!==void 0||e.eofIsCeiling===true){const y=Ke(t.transcriptPath);if(y===null){return{target:r,delivery:{
-kind:"nothing-to-send",why:"read-failed"},subagents:{files:[],held:false,deliveries:[],asked:[]},stopped:false,reason:{kind:"not-progressed",why:"read-failed"}}}
-const g=N(D(n.home,{repoKey:r.ledgerKey,sessionId:t.sessionId}),"main").sentOffset;const k=pn(g,w,y);if(k.kind==="noop")M=true;else w=k.eof}const _=kn(r,e.record);
-const T=e.record!==void 0&&e.scanned!==void 0&&de(n.home,n.env,t.transcriptPath)?{..._,past:Sn(_,e.scanned,h===void 0?{}:{deadlineAtMs:h})}:_;const b=t.sessionId;
-const d=r.ledgerKey;const K=be(r);for(const y of K){const g={repoKey:y,sessionId:t.sessionId};if(!M)Ie(n.home,g,t.transcriptPath,s??e.pin);if(a==="Stop"||u){const k=B=>[
-d,y,...q(n.home,B)?.targets.map(E=>E.ledgerKey)??[]].some(E=>In(n.home,E,B,Date.now()));Xn(n.home,y,Date.now(),{},k);const F=Jn(n.home,y,Date.now(),k);if(F.pairs>
-0)Wn(n.home,y,"pruned",Date.now(),F.pairs)}}let C={kind:"nothing-to-send"};let l={files:[],held:false,deliveries:[],asked:[]};let I=false;if(!e.skipSend){l=await Kt(
-{ctx:n,input:t,url:o,credential:i,projectKey:d,redactionRoots:r.redactionRoots,repoSlug:r.slug,startedAt:c?.settleStart??Date.now(),sendBudget:c?.sendBudget??0,
-byHook:s===void 0&&c!==null,...s===void 0?{}:{liveAtMs:s.at},...m===void 0?{}:{heartbeat:m},...c===null?{unboundedTimeoutMs:O}:{},...A===void 0?{}:{sizeCap:A},...s?.
-subCap!==void 0?{firingCap:s.subCap}:e.subCap===void 0?{}:{firingCap:gt(e.subCap,P)},...e.mayContinue===void 0?{}:{mayContinue:e.mayContinue},isolation:T});const y=p(
-l);if(y!==null)return y;const g=l.deliveries.find($);const k=!M&&c===null&&(bt(l.deliveries,s?.at,Date.now())||e.mayContinue?.()===false);if(!M&&!k&&g===void 0&&
-l.pauseMs!==void 0)await we(l.pauseMs);const F=le(n.home,b,d,r.worktrees,s?.at??e.pin?.at);const B=r.kind==="repo"?Xe(d):null;C=g!==void 0?g:M?{kind:"nothing-to\
--send"}:k?{kind:"nothing-to-send",why:"subagents-first"}:await ie({home:n.home,env:n.env,url:o,credential:i,repoKey:d,repoSlug:r.slug,...Tt(n.home,n.env,o,b,r),
-sessionId:b,fileKey:"main",transcriptPath:t.transcriptPath,timeoutMs:O,...h===void 0?{}:{deadlineAtMs:h},nowMs:Date.now(),...m===void 0?{}:{beforeRequest:m},...c===
-null?{oneDelta:true}:{},...e.mayContinue===void 0?{}:{mayContinue:e.mayContinue},byHook:s===void 0&&c!==null,...s===void 0?{}:{liveAtMs:s.at},...e.keepEndMark===
-true?{keepEndMark:true}:{},head:B,commits:F.commits,commitFiles:r.kind==="repo",rewrites:F.rewrites.pairs,inferredRewrites:F.inferred.pairs,inferredGroups:F.inferred.
-groups,spoolSources:F.sources,reloadCommits:()=>{const E=le(n.home,b,d,r.worktrees,s?.at??e.pin?.at);return{commits:E.commits,spoolSources:E.sources}}},w,(E,Pe)=>Ce(
-t.transcriptPath,E,Pe,r.redactionRoots,n.home,n.env,T),Ae(t.transcriptPath));if($(C)){const E=C.detail?.code===X;if(E)bn(n.home,b,r,X,Date.now());return{target:r,
-delivery:C,subagents:l,stopped:E,reason:ve(C,0,w,E)}}}else{l={files:_e(n,t.transcriptPath),held:false,deliveries:[],asked:[]}}if(u){const y=p(l);if(y!==null)return y;
-const g=c===null&&[C,...l.deliveries].some(k=>k.kind==="attempted"&&k.more===true);if(!g){Ct(n,t,d,[{fileKey:"main",size:w},...l.files],Me(C)||l.held||e.owedAtSessionEnd||
-c===null,Date.now(),s?.at)}}return{target:r,delivery:C,subagents:l,stopped:I,reason:ve(C,N(D(n.home,{repoKey:d,sessionId:b}),"main").sentOffset,w,I)}}function $(e){
-return e.kind==="attempted"&&e.disposition==="never"&&(e.detail?.code===X||e.detail?.code===cn)}const St=10*6e4;function vt(e,n){return n<e||n-e>=St}function bt(e,n,t){
-if(e.some(o=>o.kind==="attempted"&&(o.more===true||o.held===true)))return true;if(n===void 0||vt(n,t))return false;return e.some(o=>o.kind==="attempted"&&o.disposition===
-"later"&&!W(o))}const Q=new Map;function It(e){return Object.fromEntries(Object.entries(e).map(([n,t])=>[n,t.offset]))}const Mt=250;const _t=3e4;function Ot(e){
-return ge(Math.min(_t,Math.max(Mt,e)))}const Or=40;const Kr=30*24*36e5;function Cr(e,n,t){for(const o of n.targets){const i={repoKey:o.ledgerKey,sessionId:n.sessionId};
-let r=D(e,i);if(r.endHold===null)continue;for(const[a,u]of Object.entries(r.endHold.eof)){const f=N(r,a);if(f.sentOffset<u)r=ue(r,a,ae(f,f.sentOffset,u))}V(e,i,
-{...r,endHold:null,liveAt:r.liveAt});void t}}async function Kt(e){const{ctx:n,input:t,url:o,credential:i,projectKey:r,redactionRoots:a,repoSlug:u,startedAt:f,sendBudget:s,
-byHook:m}=e;const p=_e(n,t.transcriptPath);const S=[...p,...Oe(n,t).filter(d=>!p.some(K=>K.fileKey===d.fileKey))];const v={repoKey:r,sessionId:t.sessionId};const c=D(
-n.home,v);const h=new Set(S.filter(d=>d.size<N(c,d.fileKey).sentOffset).map(d=>d.fileKey));const O=e.sizeCap;const A=e.firingCap;const w=O===void 0&&A===void 0?
-S:S.map(d=>({...d,size:Math.min(d.size,O===void 0?d.size:hn(O,d.fileKey),A===void 0||h.has(d.fileKey)?d.size:A[d.fileKey]??0)}));if(w.length===0)return{files:w,
-held:false,deliveries:[],asked:[]};const P=w.filter(d=>e.skip?.get(d.fileKey)!==d.size&&(N(c,d.fileKey).sentOffset<d.size||h.has(d.fileKey)&&d.size>0));if(P.length===
-0)return{files:w,held:false,deliveries:[],asked:[]};let M=false;const _=[];const T=[];let b=null;for(const d of e.unboundedTimeoutMs===void 0?P.slice(0,nt):P){const K=[
-r,t.sessionId,d.fileKey].join("\0");const C=Q.get(K);const l=(C?.until??0)-Date.now();if(l>0&&l<=se){_.push({kind:"attempted",disposition:"later",detail:null,finalAck:null,
-inferredStored:null,inferredSetAsidePairs:0,retryAfterMs:l,refusalHeld:true});T.push(d);M=true;continue}if(b!==null)await we(b);const I=Date.now();const y=Date.
-now()-f;if(e.unboundedTimeoutMs===void 0&&s-y<et)break;if(e.heartbeat!==void 0&&!e.heartbeat())break;if(e.mayContinue!==void 0&&!e.mayContinue())break;const g=await ie(
-{home:n.home,env:n.env,url:o,credential:i,repoKey:r,repoSlug:u,sessionId:t.sessionId,fileKey:d.fileKey,transcriptPath:d.path,timeoutMs:e.unboundedTimeoutMs??ye(
-s,y),...e.unboundedTimeoutMs===void 0?{deadlineAtMs:f+s}:{},nowMs:Date.now(),byHook:m,...e.liveAtMs===void 0?{}:{liveAtMs:e.liveAtMs},...e.heartbeat===void 0?{}:
-{beforeRequest:e.heartbeat},...e.unboundedTimeoutMs===void 0?{}:{oneDelta:true},...e.mayContinue===void 0?{}:{mayContinue:e.mayContinue}},d.size,(k,F)=>Ce(d.path,
-k,F,a,n.home,n.env,e.isolation??{kind:"repo",ownRoots:a},d.fileKey),Ae(d.path));_.push(g);T.push(d);if(Me(g))M=true;if(g.kind==="attempted"&&g.disposition==="la\
-ter"&&g.refusalHeld!==true&&!W(g)){const k=(C?.tries??0)+1;Q.set(K,{tries:k,until:Date.now()+Math.min(se,Math.max(ge(mn(k,()=>0)),g.retryAfterMs??0))})}else Q.delete(
-K);b=e.unboundedTimeoutMs!==void 0&&g.kind==="attempted"&&g.held!==true?Ot(Date.now()-I):null;if($(g))break}return{files:w,held:M,deliveries:_,asked:T,...b===null?
-{}:{pauseMs:b}}}function Me(e){if(e.kind==="stopped")return true;return e.kind==="attempted"&&(e.disposition==="later"||e.disposition==="fatal")}function Ct(e,n,t,o,i,r,a){
-const u={repoKey:t,sessionId:n.sessionId};const f=a??r;const s=v=>a===void 0?r:Math.max(v??0,a);const m={};for(const v of o){const c=D(e.home,u);const h=N(c,v.fileKey);
-if(h.sentOffset>=v.size)continue;if(i||h.backlog.length>0){m[v.fileKey]=v.size;continue}V(e.home,u,{...ue(c,v.fileKey,ae(h,h.sentOffset,v.size)),liveAt:s(c.liveAt)})}
-const p=D(e.home,u);const S=Object.keys(m).length>0?{at:f,eof:m}:null;if(S!==null||p.endHold!==null||p.seq>0){V(e.home,u,{...p,endHold:S,endedAt:f,liveAt:s(p.liveAt)})}}
-function _e(e,n,t="deliver"){return yn(e.home,e.env,n,t).map(o=>({...o,fileKey:o.fileKey}))}function Oe(e,n){const t=n.agentTranscriptPath;if(t===void 0)return[];
-if(Y(L(e.home,e.env,n.transcriptPath)).delegatedTranscripts!=="announce"){return[]}if(!J(e.home,e.env,t))return[];const o=Rn(t);if(o===null)return[];try{const i=ne(
-t);if(!i.isFile()||i.size===0)return[];return[{path:t,fileKey:o,size:i.size,mtimeMs:i.mtimeMs}]}catch{return[]}}function Ke(e){try{return ne(j(e)).size}catch{return null}}
-function At(e){if(te(Fe(e))!=="subagents")return"main";return Hn(te(e))??"main"}function Ce(e,n,t,o,i,r,a,u){let f;try{const s=Qe(i,e,n);if(s.held!==null&&n<s.held.
-to&&t>s.held.from)return null;if(s.until!==void 0&&n<t&&t>s.until)return null;f=ee(j(e),"r");const m=$e(i,r,e);const p=m.callsByPosition===true?Pt(f,n):n;const S=Buffer.
-alloc(t-p);const v=z(f,S,0,S.length,p);const c=v===S.length?S:S.subarray(0,v);const h=a===void 0?void 0:gn(i,r,e);const O=u??At(e);if(h!==void 0)a?.past?.begin(
-h,e,O,n,t,s.held);const A=a===void 0||h===void 0?void 0:vn(a,h.cwdKeys,{fileKey:O,trackCalls:h.trackCalls===true,codex:h.codexFolders===true,...h.shell===void 0?
-{}:{shell:h.shell}});const w=Ye(c,o,m,A,p,Bn(i,r),s.retold);a?.past?.end(O,t);let P=0;for(let d=c.indexOf(10);d!==-1&&d<n-p;d=c.indexOf(10,d+1))P+=1;const M=d=>d.
-map(K=>K-P).filter(K=>K>=0);const _=Ve(M(w.elsewhere),M(w.placed));const T=nn(w.bytes.subarray(n-p));const b=Ne(_===null?T:Buffer.concat([T,_]));if(_!==null)Je(
-b,_.length);return b}catch{return null}finally{if(f!==void 0){try{x(f)}catch{}}}}const Z=1024*1024;function Pt(e,n){const t=Buffer.alloc(Math.min(Z,n));const o=n-
-t.length;z(e,t,0,t.length,o);for(let i=t.lastIndexOf('"tool_calls"');i!==-1;i=i===0?-1:t.lastIndexOf('"tool_calls"',i-1)){const r=t.lastIndexOf(10,i)+1;if(r===0&&
-o>0)break;try{const a=JSON.parse(t.subarray(r,t.indexOf(10,i)+1).toString("utf8"));if(Array.isArray(a?.tool_calls))return o+r}catch{}}return n}function Ae(e){const n=t=>{
-const o=ee(j(e),"r");try{return t(o)}finally{x(o)}};return{lastBoundary:(t,o)=>n(i=>{const r=Buffer.alloc(Math.min(Z,Math.max(0,o-t)));for(let a=o;a>t;){const u=Math.
-max(t,a-r.length);const f=z(i,r,0,a-u,u);const s=r.subarray(0,f).lastIndexOf(10);if(s>=0)return u+s+1;a=u}return null}),firstBoundary:t=>n(o=>{const i=Buffer.alloc(
-Z);for(let r=t;;){const a=z(o,i,0,i.length,r);if(a===0)return null;const u=i.subarray(0,a).indexOf(10);if(u>=0)return r+u+1;r+=a}})}}function Et(e,n,t,o,i=Gn){if(Yn(
-e,n).length===0)return{kind:"none"};return i(t,N(D(e,n),"main").sentOffset,o)}function Tt(e,n,t,o,i){const r=Nn(e,ce(e,{url:t,env:n}),o,i);return r===null?{}:{checkoutKey:r}}export{br as DEFAULT_HOOK_BUDGET_MS,Or as DRAIN_EXAMINE_MAX,Kr as DRAIN_FORGET_MS,_t as UNBOUNDED_PACE_CAP_MS,Mt as UNBOUNDED_PACE_FLOOR_MS,Er as confinementRoots,
-Mr as deliverFiring,Kt as deliverSubagents,Ke as fileSize,_e as findSubagentFiles,at as hookBudgetMs,bt as mainWaits,wt as modeFromPrior,ot as parseHookInput,_r as promoteFor,
-Et as promotionBound,Ce as readSpan,Ae as recordCutter,$ as refusesTarget,Ir as runHook,It as scannedOffsets,ye as sendTimeoutMs,st as silenceStderr,vt as subagentWaitOver,
-ve as targetReason,it as turnEndCwd,Ot as unboundedPaceMs,we as wait,ht as withEndHold,Cr as writeOffOwed};
+import{closeSync as te,existsSync as Te,openSync as oe,readSync as L,statSync as re,writeSync as De}from"node:fs";import{basename as se,dirname as Fe,isAbsolute as Ne}from"node:path";
+import{zstdCompressSync as Re}from"node:zlib";import{grantsUnreadable as Be,hasAnyConsent as G,isCaptureAllowed as ze,isLocalSlug as ie,normalizeSlug as He}from"../consent.js";
+import{endingSoon as Ue,metaFor as Le}from"../credential_meta.js";import{envCredentialToken as Ge,loadCredential as ae}from"../credential.js";import{cliChatOf as je,
+signMainChat as We}from"../cursor_calls.js";import{EXIT as Xe}from"../exit.js";import{onceRepoSlug as qe}from"../git.js";import{elsewhereLine as Ve,rememberElsewhere as Je}from"../elsewhere_line.js";
+import{redactSpan as Ye,rulesForTranscript as $e}from"../redact.js";import{headToName as Qe,offParts as Ze,onAgainAt as xe,toldOfOff as en}from"../off_parts.js";
+import{noteChoices as nn}from"../off_times.js";import{carriedOver as tn}from"../resume/carried_over.js";import{readPiSession as on}from"../agents/pi_file.js";import{
+isAnotherPiFile as rn,keepFromPi as sn}from"../agents/pi_held.js";import{overwriteSecretsInSpan as an}from"../secrets/overwrite.js";import{authCommandFor as dn,
+connectCommandFor as ln,signInCommandFor as un}from"../install.js";import{installForWorkerTarget as fn,installOnce as cn,sessionStartPayload as mn}from"./session_start.js";
+import{modeAt as pn,modeFileUnusable as j}from"../mode.js";import{onDisk as X}from"../packed_sessions.js";import{credentialFingerprint as q,deliver as de,ingestUrl as hn,
+isWaiting as V,stickyBudget as gn}from"../post.js";import{BACKOFF_MAX_MS as le,FOLDER_REPOSITORY_FORBIDDEN as J,REPOSITORY_EXCLUDED as yn,backoffMs as wn,markSkipped as ue,
+replayDecision as kn}from"../policy.js";import{capOf as Sn,dialectIsolates as fe,evidenceSpecFor as vn,findSubagentTranscripts as In,findSubagentTranscriptsChecked as bn,
+isolationOf as Mn,loadTargetRecord as Y,pastCursorOf as _n,redactionScopeFor as On,stopTarget as Kn}from"../session_targets.js";import{readSpoolUnion as Cn}from"../spool_union.js";
+import{fileState as R,loadSessionState as T,saveSessionState as $,textWaits as An,withFileState as ce}from"../state.js";import{admitsTranscript as Q,agentForTranscript as W,
+canonicalHookEvent as Pn,dialectFor as Z}from"../agents/registry.js";import{antigravityHookInput as En}from"../agents/antigravity.js";import{UNKNOWN_AGENT_ID as Tn}from"../agents/types.js";
+import{MAX_FIRING_SUB_FILES as Dn,capRoots as Fn,recordFiring as Nn,liveAtOf as me,liveStampKeys as Rn,stampLive as Bn}from"../firing.js";import{uploadIdentity as pe}from"../upload_account.js";
+import{readUploaderStatus as zn}from"../uploader_status.js";import{uploaderAlive as Hn}from"./fire_lock.js";import{spawnUploader as Un}from"../uploader_wake.js";
+import{checkoutKeyHeaderFor as Ln}from"../line_keys.js";import{announcedSubagentFileKey as Gn,planFolders as jn,sessionLivePath as he,sessionStatePath as Wn,subagentFileKey as Xn,
+piSessionOf as qn}from"../paths.js";import{gitToplevel as ge,resolveProjectKeys as Vn}from"../project.js";import{confinementRoots as Lo}from"../project.js";import{
+startSpawnBudget as Jn}from"../spawn_budget.js";import{turnStart as Yn}from"../pending_bound.js";import{recordInferredSkipped as $n}from"../inferred_tally.js";import{
+PENDING_TTL_MS as Qn,pruneOrphanPending as Zn}from"../pending_prune.js";import{SESSION_LIVE_WINDOW_MS as xn,pendingModeFor as ye,promotePending as et,pruneExpiredInferred as nt,
+readPending as tt}from"../spool.js";import{meetsNodeFloor as ot}from"../runtime.js";import{renderNotice as rt}from"../system_message.js";import{scaledMs as we}from"../timer_scale.js";
+const To=5e3;const st=.6;const it=50;function ke(e,n){const t=Math.max(0,e-n);return Math.max(it,Math.floor(t*st))}function Se(e){return new Promise(n=>setTimeout(
+n,e))}const at=400;const dt=8;const lt=16;const ut=4096;function ft(e){let n;try{n=JSON.parse(e)}catch{return null}if(n===null||typeof n!=="object"||Array.isArray(
+n))return null;const t=n;if(t.conversationId!==void 0&&t.session_id===void 0)return En(t);const r=t.session_id;const s=t.transcript_path;const o=t.cwd;const a=t.
+hook_event_name;if(typeof r!=="string"||r==="")return null;if(typeof s!=="string"||s==="")return null;const l=t.agent_transcript_path;const m=t.workspace_roots;
+const i=Array.isArray(m)&&m.length<=lt?m.filter(c=>typeof c==="string"&&c!==""&&c.length<=ut&&Ne(c)):[];return{sessionId:r,transcriptPath:s,cwd:typeof o==="stri\
+ng"&&o!==""?o:process.cwd(),eventName:typeof a==="string"?a:"",...typeof l==="string"&&l!==""?{agentTranscriptPath:l}:{},...i.length===0?{}:{workspaceRoots:i},...Number.
+isSafeInteger(t.transcript_size)&&t.transcript_size>=0?{transcriptSize:t.transcript_size}:{}}}const ve=e=>e==="cursor"||e==="antigravity";function ct(e,n){const t=n.
+workspaceRoots;if(t===void 0||t.length===0)return n.cwd;const r=W(e.home,e.env,n.transcriptPath);if(!ve(r))return n.cwd;const s=ge(n.cwd);if(r==="antigravity"&&
+s!==null)return n.cwd;let o=null;for(const a of t){const l=ge(a);if(l===null)continue;if(s!==null&&l===s)return n.cwd;o??=a}return o??n.cwd}function mt(){const e=(n,t,r)=>{
+const s=typeof t==="function"?t:r;if(typeof s==="function")s();return true};process.stderr.write=e}function H(e){if(e!==null){try{De(1,`${e}
+`)}catch{}}process.exit(Xe.ok)}async function Do(e){mt();const n=pt(e.env,e.agentId);const t=Date.now();const r=setTimeout(()=>H(null),n);r.unref();Jn(n);process.
+on("uncaughtException",()=>H(null));process.on("unhandledRejection",()=>H(null));for(const o of["SIGINT","SIGTERM","SIGHUP"]){process.on(o,()=>H(null))}let s=null;
+try{s=await gt(e,n,t)}catch{s=null}H(s)}function pt(e,n){const t=e.VIBECOMMIT_HOOK_TIMEOUT_MS;if(t===void 0)return Ie(n);const r=Number(t);return Number.isFinite(
+r)&&r>0?r:Ie(n)}function Ie(e){const n=Object.values(Z(e).events).map(t=>t.clientBudgetMs);return Math.min(...n)}function ht(e,n){try{const t=JSON.parse(n);if(t.
+hook_event_name!=="sessionStart"&&t.hook_event_name!=="sessionEnd")return;const r=je(t);if(r!==null&&G(e))We(e,r,Date.now())}catch{}}async function gt(e,n,t){const r=await e.
+readStdin();if(e.agentId==="cursor")ht(e.home,r);const s=ft(r);if(s===null)return null;let o={...s,cwd:ct(e,s)};const a=(f,h,F,p,v)=>e.agentId==="antigravity"?null:
+rt({home:e.home,sessionId:o.sessionId,nodeVersion:e.nodeVersion,...p===void 0?{}:{cloneKey:p},...f==="not_connected"?{connectCommand:ln(e.env,e.selfPath??""),...St(
+e)?{envWrongClass:true}:{}}:{},...f==="reading_ending"?{signInCommand:un(e.env,e.selfPath??"")}:{},...v===void 0?{}:{accountEpoch:v.epoch,unnamedOwners:v.owners,
+unnamedRepos:v.repos},now:()=>new Date,...h===void 0?{}:{authCommand:dn(e.env,e.selfPath??""),credentialSource:h.source,fingerprint:q(h)},...F===void 0?{}:{endsAt:F}},
+f);if(!ot(e.nodeVersion))return a("unsupported_runtime");nn(e.home,"own",true);const l=async()=>{if(j(e.home))return a("mode_file");if(pn(e.home)!=="local")return null;
+return(await import("../local_package.js")).packageFault(e.home)===null?null:a("local_waiting")};const m=Pn(Z(e.agentId),o.eventName);if(e.agentId==="pi"){const f=yt(
+e,o,m==="SessionStart");if(m!=="SessionStart"){if(f===null)return null;o={...o,cwd:f}}}if(m==="SessionStart"){if(j(e.home))return await l();const f=await mn({agentId:e.
+agentId,env:e.env,home:e.home,selfPath:e.selfPath??"",cwd:o.cwd,notice:a,budgetLeftMs:()=>n-(Date.now()-t)});return f??(G(e.home)?await l():null)}const i=Vn(o.cwd);
+const c=i===null?null:qe(i.worktree);if(!G(e.home))return j(e.home)?await l():null;const y=i!==null&&c!==null&&ze(e.home,i,c);if(!y&&i!==null&&c!==null&&Be(e.home)&&
+!ie(c())){return a("grants_unreadable")}const b=e.agentId==="cursor"&&m==="Stop"&&y&&i!==null?cn({env:e.env,home:e.home,selfPath:e.selfPath??""},i):null;if(!Q(e.
+home,e.env,o.transcriptPath))return null;const w=hn(e.env);if(w===null)return null;const u=ae({env:e.env,home:e.home});if(u.kind!=="ok"){if(j(e.home))return await l();
+const f=y||(Y(e.home,o.sessionId)?.targets.length??0)>0;return f?a("not_connected"):null}const I=Ae(o.transcriptPath);if(I===null)return null;const _=pe(e.home,
+{url:w,env:e.env});const k=Y(e.home,o.sessionId);const S=Rn({isolates:fe(e.home,e.env,o.transcriptPath),turnEnd:y&&i!==null?i.worktree:null,recordLedgerKeys:k===
+null?[]:k.targets.map(f=>f.ledgerKey)});const O={};for(const f of S){const h=kt(e.home,{repoKey:f,sessionId:o.sessionId});if(h!==void 0)O[f]=h}const M=Date.now();
+const K=i!==null&&c!==null?c():null;const C={at:M,sid:o.sessionId,event:o.eventName,eof:I,transcript:o.transcriptPath,cwd:o.cwd,...i===null?{}:{keys:{worktree:i.
+worktree,consent:i.consent}},...K===null||ie(K)?{}:{slug:K},agent:e.agentId,id:_,prior:O,...o.agentTranscriptPath===void 0?{}:{announced:o.agentTranscriptPath},
+...wt(e,o),...i===null&&o.workspaceRoots!==void 0&&ve(W(e.home,e.env,o.transcriptPath))?{roots:Fn(o.workspaceRoots)}:{}};Nn(e.home,o.sessionId,C);const A=W(e.home,
+e.env,o.transcriptPath);for(const f of S)Bn(e.home,{repoKey:f,sessionId:o.sessionId},M,A===Tn?void 0:A);const d=zn(e.home,_);if(!Hn(e.home,_))vt(e);const g=await l();
+const E=(()=>{if(g!==null)return g;if(d?.rejected!==void 0&&d.rejected.fingerprint===q(u.credential)){return a("credential_revoked",u.credential)}const f=Ue(Le(
+e.home,q(u.credential)),M);if(f!==null){const h=a("credential_ending",u.credential,f);if(h!==null)return h}if(b?.state!=null){const h=a(b.state,void 0,void 0,b.
+cloneKey);if(h!==null)return h}return null})();return E}function yt(e,n,t){if(!G(e.home)||!Q(e.home,e.env,n.transcriptPath)||qn(n.transcriptPath)!==n.sessionId)
+return null;try{if(rn(e.home,n.transcriptPath))return null;sn(e.home,n.transcriptPath,{opened:t?n.transcriptSize??null:null,cwd:n.cwd,nowMs:Date.now()});return on(
+n.transcriptPath)?.cwd??null}catch{return null}}function wt(e,n){try{const t={};const r=bn(e.home,e.env,n.transcriptPath,"firing-cap");if(r.listFailed)return{};
+for(const s of[...r.found,...Ce(e,n)])t[s.fileKey]=s.size;return Object.keys(t).length>Dn?{}:{sub:t}}catch{return{}}}function kt(e,n){const t=Wn(e,n);if(t===null)
+return void 0;const r=me(null,he(e,n));if(!Te(t))return r??void 0;return me(T(e,n).liveAt,he(e,n))}function St(e){if(Ge(e.env)===null)return false;const n=ae({env:e.
+env,home:e.home});return n.kind==="wrong-class"&&n.source==="env"}function vt(e){Un(e.selfPath,e.home,e.env)}function be(e,n,t,r){if(r)return{kind:"held",why:"f\
+older-forbidden"};switch(e.kind){case"stopped":return{kind:"held",why:"stopped"};case"no-repo":return{kind:"never"};case"nothing-to-send":if(e.why==="lock-lost")
+return{kind:"lock-lost"};if(e.why==="subagents-first")return{kind:"waits"};if(e.why==="read-failed"||e.why==="unwritable")return{kind:"not-progressed",why:e.why};
+if(e.why==="unterminated")return{kind:"held",why:"unterminated"};return n>=t?{kind:"caught-up"}:{kind:"not-progressed",why:"read-failed"};case"attempted":switch(e.
+disposition){case"fatal":return{kind:"fatal"};case"never":return{kind:"never"};case"later":return V(e)?{kind:"held",why:"capture-not-approved"}:{kind:"later"};case"\
+ok":return n>=t?{kind:"caught-up"}:{kind:"more-owed"}}}}async function Fo(e){const{ctx:n,input:t,resolution:r,pace:s}=e;const o=e.mayContinue===void 0?void 0:gn(
+e.mayContinue);const a=Mt(n.home,t.sessionId,r.targets);const l=a.length===1&&a[0].kind==="repo"&&r.turnEndSlug===He(a[0].slug);const m=s.kind==="hook"?s.settleStart+
+s.sendBudget:Infinity;const i=[];for(const c of a){if(o!==void 0&&!o())break;const y=await Ot({ctx:n,input:t,url:e.url,credential:e.credential,target:c,eof:e.eof,
+event:e.event,isSessionEnd:e.isSessionEnd,pace:s.kind==="hook"?{...s,consumedMs:i.length===0?s.consumedMs:Date.now()-s.settleStart}:s,skipSend:i.length>0&&Date.
+now()>=m,owedAtSessionEnd:!l,scanned:Pt(r.record.scan),record:r.record,...e.asOf===void 0?{}:{asOf:e.asOf},...e.keepEndMark===true?{keepEndMark:true}:{},...e.heartbeat===
+void 0?{}:{heartbeat:e.heartbeat},...o===void 0?{}:{mayContinue:o},...e.pin===void 0?{}:{pin:e.pin},...e.holdAllows===void 0?{}:{holdAllows:e.holdAllows},...e.eofIsCeiling===
+true?{eofIsCeiling:true}:{},...e.subCap===void 0?{}:{subCap:e.subCap}});i.push(y);if(y.reason.kind==="lock-lost")break}return i}function It(e,n,t,r){const s=e.endHold?.
+eof[n]??0;if(s<=t)return t;return n==="main"&&r!==void 0&&!r(s)?t:s}function bt(e,n){if(n?.endHold==null)return e;const t={...e};for(const[r,s]of Object.entries(
+n.endHold.eof))if(r!=="main")t[r]=Math.max(t[r]??0,s);return t}function Mt(e,n,t){const r=s=>{const o=T(e,{repoKey:s.ledgerKey,sessionId:n});return Math.max(0,...Object.
+values(o.files).map(a=>a.lastSentAt))};return t.map((s,o)=>({target:s,index:o,at:r(s)})).sort((s,o)=>s.at-o.at||s.index-o.index).map(s=>s.target)}function _t(e,n,t){
+const r=t.prior[n.repoKey];if(r===null)return"stale-own";if(r!==void 0)return t.at-r<=xn?"first-turn":"stale-own";return ye(e,n,t.at)}const Me=({ledgerKey:e,worktrees:n})=>[
+e,...n.filter(t=>t!==e)];function _e(e,n,t,r){const s=r!==void 0?_t(e,n,r):ye(e,n);const o=zt(e,n,t,Date.now());et(e,n,"this-session-is-running",o,s,r?.at)}function No(e,{
+sessionId:n,transcriptPath:t},r,s){for(const o of Me(r))_e(e,{repoKey:o,sessionId:n},t,s)}async function Ot(e){const{ctx:n,input:t,url:r,credential:s,target:o,event:a,
+isSessionEnd:l,pace:m,asOf:i,heartbeat:c}=e;const y=(p={files:[],held:false,deliveries:[],asked:[]})=>c===void 0||c()?null:{target:o,delivery:{kind:"nothing-to-\
+send",why:"lock-lost"},subagents:p,stopped:false,reason:{kind:"lock-lost"}};const b=y();if(b!==null)return b;fn({env:n.env,home:n.home,selfPath:n.selfPath??""},
+o,c);const w=y();if(w!==null)return w;const u=m.kind==="hook"?m:null;const I=u===null?void 0:u.settleStart+u.sendBudget;const _=u===null?m.timeoutMs:ke(u.sendBudget,
+u.consumedMs);const k=o.kind==="folder"?e.scanned??{}:void 0;let S=k===void 0?e.eof:Math.min(e.eof,k.main??0);const O=e.eofIsCeiling===true?T(n.home,{repoKey:o.
+ledgerKey,sessionId:t.sessionId}):null;if(O!==null)S=It(O,"main",S,e.holdAllows);let M=false;if(i!==void 0||e.eofIsCeiling===true){const p=Ae(t.transcriptPath);
+if(p===null){return{target:o,delivery:{kind:"nothing-to-send",why:"read-failed"},subagents:{files:[],held:false,deliveries:[],asked:[]},stopped:false,reason:{kind:"\
+not-progressed",why:"read-failed"}}}const v=R(T(n.home,{repoKey:o.ledgerKey,sessionId:t.sessionId}),"main").sentOffset;const P=kn(v,S,p);if(P.kind==="noop")M=true;else
+S=P.eof}const K={sessionId:t.sessionId,repoKey:o.ledgerKey,repoSlug:o.slug};const C={...Mn(o,e.record),copy:K};const A=e.record!==void 0&&e.scanned!==void 0&&fe(
+n.home,n.env,t.transcriptPath)?{...C,past:_n(C,e.scanned,I===void 0?{}:{deadlineAtMs:I})}:C;const d=t.sessionId;const g=o.ledgerKey;const E=Me(o);for(const p of E){
+const v={repoKey:p,sessionId:t.sessionId};if(!M)_e(n.home,v,t.transcriptPath,i??e.pin);if(a==="Stop"||l){const P=N=>Date.now()-xe(n.home,K)<=Qn||[g,p,...Y(n.home,
+N)?.targets.map(z=>z.ledgerKey)??[]].some(z=>An(n.home,z,N,Date.now()));Zn(n.home,p,Date.now(),{},P);const B=nt(n.home,p,Date.now(),P);if(B.pairs>0)$n(n.home,p,
+"pruned",Date.now(),B.pairs)}}let f={kind:"nothing-to-send"};let h={files:[],held:false,deliveries:[],asked:[]};let F=false;if(!e.skipSend){h=await Ft({ctx:n,input:t,
+url:r,credential:s,projectKey:g,redactionRoots:o.redactionRoots,repoSlug:o.slug,startedAt:u?.settleStart??Date.now(),sendBudget:u?.sendBudget??0,byHook:i===void 0&&
+u!==null,...i===void 0?{}:{liveAtMs:i.at},...c===void 0?{}:{heartbeat:c},...u===null?{unboundedTimeoutMs:_}:{},...k===void 0?{}:{sizeCap:k},...i?.subCap!==void 0?
+{firingCap:i.subCap}:e.subCap===void 0?{}:{firingCap:bt(e.subCap,O)},...e.mayContinue===void 0?{}:{mayContinue:e.mayContinue},isolation:A});const p=y(h);if(p!==
+null)return p;const v=h.deliveries.find(x);const P=!M&&u===null&&(At(h.deliveries,i?.at,Date.now())||e.mayContinue?.()===false);if(!M&&!P&&v===void 0&&h.pauseMs!==
+void 0)await Se(h.pauseMs);const B=D=>Cn(n.home,d,g,o.worktrees,{env:n.env,repoSlug:o.slug,transcriptPath:t.transcriptPath},i?.at??e.pin?.at,D);const N=B();const z=o.
+kind==="repo"?Qe(n.home,K,g):null;f=v!==void 0?v:M?{kind:"nothing-to-send"}:P?{kind:"nothing-to-send",why:"subagents-first"}:await de({home:n.home,env:n.env,url:r,
+credential:s,repoKey:g,repoSlug:o.slug,...Ht(n.home,n.env,r,d,o),sessionId:d,fileKey:"main",transcriptPath:t.transcriptPath,timeoutMs:_,...I===void 0?{}:{deadlineAtMs:I},
+nowMs:Date.now(),...c===void 0?{}:{beforeRequest:c},...u===null?{oneDelta:true}:{},...e.mayContinue===void 0?{}:{mayContinue:e.mayContinue},byHook:i===void 0&&u!==
+null,...i===void 0?{}:{liveAtMs:i.at},...e.keepEndMark===true?{keepEndMark:true}:{},head:z,commits:N.commits,commitFiles:o.kind==="repo",rewrites:N.rewrites.pairs,
+inferredRewrites:N.inferred.pairs,inferredGroups:N.inferred.groups,spoolSources:N.sources,reloadCommits:D=>{const U=B(D);return{commits:U.commits,spoolSources:U.
+sources}}},S,(D,U)=>Pe(t.transcriptPath,D,U,o.redactionRoots,n.home,n.env,A),Ee(t.transcriptPath));if(x(f)){const D=f.detail?.code===J;if(D)Kn(n.home,d,o,J,Date.
+now());return{target:o,delivery:f,subagents:h,stopped:D,reason:be(f,0,S,D)}}}else{h={files:Ke(n,t.transcriptPath),held:false,deliveries:[],asked:[]}}if(l){const p=y(
+h);if(p!==null)return p;const v=u===null&&[f,...h.deliveries].some(P=>P.kind==="attempted"&&P.more===true);if(!v){Nt(n,t,g,[{fileKey:"main",size:S},...h.files],
+Oe(f)||h.held||e.owedAtSessionEnd||u===null,Date.now(),i?.at)}}return{target:o,delivery:f,subagents:h,stopped:F,reason:be(f,R(T(n.home,{repoKey:g,sessionId:d}),
+"main").sentOffset,S,F)}}function x(e){return e.kind==="attempted"&&e.disposition==="never"&&(e.detail?.code===J||e.detail?.code===yn)}const Kt=10*6e4;function Ct(e,n){
+return n<e||n-e>=Kt}function At(e,n,t){if(e.some(r=>r.kind==="attempted"&&(r.more===true||r.held===true)))return true;if(n===void 0||Ct(n,t))return false;return e.
+some(r=>r.kind==="attempted"&&r.disposition==="later"&&!V(r))}const ee=new Map;function Pt(e){return Object.fromEntries(Object.entries(e).map(([n,t])=>[n,t.offset]))}
+const Et=250;const Tt=3e4;function Dt(e){return we(Math.min(Tt,Math.max(Et,e)))}const Ro=40;const Bo=30*24*36e5;function zo(e,n,t){for(const r of n.targets){const s={
+repoKey:r.ledgerKey,sessionId:n.sessionId};let o=T(e,s);if(o.endHold===null)continue;for(const[a,l]of Object.entries(o.endHold.eof)){const m=R(o,a);if(m.sentOffset<
+l)o=ce(o,a,ue(m,m.sentOffset,l))}$(e,s,{...o,endHold:null,liveAt:o.liveAt});void t}}async function Ft(e){const{ctx:n,input:t,url:r,credential:s,projectKey:o,redactionRoots:a,
+repoSlug:l,startedAt:m,sendBudget:i,byHook:c}=e;const y=Ke(n,t.transcriptPath);const b=[...y,...Ce(n,t).filter(d=>!y.some(g=>g.fileKey===d.fileKey))];const w={repoKey:o,
+sessionId:t.sessionId};const u=T(n.home,w);const I=new Set(b.filter(d=>d.size<R(u,d.fileKey).sentOffset).map(d=>d.fileKey));const _=e.sizeCap;const k=e.firingCap;
+const S=_===void 0&&k===void 0?b:b.map(d=>({...d,size:Math.min(d.size,_===void 0?d.size:Sn(_,d.fileKey),k===void 0||I.has(d.fileKey)?d.size:k[d.fileKey]??0)}));
+if(S.length===0)return{files:S,held:false,deliveries:[],asked:[]};const O=S.filter(d=>e.skip?.get(d.fileKey)!==d.size&&(R(u,d.fileKey).sentOffset<d.size||I.has(
+d.fileKey)&&d.size>0));if(O.length===0)return{files:S,held:false,deliveries:[],asked:[]};let M=false;const K=[];const C=[];let A=null;for(const d of e.unboundedTimeoutMs===
+void 0?O.slice(0,dt):O){const g=[o,t.sessionId,d.fileKey].join("\0");const E=ee.get(g);const f=(E?.until??0)-Date.now();if(f>0&&f<=le){K.push({kind:"attempted",
+disposition:"later",detail:null,finalAck:null,inferredStored:null,inferredSetAsidePairs:0,retryAfterMs:f,refusalHeld:true});C.push(d);M=true;continue}if(A!==null)
+await Se(A);const h=Date.now();const F=Date.now()-m;if(e.unboundedTimeoutMs===void 0&&i-F<at)break;if(e.heartbeat!==void 0&&!e.heartbeat())break;if(e.mayContinue!==
+void 0&&!e.mayContinue())break;const p=await de({home:n.home,env:n.env,url:r,credential:s,repoKey:o,repoSlug:l,sessionId:t.sessionId,fileKey:d.fileKey,transcriptPath:d.
+path,timeoutMs:e.unboundedTimeoutMs??ke(i,F),...e.unboundedTimeoutMs===void 0?{deadlineAtMs:m+i}:{},nowMs:Date.now(),byHook:c,...e.liveAtMs===void 0?{}:{liveAtMs:e.
+liveAtMs},...e.heartbeat===void 0?{}:{beforeRequest:e.heartbeat},...e.unboundedTimeoutMs===void 0?{}:{oneDelta:true},...e.mayContinue===void 0?{}:{mayContinue:e.
+mayContinue}},d.size,(v,P)=>Pe(d.path,v,P,a,n.home,n.env,{...e.isolation??{kind:"repo",ownRoots:a},copy:{sessionId:t.sessionId,repoKey:o,repoSlug:l}},d.fileKey),
+Ee(d.path));K.push(p);C.push(d);if(Oe(p))M=true;if(p.kind==="attempted"&&p.disposition==="later"&&p.refusalHeld!==true&&!V(p)){const v=(E?.tries??0)+1;ee.set(g,
+{tries:v,until:Date.now()+Math.min(le,Math.max(we(wn(v,()=>0)),p.retryAfterMs??0))})}else ee.delete(g);A=e.unboundedTimeoutMs!==void 0&&p.kind==="attempted"&&p.
+held!==true?Dt(Date.now()-h):null;if(x(p))break}return{files:S,held:M,deliveries:K,asked:C,...A===null?{}:{pauseMs:A}}}function Oe(e){if(e.kind==="stopped")return true;
+return e.kind==="attempted"&&(e.disposition==="later"||e.disposition==="fatal")}function Nt(e,n,t,r,s,o,a){const l={repoKey:t,sessionId:n.sessionId};const m=a??
+o;const i=w=>a===void 0?o:Math.max(w??0,a);const c={};for(const w of r){const u=T(e.home,l);const I=R(u,w.fileKey);if(I.sentOffset>=w.size)continue;if(s||I.backlog.
+length>0){c[w.fileKey]=w.size;continue}$(e.home,l,{...ce(u,w.fileKey,ue(I,I.sentOffset,w.size)),liveAt:i(u.liveAt)})}const y=T(e.home,l);const b=Object.keys(c).
+length>0?{at:m,eof:c}:null;if(b!==null||y.endHold!==null||y.seq>0){$(e.home,l,{...y,endHold:b,endedAt:m,liveAt:i(y.liveAt)})}}function Ke(e,n,t="deliver"){return In(
+e.home,e.env,n,t).map(r=>({...r,fileKey:r.fileKey}))}function Ce(e,n){const t=n.agentTranscriptPath;if(t===void 0)return[];if(Z(W(e.home,e.env,n.transcriptPath)).
+delegatedTranscripts!=="announce"){return[]}if(!Q(e.home,e.env,t))return[];const r=Gn(t);if(r===null)return[];try{const s=re(t);if(!s.isFile()||s.size===0)return[];
+return[{path:t,fileKey:r,size:s.size,mtimeMs:s.mtimeMs}]}catch{return[]}}function Ae(e){try{return re(X(e)).size}catch{return null}}function Rt(e){if(se(Fe(e))!==
+"subagents")return"main";return Xn(se(e))??"main"}function Pe(e,n,t,r,s,o,a,l){let m;try{const i=tn(s,e,n);if(i.held!==null&&n<i.held.to&&t>i.held.from)return null;
+if(i.until!==void 0&&n<t&&t>i.until)return null;const c=l??Rt(e);const y=Ze(s,o,a?.copy,e,c);if(n<t&&y.some(g=>n<g.to&&t>g.from))return null;m=oe(X(e),"r");const b=$e(
+s,o,e);const w=b.callsByPosition===true?Bt(m,n):n;const u=Buffer.alloc(t-w);const I=L(m,u,0,u.length,w);const _=I===u.length?u:u.subarray(0,I);const k=a===void 0?
+void 0:vn(s,o,e);if(k!==void 0)a?.past?.begin(k,e,c,n,t,i.held);const S=a===void 0||k===void 0?void 0:On(a,k.cwdKeys,{fileKey:c,trackCalls:k.trackCalls===true,codex:k.
+codexFolders===true,...k.shell===void 0?{}:{shell:k.shell}});const O=Ye(_,r,b,S,w,jn(s,o),i.retold,en(s,o,a?.copy,e,c));a?.past?.end(c,t);let M=0;for(let g=_.indexOf(
+10);g!==-1&&g<n-w;g=_.indexOf(10,g+1))M+=1;const K=g=>g.map(E=>E-M).filter(E=>E>=0);const C=Ve(K(O.elsewhere),K(O.placed));const A=an(O.bytes.subarray(n-w));const d=Re(
+C===null?A:Buffer.concat([A,C]));if(C!==null)Je(d,C.length);return d}catch{return null}finally{if(m!==void 0){try{te(m)}catch{}}}}const ne=1024*1024;function Bt(e,n){
+const t=Buffer.alloc(Math.min(ne,n));const r=n-t.length;L(e,t,0,t.length,r);for(let s=t.lastIndexOf('"tool_calls"');s!==-1;s=s===0?-1:t.lastIndexOf('"tool_calls\
+"',s-1)){const o=t.lastIndexOf(10,s)+1;if(o===0&&r>0)break;try{const a=JSON.parse(t.subarray(o,t.indexOf(10,s)+1).toString("utf8"));if(Array.isArray(a?.tool_calls))
+return r+o}catch{}}return n}function Ee(e){const n=t=>{const r=oe(X(e),"r");try{return t(r)}finally{te(r)}};return{lastBoundary:(t,r)=>n(s=>{const o=Buffer.alloc(
+Math.min(ne,Math.max(0,r-t)));for(let a=r;a>t;){const l=Math.max(t,a-o.length);const m=L(s,o,0,a-l,l);const i=o.subarray(0,m).lastIndexOf(10);if(i>=0)return l+i+
+1;a=l}return null}),firstBoundary:t=>n(r=>{const s=Buffer.alloc(ne);for(let o=t;;){const a=L(r,s,0,s.length,o);if(a===0)return null;const l=s.subarray(0,a).indexOf(
+10);if(l>=0)return o+l+1;o+=a}})}}function zt(e,n,t,r,s=Yn){if(tt(e,n).length===0)return{kind:"none"};return s(t,R(T(e,n),"main").sentOffset,r)}function Ht(e,n,t,r,s){
+const o=Ln(e,pe(e,{url:t,env:n}),r,s);return o===null?{}:{checkoutKey:o}}export{To as DEFAULT_HOOK_BUDGET_MS,Ro as DRAIN_EXAMINE_MAX,Bo as DRAIN_FORGET_MS,Tt as UNBOUNDED_PACE_CAP_MS,Et as UNBOUNDED_PACE_FLOOR_MS,Lo as confinementRoots,
+Fo as deliverFiring,Ft as deliverSubagents,Ae as fileSize,Ke as findSubagentFiles,pt as hookBudgetMs,At as mainWaits,_t as modeFromPrior,ft as parseHookInput,No as promoteFor,
+zt as promotionBound,Pe as readSpan,Ee as recordCutter,x as refusesTarget,Do as runHook,Pt as scannedOffsets,ke as sendTimeoutMs,mt as silenceStderr,Ct as subagentWaitOver,
+be as targetReason,ct as turnEndCwd,Dt as unboundedPaceMs,Se as wait,It as withEndHold,zo as writeOffOwed};

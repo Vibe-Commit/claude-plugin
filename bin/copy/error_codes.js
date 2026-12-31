@@ -1,11 +1,12 @@
-const a={INTERNAL_ERROR:{summary:"VibeCommit stopped on an unexpected error."},NODE_TOO_OLD:{summary:"The Node runtime is older than this version supports."},UNKNOWN_COMMAND:{
+const t={INTERNAL_ERROR:{summary:"VibeCommit stopped on an unexpected error."},NODE_TOO_OLD:{summary:"The Node runtime is older than this version supports."},UNKNOWN_COMMAND:{
 summary:"The first argument is not a vibecommit command."},UNRECOGNIZED_ARGUMENT:{summary:"An argument the command does not take."},ARGUMENT_NEEDS_VALUE:{summary:"\
 An argument that needs a value was given without one."},NOT_A_REPO:{summary:"The command was run outside a git work tree."},NOT_CONNECTED:{summary:"This reposit\
 ory is not allowed to be captured."},NO_CREDENTIAL:{summary:"This machine has no ingest credential."},MODE_FILE_UNUSABLE:{summary:"The file that says whether th\
 is computer is in local mode is missing or damaged, or other users can change it."},LOCAL_PACKAGE_UNUSABLE:{summary:"The package that keeps sessions on this com\
 puter is missing, does not work, or did not confirm a change."},STATE_FOLDER_UNWRITABLE:{summary:"VibeCommit cannot write to its own folder."},GRANTS_UNREADABLE:{
-summary:"The grants file exists but cannot be read, so capture is stopped."},CONSENT_NEEDS_TTY:{summary:"Consent needs a person at a terminal.",retired:true},BACKFILL_NEEDS_TTY:{
-summary:"Backfill asks a question that needs a person at a terminal.",retired:true},OFF_NEEDS_REPO:{summary:"`off` was run outside a repository."},OFF_OWNER_NEEDS_PICKER:{
+summary:"The grants file exists but cannot be read, so capture is stopped."},OFF_TIMES_UNUSABLE:{summary:"The file that notes when your repositories were off ca\
+nnot be read or written, so nothing was turned on."},CONSENT_NEEDS_TTY:{summary:"Consent needs a person at a terminal.",retired:true},BACKFILL_NEEDS_TTY:{summary:"\
+Backfill asks a question that needs a person at a terminal.",retired:true},OFF_NEEDS_REPO:{summary:"`off` was run outside a repository."},OFF_OWNER_NEEDS_PICKER:{
 summary:"`off` was given a whole owner, which is removed in the picker.",retired:true},CREDENTIAL_IN_ARGV:{summary:"A credential was passed as a command-line ar\
 gument."},CREDENTIAL_EMPTY:{summary:"No credential was given to `auth`."},CREDENTIAL_NOT_INGEST:{summary:"The credential given to `auth` is not an ingest creden\
 tial."},STORED_CREDENTIAL_NOT_INGEST:{summary:"The credential stored for this machine is not an ingest credential."},CREDENTIAL_FILE_INSECURE:{summary:"The cred\
@@ -62,4 +63,4 @@ summary:"git could not read the history of the lines named."},RECORD_RATE_LIMITE
 summary:"`report` needs a start date.",retired:true},REPORT_SINCE_UNREADABLE:{summary:"The start date could not be read."},REPORT_REF_UNNAMEABLE:{summary:"`repo\
 rt` needs a ref it can name."},REPORT_REACHABILITY_UNKNOWN:{summary:"Whether a captured commit is reachable could not be determined."},SHALLOW_CLONE:{summary:"T\
 he clone is shallow, so the answer cannot be trusted."},CLIENT_TOO_OLD:{summary:"The server sent an answer this version is too old to show."}};const s="vibecomm\
-it.ai/docs/errors";function n(e){return`#${e.toLowerCase().replaceAll("_","-")}`}function t(e){return`${e} \xB7 ${s}${n(e)}`}export{a as ERROR_CODES,s as ERROR_DOCS_PATH,n as errorAnchor,t as errorCodeLine};
+it.ai/docs/errors";function n(e){return`#${e.toLowerCase().replaceAll("_","-")}`}function a(e){return`${e} \xB7 ${s}${n(e)}`}export{t as ERROR_CODES,s as ERROR_DOCS_PATH,n as errorAnchor,a as errorCodeLine};
