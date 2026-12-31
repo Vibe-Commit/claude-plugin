@@ -116,12 +116,12 @@ has a remote. Fix the file or move it aside, then run \`${e}\`.`,agentHooksNeedU
  isn't set up yet. To record it, run ${t}.`,noAgentHooks:e=>`No coding agent on this machine has VibeCommit's hooks yet: run ${e}.`,commitHooksStale:(e,t)=>e===
 1?`Commit hooks in 1 clone point at a removed vibecommit: run ${t}.`:`Commit hooks in ${e} clones point at a removed vibecommit: run ${t}.`,setupUnknown:e=>`Cou\
 ldn't check this machine's setup: ${e}.`,setupUnfinishedHeading:"Setup isn't finished on this machine.",setupUnfinishedWhy:"No credential file, and VIBECOMMIT_T\
-OKEN is not set in this shell.",setupUnfinishedFix:e=>`Finish it with \`${e}\`.`,commitHooksOff:e=>`Commit hooks are off in this repository: sessions are captur\
-ed, commits are not linked to them. Run \`${e}\` here to add them.`,commitHooksForeign:e=>`This clone has its own commit hook, so VibeCommit's is not installed \
-here. Run \`${e}\` here to chain it.`,credentialShadowed:"VIBECOMMIT_TOKEN is set and takes precedence over the credential saved on this machine. Unset it to us\
-e the saved one.",writtenOff:(e,t)=>`${h.format(e)} ${e===1?"byte":"bytes"} of transcript from ${t===1?"1 session":`${t} sessions`} could not be sent and were s\
-kipped. They will not be sent later.`,heldAtEnd:(e,t)=>`${h.format(e)} ${e===1?"byte":"bytes"} of transcript from ${t===1?"1 session that has":`${t} sessions th\
-at have`} ended could not be sent and have not been sent since.`,resumeDamaged:e=>`${e===1?"1 session":`${e} sessions`} opened with \`vibecommit resume\` ${e===
+OKEN is not set in this shell.",setupUnfinishedFix:e=>`Finish it with \`${e}\`.`,commitHooksOff:e=>`Commit hooks are off in this repository, so a commit can sta\
+y without a link to its session. Run \`${e}\` here to add the hooks.`,commitHooksForeign:e=>`This clone has its own commit hook, so VibeCommit's is not installe\
+d here. Run \`${e}\` here to chain it.`,credentialShadowed:"VIBECOMMIT_TOKEN is set and takes precedence over the credential saved on this machine. Unset it to \
+use the saved one.",writtenOff:(e,t)=>`${h.format(e)} ${e===1?"byte":"bytes"} of transcript from ${t===1?"1 session":`${t} sessions`} could not be sent and were\
+ skipped. They will not be sent later.`,heldAtEnd:(e,t)=>`${h.format(e)} ${e===1?"byte":"bytes"} of transcript from ${t===1?"1 session that has":`${t} sessions \
+that have`} ended could not be sent and have not been sent since.`,resumeDamaged:e=>`${e===1?"1 session":`${e} sessions`} opened with \`vibecommit resume\` ${e===
 1?"is":"are"} not recorded: the lines that mark the conversation loaded into it are damaged, and sending it could record that conversation a second time. A new \
 session is recorded as usual.`,openTail:(e,t)=>`${e===1?"1 session has":`${e} sessions have`} ended with the last turn still open, so commits made in that turn \
 are not recorded. Run \`${t}\` to close it.`,commitsWaiting:e=>`${e} ${e===1?"commit is":"commits are"} waiting for a turn to close before ${e===1?"it can":"the\

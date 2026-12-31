@@ -2,6 +2,17 @@
 
 All notable changes to this plugin will be documented here.
 
+## [1.1.33]
+
+### Changed
+
+- **The bundled client is capture 0.33.1. A commit that Claude Code makes with `git commit -q` now gets a link to its session.** This plugin installs
+  no commit hooks, so with the plugin alone such a commit in the session's own repository had no link. If VibeCommit can't be sure that the session
+  made the commit, it makes no link.
+- **If you have both this plugin and the npm package on a computer, update both** (`npm install -g @vibe-commit/capture@latest`), and restart your
+  coding agents. Each has its own copy of VibeCommit, and if only one of them is updated, the link can be missing. Update your other computers as
+  well.
+
 ## [1.1.32]
 
 ### Changed
