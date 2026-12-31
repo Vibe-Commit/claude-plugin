@@ -18,8 +18,9 @@ All notable changes to this plugin will be documented here.
   upload that part too. In local mode it can't be taken back.
 - `~/.vibecommit/choice-times.jsonl` notes when you turned something on or off. It isn't sent. Keep the file: without it, what you did while a
   repository was off would be uploaded.
-- An older copy of VibeCommit still uploads that part. If the npm package is installed on the same computer, update it too, and restart your coding
-  agents. Update your other computers as well.
+- **If you have both this plugin and the npm package on a computer, update both** (`npm install -g @vibe-commit/capture@latest`), and restart your
+  coding agents. Each has its own copy of VibeCommit, and if only one of them is updated, the older one can still upload that part. Update your
+  other computers as well.
 
 ## [1.1.31]
 
